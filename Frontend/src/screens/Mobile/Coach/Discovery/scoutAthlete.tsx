@@ -11,7 +11,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDiscovery } from './DiscoveryContext';
 import { styles } from './styles/scoutAthlete';
-import { AthleteDiscoveryItem } from './discoveryTypes';
+import {
+  AthleteDiscoveryItem,
+  normalizeSportKey,
+  resolveAthleteForSport,
+} from './discoveryTypes';
 
 import { requestAuthenticatedJson } from '../../Authentication/authShared';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -29,10 +33,100 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
 
-  const { selectedAthlete: contextAthlete, scoutAthlete, scoutingProposals } = useDiscovery();
-  const currentAthlete = athlete || contextAthlete;
+  const { selectedAthlete: contextAthlete, scoutAthlete, scoutingProposals, events } = useDiscovery();
+  const baseAthlete = athlete || contextAthlete;
+
+  const athleteSportsList = useMemo(() => {
+    if (!baseAthlete) return [];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [
+      ...(Array.isArray(baseAthlete.sports) ? baseAthlete.sports : []),
+      ...(baseAthlete.stats_by_sport && typeof baseAthlete.stats_by_sport === 'object'
+        ? Object.keys(baseAthlete.stats_by_sport)
+        : []),
+      baseAthlete.sport_category,
+    ];
+    candidates.forEach((c) => {
+      const norm = normalizeSportKey(String(c || ''));
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        list.push(norm);
+      }
+    });
+    return list;
+  }, [baseAthlete]);
+
+  const [viewedSport, setViewedSport] = useState<string>(
+    normalizeSportKey(baseAthlete?.sport_category || '')
+  );
+
+  React.useEffect(() => {
+    setViewedSport(normalizeSportKey(baseAthlete?.sport_category || ''));
+  }, [baseAthlete?.athlete_id, baseAthlete?.sport_category]);
+
+  const currentAthlete = useMemo(() => {
+    if (!baseAthlete) return null;
+    const activeSp = viewedSport && athleteSportsList.includes(viewedSport)
+      ? viewedSport
+      : baseAthlete.sport_category;
+    return resolveAthleteForSport(baseAthlete, activeSp);
+  }, [baseAthlete, viewedSport, athleteSportsList]);
 
   const [showSuccessModal, setShowSuccessModal] = useState(false);
+  const [liveContact, setLiveContact] = useState<{ email?: string; phone?: string; facebook?: string } | null>(null);
+  const [livePodiums, setLivePodiums] = useState<number | null>(null);
+
+  React.useEffect(() => {
+    setLiveContact(null);
+    setLivePodiums(null);
+    const athId = currentAthlete?.athlete_id || (currentAthlete as any)?.user_id;
+    if (!athId) return;
+    let active = true;
+    requestAuthenticatedJson(`/athletes/${encodeURIComponent(String(athId))}`, 'GET')
+      .then((res: any) => {
+        if (!active || !res) return;
+        const p = res.athlete || res.profile || res;
+        const email = p?.email || p?.contact_email || p?.user?.email || '';
+        const phone = p?.contact_number || p?.phone || p?.user?.contact_number || '';
+        const fb = p?.facebook || p?.social_link || p?.user?.facebook || '';
+        if (email || phone || fb) {
+          setLiveContact({
+            email: email || undefined,
+            phone: phone || undefined,
+            facebook: fb || undefined,
+          });
+        }
+        const pod = p?.averages?.podiums_count ?? p?.averages?.podiums ?? p?.stats?.podiums_count ?? p?.stats?.podiums;
+        if (pod !== undefined && pod !== null && Number(pod) > 0) {
+          setLivePodiums(Number(pod));
+        }
+      })
+      .catch(() => null);
+    return () => { active = false; };
+  }, [currentAthlete?.athlete_id]);
+
+  // Count podium appearances across discovered events/matches for this athlete if not stored explicitly
+  const derivedPodiumsCount = useMemo(() => {
+    if (livePodiums !== null) return livePodiums;
+    const ca: any = currentAthlete;
+    const stored = ca?.averages?.podiums_count ?? ca?.averages?.podiums ?? ca?.stats?.podiums_count ?? ca?.stats?.podiums;
+    if (stored !== undefined && stored !== null && Number(stored) > 0) return Number(stored);
+    if (!currentAthlete || !Array.isArray(events)) return 0;
+    const targetName = String(currentAthlete.full_name || '').toLowerCase().trim();
+    let count = 0;
+    events.forEach((evt) => {
+      (evt.matches || []).forEach((m) => {
+        const hit = (m.player_stats || []).some(
+          (ps: any) => String(ps.player || '').toLowerCase().trim() === targetName
+        );
+        if (hit && /1ST|2ND|3RD|WIN/i.test(String(m.status || ''))) {
+          count += 1;
+        }
+      });
+    });
+    return count;
+  }, [currentAthlete, events, livePodiums]);
 
   const isAthleteScouted = useMemo(() => {
     if (!currentAthlete) return false;
@@ -98,9 +192,9 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
         showsVerticalScrollIndicator={false}
       >
         {/* Media / Image Placeholder Box */}
-        <View style={styles.imagePlaceholderBox}>
+        <View style={[styles.imagePlaceholderBox, { backgroundColor: '#0B1220' }]}>
           {currentAthlete.avatar_url ? (
-            <Image source={{ uri: currentAthlete.avatar_url }} style={{ width: '100%', height: '100%', resizeMode: 'cover' }} />
+            <Image source={{ uri: currentAthlete.avatar_url }} style={{ width: '100%', height: '100%', resizeMode: 'contain' }} />
           ) : (
             <>
               <View style={styles.crossLine1} />
@@ -253,6 +347,38 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
           );
         })()}
 
+        {/* Multi-Sport Switcher when athlete competes in multiple sports */}
+        {athleteSportsList.length > 1 && (
+          <View style={{ marginBottom: 14 }}>
+            <Text style={[styles.sectionTitle, { marginBottom: 8 }]}>SPORTS PLAYED</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+              {athleteSportsList.map((sp) => {
+                const isActive = sp === normalizeSportKey(currentAthlete.sport_category);
+                const label = sp === 'TRACK AND FIELD' ? 'Track & Field' : sp.charAt(0) + sp.slice(1).toLowerCase();
+                return (
+                  <TouchableOpacity
+                    key={sp}
+                    onPress={() => setViewedSport(sp)}
+                    activeOpacity={0.8}
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 7,
+                      borderRadius: 20,
+                      borderWidth: 1,
+                      borderColor: isActive ? '#00C8FF' : 'rgba(255,255,255,0.14)',
+                      backgroundColor: isActive ? 'rgba(0,200,255,0.16)' : '#0F172A',
+                    }}
+                  >
+                    <Text style={{ color: isActive ? '#00C8FF' : '#94A3B8', fontSize: 12, fontWeight: isActive ? '800' : '600' }}>
+                      {label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
+
         {/* Performance Analytics Section */}
         <Text style={styles.sectionTitle}>PERFORMANCE ANALYTICS</Text>
         <View style={styles.analyticsGrid}>
@@ -288,23 +414,29 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
               return (
                 <>
                   <View style={styles.analyticBox}>
-                    <Text style={[styles.analyticValue, { fontSize: 15 }]}>{ca.stats?.times_50m_free || ca.averages?.pb_50m_free || 'N/A'}</Text>
+                    <Text style={[styles.analyticValue, { fontSize: 13 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+                      {ca.stats?.times_50m_free || ca.stats?.pb_50m_free || ca.averages?.pb_50m_free || 'N/A'}
+                    </Text>
                     <Text style={styles.analyticLabel}>50M FREE</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={[styles.analyticValue, { fontSize: 15 }]}>{ca.stats?.times_100m || ca.averages?.pb_100m_free || 'N/A'}</Text>
+                    <Text style={[styles.analyticValue, { fontSize: 13 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+                      {ca.stats?.times_100m || ca.stats?.pb_100m_free || ca.averages?.pb_100m_free || 'N/A'}
+                    </Text>
                     <Text style={styles.analyticLabel}>100M</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={[styles.analyticValue, { fontSize: 15 }]}>{ca.stats?.times_200m || 'N/A'}</Text>
+                    <Text style={[styles.analyticValue, { fontSize: 13 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+                      {ca.stats?.times_200m || ca.stats?.pb_200m_free || ca.averages?.pb_200m_free || 'N/A'}
+                    </Text>
                     <Text style={styles.analyticLabel}>200M</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={styles.analyticValue}>{ca.averages?.wins !== undefined ? String(ca.averages.wins) : (ca.stats?.wins !== undefined ? String(ca.stats.wins) : '-')}</Text>
-                    <Text style={styles.analyticLabel}>WINS</Text>
+                    <Text style={styles.analyticValue}>{ca.averages?.wins !== undefined ? String(ca.averages.wins) : (ca.stats?.wins !== undefined ? String(ca.stats.wins) : String(ca.stats?.games_played ?? ca.averages?.games_played ?? '-'))}</Text>
+                    <Text style={styles.analyticLabel}>{ca.averages?.wins !== undefined || ca.stats?.wins !== undefined ? 'WINS' : 'MEETS'}</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={styles.analyticValue}>{ca.averages?.podiums_count !== undefined ? String(ca.averages.podiums_count) : (ca.stats?.podiums !== undefined ? String(ca.stats.podiums) : '0')}</Text>
+                    <Text style={styles.analyticValue}>{String(derivedPodiumsCount)}</Text>
                     <Text style={styles.analyticLabel}>PODIUMS</Text>
                   </View>
                 </>
@@ -313,15 +445,21 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
               return (
                 <>
                   <View style={styles.analyticBox}>
-                    <Text style={[styles.analyticValue, { fontSize: 15 }]}>{ca.stats?.times_100m || ca.averages?.pb_100m || 'N/A'}</Text>
+                    <Text style={[styles.analyticValue, { fontSize: 13 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+                      {ca.stats?.times_100m || ca.stats?.pb_100m || ca.averages?.pb_100m || 'N/A'}
+                    </Text>
                     <Text style={styles.analyticLabel}>100M</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={[styles.analyticValue, { fontSize: 15 }]}>{ca.stats?.times_200m || ca.averages?.pb_200m || 'N/A'}</Text>
+                    <Text style={[styles.analyticValue, { fontSize: 13 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+                      {ca.stats?.times_200m || ca.stats?.pb_200m || ca.averages?.pb_200m || 'N/A'}
+                    </Text>
                     <Text style={styles.analyticLabel}>200M</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={[styles.analyticValue, { fontSize: 15 }]}>{ca.stats?.times_400m || 'N/A'}</Text>
+                    <Text style={[styles.analyticValue, { fontSize: 13 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+                      {ca.stats?.times_400m || ca.stats?.pb_400m || ca.averages?.pb_400m || 'N/A'}
+                    </Text>
                     <Text style={styles.analyticLabel}>400M</Text>
                   </View>
                   <View style={styles.analyticBox}>
@@ -329,16 +467,16 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
                     <Text style={styles.analyticLabel}>REACTION</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={styles.analyticValue}>{ca.averages?.win_rate_pct !== undefined ? `${ca.averages.win_rate_pct}%` : (ca.stats?.win_rate_pct !== undefined ? `${ca.stats.win_rate_pct}%` : `${ca.efficiency_pct ?? 75}%`)}</Text>
-                    <Text style={styles.analyticLabel}>WIN %</Text>
+                    <Text style={styles.analyticValue}>{ca.averages?.win_rate_pct !== undefined ? `${ca.averages.win_rate_pct}%` : (ca.stats?.win_rate_pct !== undefined ? `${ca.stats.win_rate_pct}%` : String(ca.stats?.games_played ?? ca.averages?.games_played ?? 0))}</Text>
+                    <Text style={styles.analyticLabel}>{ca.averages?.win_rate_pct !== undefined || ca.stats?.win_rate_pct !== undefined ? 'WIN %' : 'MEETS'}</Text>
                   </View>
                 </>
               );
             } else if (sc.includes('VOLLEY')) {
-              const vKills = ca.stats?.kills ?? ca.stats?.spike_kills ?? ca.averages?.kills ?? ca.averages?.spike_kills ?? 0;
-              const vBlocks = ca.stats?.blocks ?? ca.stats?.block_points ?? ca.averages?.blocks ?? ca.averages?.block_points ?? 0;
-              const vAces = ca.stats?.aces ?? ca.stats?.service_aces ?? ca.averages?.aces ?? ca.averages?.service_aces ?? 0;
-              const vDigs = ca.stats?.digs ?? ca.averages?.digs ?? 0;
+              const vKills = ca.stats?.kills ?? ca.stats?.spike_kills ?? ca.averages?.kills ?? ca.averages?.spike_kills ?? ca.stats?.ppg ?? 0;
+              const vBlocks = ca.stats?.blocks ?? ca.stats?.block_points ?? ca.averages?.blocks ?? ca.averages?.block_points ?? ca.averages?.bpg ?? 0;
+              const vAces = ca.stats?.aces ?? ca.stats?.service_aces ?? ca.averages?.aces ?? ca.averages?.service_aces ?? ca.stats?.ast ?? 0;
+              const vDigs = ca.stats?.digs ?? ca.averages?.digs ?? ca.stats?.rpg ?? 0;
               const vAcc = ca.averages?.spike_accuracy ?? ca.stats?.spike_accuracy;
 
               return (
@@ -360,7 +498,7 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
                     <Text style={styles.analyticLabel}>DIGS</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={styles.analyticValue}>{vAcc !== undefined && vAcc !== null ? `${vAcc}%` : `${ca.efficiency_pct ?? 75}%`}</Text>
+                    <Text style={styles.analyticValue}>{vAcc !== undefined && vAcc !== null ? `${vAcc}%` : `${ca.efficiency_pct ?? 0}%`}</Text>
                     <Text style={styles.analyticLabel}>{vAcc !== undefined && vAcc !== null ? 'ACC %' : 'EFF'}</Text>
                   </View>
                 </>
@@ -385,7 +523,7 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
                     <Text style={styles.analyticLabel}>SMASHES</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={styles.analyticValue}>{ca.efficiency_pct ?? 75}%</Text>
+                    <Text style={styles.analyticValue}>{ca.efficiency_pct ?? 0}%</Text>
                     <Text style={styles.analyticLabel}>EFF</Text>
                   </View>
                 </>
@@ -406,7 +544,7 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
                     <Text style={styles.analyticLabel}>RATING</Text>
                   </View>
                   <View style={styles.analyticBox}>
-                    <Text style={styles.analyticValue}>{ca.efficiency_pct ?? 75}%</Text>
+                    <Text style={styles.analyticValue}>{ca.efficiency_pct ?? 0}%</Text>
                     <Text style={styles.analyticLabel}>EFF</Text>
                   </View>
                 </>
@@ -416,15 +554,23 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
         </View>
 
         {/* Efficiency Progress Bar */}
-        <View style={styles.efficiencyContainer}>
-          <View style={styles.efficiencyHeader}>
-            <Text style={styles.efficiencyTitle}>EFFICIENCY</Text>
-            <Text style={styles.efficiencyValueText}>{currentAthlete.efficiency_pct ?? 75}%</Text>
-          </View>
-          <View style={styles.progressBarTrack}>
-            <View style={[styles.progressBarFill, { width: `${currentAthlete.efficiency_pct ?? 75}%` }]} />
-          </View>
-        </View>
+        {(() => {
+          const effDisplay =
+            currentAthlete.efficiency_pct && currentAthlete.efficiency_pct > 0
+              ? currentAthlete.efficiency_pct
+              : (currentAthlete.rating_score && currentAthlete.rating_score > 0 ? currentAthlete.rating_score : 0);
+          return (
+            <View style={styles.efficiencyContainer}>
+              <View style={styles.efficiencyHeader}>
+                <Text style={styles.efficiencyTitle}>EFFICIENCY</Text>
+                <Text style={styles.efficiencyValueText}>{effDisplay}%</Text>
+              </View>
+              <View style={styles.progressBarTrack}>
+                <View style={[styles.progressBarFill, { width: `${Math.min(100, effDisplay)}%` }]} />
+              </View>
+            </View>
+          );
+        })()}
 
         {/* Contact Information Card */}
         <Text style={styles.sectionTitle}>CONTACT INFORMATION</Text>
@@ -432,16 +578,20 @@ export const ScoutAthlete: React.FC<ScoutAthleteProps> = ({ onBack, athlete }) =
           <View style={styles.contactRow}>
             <Ionicons name="mail-outline" size={18} color="#94A3B8" />
             <Text style={styles.contactText}>
-              {currentAthlete.contact_info?.email || 'N/A'}
+              {liveContact?.email || (currentAthlete.contact_info?.email && currentAthlete.contact_info.email !== 'N/A' ? currentAthlete.contact_info.email : 'Not Provided')}
             </Text>
           </View>
           <View style={styles.contactRow}>
             <Ionicons name="logo-facebook" size={18} color="#94A3B8" />
-            <Text style={styles.contactText}>{currentAthlete.contact_info?.facebook || currentAthlete.full_name || 'N/A'}</Text>
+            <Text style={styles.contactText}>
+              {liveContact?.facebook || (currentAthlete.contact_info?.facebook && currentAthlete.contact_info.facebook !== 'N/A' ? currentAthlete.contact_info.facebook : 'Not Provided')}
+            </Text>
           </View>
           <View style={styles.contactRow}>
             <Ionicons name="call-outline" size={18} color="#94A3B8" />
-            <Text style={styles.contactText}>{currentAthlete.contact_info?.phone || 'N/A'}</Text>
+            <Text style={styles.contactText}>
+              {liveContact?.phone || (currentAthlete.contact_info?.phone && currentAthlete.contact_info.phone !== 'N/A' ? currentAthlete.contact_info.phone : 'Not Provided')}
+            </Text>
           </View>
         </View>
 

@@ -14,7 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import styles from './styles/officialMatchPreview';
 import { useMatchContext, OfficialMatchRecord, PlayerBoxScoreMetric } from './MatchContext';
-import { downloadScoresheetToDevice } from '../../../../services/scoresheetFileHelper';
+import { ScoresheetViewerModal } from '../Components/ScoresheetViewerModal';
 
 interface OfficialMatchPreviewProps {
   matchId: string;
@@ -27,6 +27,7 @@ export const OfficialMatchPreview: React.FC<OfficialMatchPreviewProps> = ({
 }) => {
   const insets = useSafeAreaInsets();
   const [showSuccessRequestModal, setShowSuccessRequestModal] = useState(false);
+  const [showSharedScoresheet, setShowSharedScoresheet] = useState(false);
   const {
     matches,
     requestAudit,
@@ -239,7 +240,7 @@ export const OfficialMatchPreview: React.FC<OfficialMatchPreviewProps> = ({
                   <Text style={styles.statsTitle}>TEAM PERFORMANCE STATISTICS</Text>
                 </View>
                 <Text style={styles.statsTeamLabel} numberOfLines={2}>
-                  {`CAMARINES SUR\n${match.home_team_name.toUpperCase()}`}
+                  {`COACH ROSTER\n${((match.coach_scoped_teams && match.coach_scoped_teams.length > 0) ? match.coach_scoped_teams.join(', ') : match.home_team_name).toUpperCase()}`}
                 </Text>
               </View>
 
@@ -287,20 +288,27 @@ export const OfficialMatchPreview: React.FC<OfficialMatchPreviewProps> = ({
               )}
             </TouchableOpacity>
 
-            {/* View / Download Shared Physical Scoresheet File from Official */}
+            {/* View Shared Physical Scoresheet File from Official */}
             {Boolean(match.scoresheet_url) && (
               <TouchableOpacity
                 style={[styles.primaryButton, { backgroundColor: '#10B981', marginTop: 10 }]}
                 activeOpacity={0.85}
-                onPress={async () => {
-                  if (match.scoresheet_url) {
-                    await downloadScoresheetToDevice(match.scoresheet_url, `${match.home_team_name}_vs_${match.away_team_name}`);
+                onPress={() => {
+                  const url = match.scoresheet_url;
+                  if (!url) return;
+                  const lower = url.toLowerCase();
+                  if (lower.startsWith('data:application/pdf') || /\.pdf($|\?)/i.test(lower)) {
+                    Linking.openURL(url).catch(() => {
+                      Alert.alert('Scoresheet', 'Unable to open PDF scoresheet preview.');
+                    });
+                    return;
                   }
+                  setShowSharedScoresheet(true);
                 }}
               >
                 <Ionicons name="eye-outline" size={20} color="#070D19" />
                 <Text style={[styles.primaryButtonText, { color: '#070D19', fontWeight: '800' }]}>
-                  VIEW / DOWNLOAD SHARED SCORESHEET
+                  VIEW SHARED SCORESHEET
                 </Text>
               </TouchableOpacity>
             )}
@@ -490,6 +498,13 @@ export const OfficialMatchPreview: React.FC<OfficialMatchPreviewProps> = ({
           </View>
         </TouchableOpacity>
       </Modal>
+      <ScoresheetViewerModal
+        visible={showSharedScoresheet}
+        imageUrl={match.scoresheet_url}
+        title={match.customGameTitle || match.matchName || `${match.home_team_name} vs. ${match.away_team_name}`}
+        subtitle="Verified Official Scoresheet"
+        onClose={() => setShowSharedScoresheet(false)}
+      />
     </View>
   );
 };

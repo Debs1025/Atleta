@@ -29,3 +29,5 @@ Thumbs.db
 # Output PDFs
 *.pdf
 scratch/last_uploaded.jpg
+.vercel
+.env*

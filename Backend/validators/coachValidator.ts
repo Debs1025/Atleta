@@ -91,15 +91,41 @@ export function validateRegisterCoach(data: Record<string, unknown>, hasFile: bo
     errors.push({ field: 'national_sports_league', message: 'National sports league must not exceed 255 characters.' });
   }
 
-  // professional_documents (Optional: document links or uploaded files)
+  // professional_documents (Required: uploaded coach license file or document reference)
   const docs = data.professional_documents;
+  let hasValidDocs = hasFile;
   if (docs !== undefined && docs !== null) {
-    if (typeof docs !== 'string' && !Array.isArray(docs)) {
+    if (Array.isArray(docs)) {
+      hasValidDocs = hasValidDocs || docs.some((d) => {
+        if (typeof d === 'string') return d.trim().length > 0;
+        if (d && typeof d === 'object') return Boolean((d as any).name || (d as any).url || (d as any).uri);
+        return false;
+      });
+    } else if (typeof docs === 'string') {
+      const trimmed = docs.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed) && parsed.length > 0) hasValidDocs = true;
+        } catch {
+          if (trimmed.length > 0) hasValidDocs = true;
+        }
+      } else if (trimmed.length > 0) {
+        hasValidDocs = true;
+      }
+    } else {
       errors.push({
         field: 'professional_documents',
-        message: 'Professional documents must be a string or an array of document paths.',
+        message: 'Professional documents must be a string or an array of document references.',
       });
     }
+  }
+
+  if (!hasValidDocs) {
+    errors.push({
+      field: 'professional_documents',
+      message: 'Coach license or certification document is required before signing up.',
+    });
   }
 
   return errors;

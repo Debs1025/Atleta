@@ -62,7 +62,11 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
 
   const [showFilterModal, setShowFilterModal] = useState(false);
   const [subView, setSubView] = useState<'none' | 'rankings' | 'recruits' | 'viewTeam' | 'viewMatch'>('none');
-  const [sportChips, setSportChips] = useState<{ label: string; value: SportCategoryFilter }[]>(DEFAULT_SPORT_CHIPS);
+  const [returnSubView, setReturnSubView] = useState<'none' | 'viewTeam'>('none');
+  const [sportChips, setSportChips] = useState<{ label: string; value: SportCategoryFilter }[]>([
+    { label: 'All Sports', value: 'ALL' },
+    ...DEFAULT_SPORT_CHIPS,
+  ]);
 
   useEffect(() => {
     let isMounted = true;
@@ -84,7 +88,7 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
           mapped.push({ label, value: upper as SportCategoryFilter });
         });
         if (mapped.length > 0) {
-          setSportChips(mapped);
+          setSportChips([{ label: 'All Sports', value: 'ALL' }, ...mapped]);
         }
       })
       .catch((err: any) => console.warn('Could not fetch dynamic sports for discovery:', err));
@@ -121,9 +125,24 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
         {subView === 'rankings' || subView === 'recruits' ? (
           <DiscoveryPlayer mode={subView} onCloseSubView={() => setSubView('none')} />
         ) : subView === 'viewTeam' ? (
-          <ViewTeam onBack={() => setSubView('none')} />
+          <ViewTeam
+            onBack={() => {
+              setReturnSubView('none');
+              setSubView('none');
+            }}
+            onSelectMatch={() => {
+              setReturnSubView('viewTeam');
+              setSubView('viewMatch');
+            }}
+          />
         ) : subView === 'viewMatch' ? (
-          <ViewMatch onBack={() => setSubView('none')} />
+          <ViewMatch
+            onBack={() => {
+              const target = returnSubView;
+              setReturnSubView('none');
+              setSubView(target);
+            }}
+          />
         ) : (
           <ScrollView
             contentContainerStyle={styles.scrollContent}

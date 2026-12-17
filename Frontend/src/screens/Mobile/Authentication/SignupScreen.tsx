@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Image, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { Alert, Image, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import styles from "./styles/SignupScreen";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as DocumentPicker from "expo-document-picker";
+import * as FileSystem from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
+import * as Sharing from "expo-sharing";
 import { Ionicons } from "@expo/vector-icons";
 import { InAppGoogleAuthModal } from "./InAppGoogleAuthModal";
 let NativeGoogleSignin: any = null;
@@ -211,11 +213,53 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
   const [feedback, setFeedback] = useState<{ tone: BannerTone; message: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [documentFile, setDocumentFile] = useState<StoredUpload | null>(null);
+  const [documentFiles, setDocumentFiles] = useState<StoredUpload[]>([]);
+  const [previewDocument, setPreviewDocument] = useState<StoredUpload | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
   const [accountCreated, setAccountCreated] = useState(false);
 
   const [socialToken, setSocialToken] = useState<{ provider: "google" | "facebook"; idToken: string } | null>(null);
   const [coachSport, setCoachSport] = useState<string>("");
   const [sportOptions, setSportOptions] = useState<string[]>(DEFAULT_SPORT_OPTIONS);
+  const [selectedAthleteSports, setSelectedAthleteSports] = useState<string[]>([]);
+
+  const toggleAthleteSport = (sport: string) => {
+    setSelectedAthleteSports((prev) => {
+      const exists = prev.some((s) => s.toLowerCase() === sport.toLowerCase());
+      const next = exists
+        ? prev.filter((s) => s.toLowerCase() !== sport.toLowerCase())
+        : [...prev, sport];
+      athleteForm.setValue("sport_type", (next[0] || "") as AthleteSignupValues["sport_type"], {
+        shouldDirty: true,
+        shouldValidate: true,
+      });
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res: any = await requestJson("/sports", {
+          method: "GET",
+          headers: { "Cache-Control": "no-cache" },
+        });
+        const list = Array.isArray(res?.sports) ? res.sports : Array.isArray(res?.data) ? res.data : Array.isArray(res) ? (res as any[]) : [];
+        const names = list
+          .map((s: any) => String(s?.sport_name || s?.name || "").trim())
+          .filter(Boolean);
+        if (active && names.length > 0) {
+          setSportOptions(Array.from(new Set(names)));
+        }
+      } catch {
+        // Keep DEFAULT_SPORT_OPTIONS fallback if offline
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [step]);
   const socialProfileRef = useRef<{ first_name: string; last_name: string; email: string; avatarUrl?: string }>({
     first_name: "",
     last_name: "",
@@ -717,28 +761,72 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
     const result = await DocumentPicker.getDocumentAsync({
       type: "*/*",
       copyToCacheDirectory: true,
-      multiple: false
+      multiple: true
     });
 
     if (result.canceled || !result.assets?.length) return;
 
-    const asset = result.assets[0];
-    if (typeof asset.size === "number" && asset.size > MAX_DOCUMENT_BYTES) {
-      setFeedback({ tone: "error", message: "Document must be smaller than 25MB." });
-      return;
+    const added: StoredUpload[] = [];
+    for (const asset of result.assets) {
+      if (typeof asset.size === "number" && asset.size > MAX_DOCUMENT_BYTES) {
+        setFeedback({ tone: "error", message: `${asset.name || "Document"} must be smaller than 25MB.` });
+        continue;
+      }
+      const isPdf = asset.name?.toLowerCase().endsWith(".pdf") || asset.mimeType?.includes("pdf");
+      added.push({
+        name: asset.name ?? (isPdf ? "document.pdf" : "eligible-document.png"),
+        uri: asset.uri,
+        mimeType: asset.mimeType ?? (isPdf ? "application/pdf" : "image/jpeg"),
+        size: asset.size ?? undefined
+      });
     }
 
-    const isPdf = asset.name?.toLowerCase().endsWith(".pdf") || asset.mimeType?.includes("pdf");
-    const nextDocument: StoredUpload = {
-      name: asset.name ?? (isPdf ? "document.pdf" : "eligible-document.png"),
-      uri: asset.uri,
-      mimeType: asset.mimeType ?? (isPdf ? "application/pdf" : "image/jpeg"),
-      size: asset.size ?? undefined
-    };
+    if (added.length === 0) return;
 
-    setDocumentFile(nextDocument);
-    coachForm.setValue("eligible_documents", nextDocument, { shouldValidate: true });
-    setFeedback({ tone: "success", message: `${nextDocument.name} attached.` });
+    const merged = [...documentFiles, ...added];
+    setDocumentFiles(merged);
+    setDocumentFile(merged[0]);
+    coachForm.setValue("eligible_documents", merged[0], { shouldDirty: true, shouldValidate: true });
+    coachForm.clearErrors("eligible_documents");
+    setFeedback({
+      tone: "success",
+      message: added.length === 1 ? `${added[0].name} attached.` : `${added.length} files attached.`
+    });
+  };
+
+  const removeDocumentFile = (index: number) => {
+    const next = documentFiles.filter((_, idx) => idx !== index);
+    setDocumentFiles(next);
+    const primary = next[0] ?? null;
+    setDocumentFile(primary);
+    coachForm.setValue("eligible_documents", primary as any, { shouldDirty: true, shouldValidate: true });
+  };
+
+  const buildSocialLicensePayload = async (docFile: StoredUpload): Promise<{ name: string; url?: string }> => {
+    const fileName = docFile.name || "coach_license.pdf";
+    const mime = docFile.mimeType || (fileName.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/jpeg");
+    try {
+      if (mime.startsWith("image/")) {
+        const manipulated = await ImageManipulator.manipulateAsync(
+          docFile.uri,
+          [{ resize: { width: 1000 } }],
+          { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        );
+        if (manipulated.base64) {
+          return { name: fileName, url: `data:image/jpeg;base64,${manipulated.base64}` };
+        }
+      } else if (!docFile.size || docFile.size <= 650 * 1024) {
+        const b64 = await FileSystem.readAsStringAsync(docFile.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        if (b64 && b64.length < 900_000) {
+          return { name: fileName, url: `data:${mime};base64,${b64}` };
+        }
+      }
+    } catch {
+      // Fallback to filename reference if inline read exceeds size or fails
+    }
+    return { name: fileName };
   };
 
   const onInvalid = (errors: any) => {
@@ -781,7 +869,8 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
           is_registration: true,
           avatar_url: avatarToSubmit,
           profile_image: avatarToSubmit,
-          ...restValues
+          ...restValues,
+          sports: selectedAthleteSports.length > 0 ? selectedAthleteSports : (restValues.sport_type ? [restValues.sport_type] : []),
         });
         // Prevent automatic login after successful sign-up; clear local session and redirect to Login
         await SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null);
@@ -822,6 +911,7 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
         await requestJson("/users/register", {
           ...values,
           role: "Athlete",
+          sports: selectedAthleteSports.length > 0 ? selectedAthleteSports : (values.sport_type ? [values.sport_type] : []),
           avatar_url: avatarToSubmit,
           profile_image: avatarToSubmit,
         });
@@ -877,10 +967,25 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
         setLoading(false);
         return;
       }
+      if (!values.certification_license_num?.trim()) {
+        const msg = "Coach license number is required before signing up.";
+        coachForm.setError("certification_license_num", { type: "manual", message: msg });
+        setFeedback({ tone: "error", message: msg });
+        setLoading(false);
+        return;
+      }
+      if (documentFiles.length === 0 || !documentFiles[0]?.uri) {
+        const msg = "Please upload your coach license or certification document before signing up.";
+        coachForm.setError("eligible_documents", { type: "manual", message: msg });
+        setFeedback({ tone: "error", message: msg });
+        setLoading(false);
+        return;
+      }
       if (socialToken) {
         const endpoint = socialToken.provider === "google" ? "/users/google-login" : "/users/facebook-login";
-        const { role: _r, ...restValues } = values;
+        const { role: _r, eligible_documents: _doc, ...restValues } = values;
         const avatarToSubmit = avatarUri || socialProfileRef.current.avatarUrl || undefined;
+        const licensePayloads = await Promise.all(documentFiles.map((f) => buildSocialLicensePayload(f)));
         const result = await requestJson(endpoint, {
           id_token: socialToken.idToken,
           idToken: socialToken.idToken,
@@ -892,6 +997,7 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
           sport_type: coachSport,
           avatar_url: avatarToSubmit,
           profile_image: avatarToSubmit,
+          professional_documents: licensePayloads,
           ...restValues
         });
         // For coaches, immediately purge any temporary session tokens to strictly enforce admin approval gate
@@ -917,6 +1023,7 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
 
         coachForm.reset();
         setDocumentFile(null);
+        setDocumentFiles([]);
         setSocialToken(null);
         setAvatarUri(null);
         await clearStagedOAuthData();
@@ -942,36 +1049,29 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
           password: values.password,
           contact_number: values.contact_number || undefined,
           sport_type: coachSport,
-          certification_license_num: values.certification_license_num || undefined,
+          certification_license_num: values.certification_license_num.trim(),
           years_of_experience: Number(values.years_of_experience || 0),
           current_institution: values.current_institution,
           regional_affiliation: values.regional_affiliation,
           national_sports_league: values.national_sports_league || undefined,
           avatar_url: avatarToSubmit,
           profile_image: avatarToSubmit,
-          professional_documents: documentFile ? [documentFile.name || "coach_license.pdf"] : []
         };
 
-        if (documentFile) {
-          const formData = new FormData();
-          Object.entries(payload).forEach(([k, v]) => {
-            if (v !== undefined) {
-              if (Array.isArray(v)) {
-                formData.append(k, JSON.stringify(v));
-              } else {
-                formData.append(k, String(v));
-              }
-            }
-          });
+        const formData = new FormData();
+        Object.entries(payload).forEach(([k, v]) => {
+          if (v !== undefined) {
+            formData.append(k, String(v));
+          }
+        });
+        for (const doc of documentFiles) {
           formData.append('professional_documents', {
-            uri: documentFile.uri,
-            name: documentFile.name || 'coach_license.pdf',
-            type: documentFile.mimeType || 'application/pdf',
+            uri: doc.uri,
+            name: doc.name || 'coach_license.pdf',
+            type: doc.mimeType || 'application/pdf',
           } as any);
-          await requestMultipart('/users/register-coach', formData);
-        } else {
-          await requestJson('/users/register', payload);
         }
+        await requestMultipart('/users/register-coach', formData);
 
         // For coaches, immediately purge any temporary session tokens to strictly enforce admin approval gate
         await SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null);
@@ -993,6 +1093,7 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
 
         coachForm.reset();
         setDocumentFile(null);
+        setDocumentFiles([]);
         setSocialToken(null);
         setAvatarUri(null);
 
@@ -1060,6 +1161,7 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
           gender: values.gender,
           province: values.province,
           sport_type: values.sport_type,
+          sports: selectedAthleteSports.length > 0 ? selectedAthleteSports : (values.sport_type ? [values.sport_type] : []),
           terms_accepted: true,
         });
         const token = extractAuthToken(result);
@@ -1126,9 +1228,29 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
         setFeedback({ tone: "error", message: "Please select your sport type." });
         return;
       }
-      const valid = await coachForm.trigger(["years_of_experience", "current_institution", "terms_accepted"]);
+      if (!documentFile || !documentFile.uri) {
+        const msg = "Please upload your coach license or certification document before signing up.";
+        coachForm.setError("eligible_documents", { type: "manual", message: msg });
+        setFeedback({ tone: "error", message: msg });
+        return;
+      }
+      const valid = await coachForm.trigger([
+        "certification_license_num",
+        "years_of_experience",
+        "current_institution",
+        "eligible_documents",
+        "terms_accepted",
+      ]);
       if (!valid) {
-        setFeedback({ tone: "error", message: "Please fill in all required profile details." });
+        const errs = coachForm.formState.errors as any;
+        const firstErr =
+          errs.certification_license_num?.message ||
+          errs.eligible_documents?.message ||
+          errs.years_of_experience?.message ||
+          errs.current_institution?.message ||
+          errs.terms_accepted?.message ||
+          "Please fill in all required profile details and upload your coach license.";
+        setFeedback({ tone: "error", message: firstErr });
         return;
       }
       const values = coachForm.getValues();
@@ -1137,6 +1259,7 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
       try {
         const endpoint = socialToken.provider === "google" ? "/users/google-login" : "/users/facebook-login";
         const avatarToSubmit = avatarUri || socialProfileRef.current.avatarUrl || undefined;
+        const licensePayload = await buildSocialLicensePayload(documentFile);
         const result = await requestJson(endpoint, {
           id_token: currentToken,
           idToken: currentToken,
@@ -1152,11 +1275,12 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
           email: values.email || socialProfileRef.current.email,
           contact_number: values.contact_number,
           sport_type: coachSport,
-          certification_license_num: values.certification_license_num,
+          certification_license_num: values.certification_license_num.trim(),
           years_of_experience: values.years_of_experience,
           current_institution: values.current_institution,
           regional_affiliation: values.regional_affiliation,
           national_sports_league: values.national_sports_league,
+          professional_documents: [licensePayload],
           terms_accepted: true,
         });
         // For coaches, immediately purge any temporary session tokens to strictly enforce admin approval gate
@@ -1405,7 +1529,47 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
               </Pressable>
               <ChoiceGroup label="Gender" placeholder="Select Gender" options={genderOptions} value={selectedGender} error={athleteErrors.gender?.message} onChange={(value) => athleteForm.setValue("gender", value as AthleteSignupValues["gender"], { shouldDirty: true, shouldValidate: true })} />
               <FormField control={athleteForm.control} name="province" label="Province" placeholder="Camarines Sur" error={athleteErrors.province?.message} />
-              <ChoiceGroup label="Sport Type" placeholder="Select Sport Type" options={sportOptions} value={selectedSport} error={athleteErrors.sport_type?.message} onChange={(value) => athleteForm.setValue("sport_type", value as AthleteSignupValues["sport_type"], { shouldDirty: true, shouldValidate: true })} />
+              <View style={{ gap: 8 }}>
+                <Text style={{ color: "#E2E8F0", fontSize: 13, fontWeight: "700" }}>Sports (Select one or more)</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  {sportOptions.map((sport) => {
+                    const isPicked = selectedAthleteSports.some((s) => s.toLowerCase() === sport.toLowerCase()) ||
+                      (selectedAthleteSports.length === 0 && selectedSport?.toLowerCase() === sport.toLowerCase());
+                    return (
+                      <Pressable
+                        key={sport}
+                        onPress={() => toggleAthleteSport(sport)}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 9,
+                          borderRadius: 20,
+                          borderWidth: 1,
+                          borderColor: isPicked ? "#00C8FF" : "rgba(255,255,255,0.14)",
+                          backgroundColor: isPicked ? "rgba(0,200,255,0.16)" : "#0B162C",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: isPicked ? "#00C8FF" : "#CBD5E1",
+                            fontSize: 13,
+                            fontWeight: isPicked ? "700" : "500",
+                          }}
+                        >
+                          {sport}{isPicked && selectedAthleteSports[0]?.toLowerCase() === sport.toLowerCase() && selectedAthleteSports.length > 1 ? " ★" : ""}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                {selectedAthleteSports.length > 1 ? (
+                  <Text style={{ color: "#94A3B8", fontSize: 11 }}>
+                    Primary sport: {selectedAthleteSports[0]} • {selectedAthleteSports.length} sports selected
+                  </Text>
+                ) : null}
+                {athleteErrors.sport_type?.message ? (
+                  <Text style={authScreenStyles.error}>{athleteErrors.sport_type.message}</Text>
+                ) : null}
+              </View>
 
               <Checkbox
                 value={athleteForm.watch("terms_accepted")}
@@ -1431,16 +1595,94 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
                 value={coachSport}
                 onChange={setCoachSport}
               />
-              <FormField control={coachForm.control} name="certification_license_num" label="Coach License Number" placeholder="e.g. PSC-COACH-12345" error={coachErrors.certification_license_num?.message} />
+              <FormField control={coachForm.control} name="certification_license_num" label="Coach License Number (Required) *" placeholder="e.g. PSC-COACH-12345" error={coachErrors.certification_license_num?.message} />
               <FormField control={coachForm.control} name="years_of_experience" label="Years of Experience" placeholder="0 - 60" keyboardType="numeric" error={coachErrors.years_of_experience?.message} />
               <FormField control={coachForm.control} name="current_institution" label="Current Institution (Academic Institution or Club)" placeholder="e.g. Ateneo de Naga University" error={coachErrors.current_institution?.message} />
               <FormField control={coachForm.control} name="regional_affiliation" label="Regional Affiliation (Regional Board / Conference)" placeholder="e.g. Bicol Region Athletics Association / Bicol League" error={coachErrors.regional_affiliation?.message} />
               <FormField control={coachForm.control} name="national_sports_league" label="National Sports League (Collegiate or Pro League - Optional)" placeholder="e.g. UAAP, NCAA, SBP, PVL" error={coachErrors.national_sports_league?.message} />
 
               <View style={styles.documentBox}>
-                <Text style={styles.documentLabel}>Credentials & Documents (Optional)</Text>
-                <Button label={documentFile ? "Replace File" : "Choose File (Optional)"} variant="secondary" onPress={uploadDocument} />
-                <Text style={styles.documentHint}>{documentFile ? documentFile.name : "Optional: Professional license, certification, image, or PDF. Max 25MB."}</Text>
+                <Text style={styles.documentLabel}>Coach License & Credentials (Required) *</Text>
+                <Button label={documentFiles.length > 0 ? "Add Another License File" : "Upload Coach License"} variant="secondary" onPress={uploadDocument} />
+                {documentFiles.length > 0 ? (
+                  <View style={{ gap: 8, marginTop: 6 }}>
+                    {documentFiles.map((file, idx) => {
+                      const isImage =
+                        file.mimeType?.startsWith("image/") ||
+                        /\.(png|jpe?g|webp|gif)$/i.test(file.name || "");
+                      return (
+                        <View
+                          key={`${file.uri}-${idx}`}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            paddingVertical: 6,
+                            paddingHorizontal: 10,
+                            borderRadius: 10,
+                            backgroundColor: "rgba(15, 23, 42, 0.7)",
+                            borderWidth: 1,
+                            borderColor: "#1E293B",
+                          }}
+                        >
+                          <Text style={[styles.documentHint, { flex: 1, marginTop: 0 }]} numberOfLines={1}>
+                            {file.name}
+                          </Text>
+                          <Pressable
+                            onPress={async () => {
+                              if (isImage) {
+                                setPreviewZoom(1);
+                                setPreviewDocument(file);
+                                return;
+                              }
+                              try {
+                                const canShare = await Sharing.isAvailableAsync();
+                                if (canShare) {
+                                  await Sharing.shareAsync(file.uri, {
+                                    mimeType: file.mimeType || "application/pdf",
+                                    dialogTitle: file.name || "View License File",
+                                  });
+                                } else {
+                                  Alert.alert("Preview Unavailable", "File preview is not supported on this device.");
+                                }
+                              } catch (e: any) {
+                                Alert.alert("Unable to Open File", e?.message || "Could not open the attached file.");
+                              }
+                            }}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 7,
+                              backgroundColor: "rgba(56, 189, 248, 0.16)",
+                              borderWidth: 1,
+                              borderColor: "rgba(56, 189, 248, 0.45)",
+                            }}
+                          >
+                            <Text style={{ color: "#38BDF8", fontSize: 12, fontWeight: "700" }}>
+                              {isImage ? "View" : "View PDF"}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={() => removeDocumentFile(idx)}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 7,
+                              backgroundColor: "rgba(239, 68, 68, 0.16)",
+                              borderWidth: 1,
+                              borderColor: "rgba(239, 68, 68, 0.45)",
+                            }}
+                          >
+                            <Text style={{ color: "#F87171", fontSize: 12, fontWeight: "700" }}>Delete</Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <Text style={styles.documentHint}>Required: Upload your official coach license or certification (image or PDF, max 25MB).</Text>
+                )}
                 {coachErrors.eligible_documents?.message ? <Text style={authScreenStyles.error}>{coachErrors.eligible_documents.message}</Text> : null}
               </View>
 
@@ -1483,6 +1725,60 @@ export function SignupScreen({ onGoLogin, initialSocialData, onAuthenticated }: 
         onPrevMonth={handlePrevMonth}
         onNextMonth={handleNextMonth}
       />
+
+      <Modal
+        visible={Boolean(previewDocument)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPreviewDocument(null)}
+      >
+        <View style={{ flex: 1, backgroundColor: "rgba(2, 6, 23, 0.94)", justifyContent: "center", alignItems: "center", padding: 16 }}>
+          <View style={{ width: "100%", maxHeight: "86%", backgroundColor: "#0F172A", borderRadius: 16, borderWidth: 1, borderColor: "#1E293B", overflow: "hidden" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 14, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: "#1E293B" }}>
+              <Text style={{ color: "#F8FAFC", fontSize: 13, fontWeight: "700", flex: 1 }} numberOfLines={1}>
+                {previewDocument?.name || "Uploaded License"}
+              </Text>
+              <Pressable
+                onPress={() => setPreviewZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, backgroundColor: "rgba(148, 163, 184, 0.16)" }}
+              >
+                <Text style={{ color: "#E2E8F0", fontSize: 13, fontWeight: "700" }}>-</Text>
+              </Pressable>
+              <Text style={{ color: "#94A3B8", fontSize: 12, fontWeight: "700", minWidth: 32, textAlign: "center" }}>
+                {previewZoom}x
+              </Text>
+              <Pressable
+                onPress={() => setPreviewZoom((z) => Math.min(3, Number((z + 0.5).toFixed(1))))}
+                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, backgroundColor: "rgba(148, 163, 184, 0.16)" }}
+              >
+                <Text style={{ color: "#E2E8F0", fontSize: 13, fontWeight: "700" }}>+</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setPreviewDocument(null)}
+                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, backgroundColor: "rgba(239, 68, 68, 0.18)" }}
+              >
+                <Text style={{ color: "#FCA5A5", fontSize: 12, fontWeight: "700" }}>Close</Text>
+              </Pressable>
+            </View>
+            {previewDocument?.uri ? (
+              <ScrollView
+                style={{ maxHeight: 480, backgroundColor: "#020617" }}
+                contentContainerStyle={{ alignItems: "center", justifyContent: "center" }}
+                maximumZoomScale={3}
+                minimumZoomScale={1}
+              >
+                <ScrollView horizontal showsHorizontalScrollIndicator>
+                  <Image
+                    source={{ uri: previewDocument.uri }}
+                    style={{ width: 320 * previewZoom, height: 420 * previewZoom, backgroundColor: "#020617" }}
+                    resizeMode="contain"
+                  />
+                </ScrollView>
+              </ScrollView>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
 
       <InAppGoogleAuthModal
         visible={socialModal.visible}

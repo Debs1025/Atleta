@@ -7,8 +7,6 @@ import {
   StyleSheet,
   Dimensions,
   Platform,
-  Modal,
-  Pressable,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Svg, {
@@ -324,7 +322,6 @@ export const EventTimeHistorySection: React.FC<EventTimeHistorySectionProps> = (
 
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [isDropdownModalOpen, setIsDropdownModalOpen] = useState<boolean>(false);
 
   // Strictly Real Data Fetching from Firestore Match_Logs & matches prop
   useEffect(() => {
@@ -694,109 +691,8 @@ export const EventTimeHistorySection: React.FC<EventTimeHistorySectionProps> = (
       </Text>
 
       {/* ─────────────────────────────────────────────────────────────
-          2. EVENT TYPE DROPDOWN TRIGGER & QUICK PILLS
+          2. EVENT TYPE HORIZONTAL QUICK PILLS
       ───────────────────────────────────────────────────────────── */}
-      <View style={{ marginBottom: 12 }}>
-        <TouchableOpacity
-          style={styles.dropdownTrigger}
-          onPress={() => setIsDropdownModalOpen(true)}
-          activeOpacity={0.8}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <Ionicons name="filter" size={16} color="#00C8FF" />
-            <View>
-              <Text style={styles.dropdownTriggerSub}>EVENT TYPE</Text>
-              <Text style={styles.dropdownTriggerTitle}>{selectedEventOption.label}</Text>
-            </View>
-          </View>
-          <View style={styles.dropdownTriggerBadge}>
-            <Text style={styles.dropdownTriggerBadgeText}>CHOOSE</Text>
-            <Ionicons name="chevron-down" size={14} color="#00C8FF" />
-          </View>
-        </TouchableOpacity>
-      </View>
-
-      {/* Modal Dropdown Picker */}
-      <Modal
-        visible={isDropdownModalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setIsDropdownModalOpen(false)}
-      >
-        <Pressable
-          style={styles.modalBackdrop}
-          onPress={() => setIsDropdownModalOpen(false)}
-        >
-          <Pressable style={styles.modalContent} onPress={(e) => e.stopPropagation()}>
-            <View style={styles.modalHeader}>
-              <View>
-                <Text style={styles.modalTitle}>Select Event Type</Text>
-                <Text style={styles.modalSubtitle}>
-                  Filter stats for {sportCategory}
-                </Text>
-              </View>
-              <TouchableOpacity
-                onPress={() => setIsDropdownModalOpen(false)}
-                style={styles.modalCloseBtn}
-              >
-                <Ionicons name="close" size={20} color="#94A3B8" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
-              {availableEvents.map((evt) => {
-                const isSelected = selectedEventKey === evt.key;
-                return (
-                  <TouchableOpacity
-                    key={evt.key}
-                    style={[
-                      styles.modalOptionItem,
-                      isSelected && styles.modalOptionItemSelected,
-                    ]}
-                    onPress={() => {
-                      setSelectedEventKey(evt.key);
-                      setIsDropdownModalOpen(false);
-                    }}
-                    activeOpacity={0.7}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                      <View
-                        style={[
-                          styles.modalOptionIconBox,
-                          isSelected && styles.modalOptionIconBoxSelected,
-                        ]}
-                      >
-                        <Ionicons
-                          name={evt.iconName || "trophy-outline"}
-                          size={16}
-                          color={isSelected ? "#00C8FF" : "#64748B"}
-                        />
-                      </View>
-                      <View>
-                        <Text
-                          style={[
-                            styles.modalOptionLabel,
-                            isSelected && styles.modalOptionLabelSelected,
-                          ]}
-                        >
-                          {evt.label}
-                        </Text>
-                        <Text style={styles.modalOptionSub}>
-                          {evt.shortLabel} {evt.isDistance ? "• Distance Event" : "• Timed Event"}
-                        </Text>
-                      </View>
-                    </View>
-                    {isSelected && (
-                      <Ionicons name="checkmark-circle" size={20} color="#00C8FF" />
-                    )}
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}

@@ -36,6 +36,8 @@ export interface AccountUser {
   location?: string;
   category?: string;
   sport_type?: string;
+  sports?: string[];
+  stats_by_sport?: Record<string, any>;
   sports_focus?: string;
   avatar_url?: string;
   current_institution?: string;
@@ -78,7 +80,7 @@ export interface AccountContextType {
   isRefreshing: boolean;
   error: string | null;
   refreshAccount: (showLoading?: boolean) => Promise<AccountUser | null>;
-  updateAccount: (updates: Partial<AccountUser>) => Promise<AccountUser>;
+  updateAccount: (updates: Partial<AccountUser>, options?: { skipApiSync?: boolean }) => Promise<AccountUser>;
   setAccount: React.Dispatch<React.SetStateAction<AccountUser | null>>;
 }
 
@@ -197,9 +199,14 @@ export function AccountProvider({ children }: { children: ReactNode }) {
             const data = snap.data();
             setAccount((prev) => {
               if (!prev) return null;
+              const prevStatusLower = String(prev.status || prev.account_status || "").toLowerCase();
+              const isPrevDeclined = prevStatusLower === "rejected" || prevStatusLower === "declined";
               const updated: AccountUser = {
                 ...prev,
                 ...data,
+                status: isPrevDeclined ? prev.status : (data.status || prev.status),
+                account_status: isPrevDeclined ? prev.account_status : (data.account_status || prev.account_status),
+                rejection_reason: prev.rejection_reason || data.rejection_reason,
                 category: data.category || data.sport_type || data.sports_focus || prev.category,
                 avatar_url: data.avatar_url || prev.avatar_url,
                 eligible_documents: data.eligible_documents || data.documents || prev.eligible_documents,
@@ -320,6 +327,26 @@ export function AccountProvider({ children }: { children: ReactNode }) {
         const avatarUrl = profileData.avatar_url || userData.avatar_url || userData.profile_image || apiData?.avatar_url || "";
         const sportCategory = profileData.category || profileData.sport_type || profileData.sports_focus || userData.sport_type || apiData?.sport_type || apiData?.category || "BASKETBALL";
 
+        const rawStatusCandidates = [
+          userData.status,
+          userData.account_status,
+          apiData?.status,
+          apiData?.account_status,
+          profileData.status,
+          profileData.account_status,
+          payload?.status,
+          payload?.account_status,
+        ].map((s) => String(s || "").toLowerCase().trim());
+        const hasDeclinedStatus = rawStatusCandidates.some((s) => s === "rejected" || s === "declined");
+        const resolvedStatus = hasDeclinedStatus
+          ? "rejected"
+          : (userData.status || apiData?.status || profileData.status || payload?.status || "pending");
+        const resolvedAccountStatus = hasDeclinedStatus
+          ? "Rejected"
+          : (userData.account_status || userData.status || profileData.account_status || payload?.account_status || "Active");
+        const resolvedRejectionReason =
+          userData.rejection_reason || apiData?.rejection_reason || profileData.rejection_reason || payload?.rejection_reason || "";
+
         const merged: AccountUser = {
           uid: canonicalId,
           cleanUid,
@@ -343,6 +370,14 @@ export function AccountProvider({ children }: { children: ReactNode }) {
           avatar_url: avatarUrl,
           category: sportCategory,
           sport_type: sportCategory,
+          sports: Array.isArray(profileData.sports) && profileData.sports.length > 0
+            ? profileData.sports
+            : Array.isArray(userData.sports) && userData.sports.length > 0
+              ? userData.sports
+              : Array.isArray(apiData?.sports) && apiData.sports.length > 0
+                ? apiData.sports
+                : (sportCategory ? [sportCategory] : []),
+          stats_by_sport: profileData.stats_by_sport || userData.stats_by_sport || apiData?.stats_by_sport || undefined,
           sports_focus: sportCategory,
           height_cm: profileData.height_cm ?? userData.height_cm ?? apiData?.height_cm ?? null,
           weight_kg: profileData.weight_kg ?? userData.weight_kg ?? apiData?.weight_kg ?? null,
@@ -356,11 +391,13 @@ export function AccountProvider({ children }: { children: ReactNode }) {
           national_sports_league: profileData.national_sports_league || userData.national_sports_league || "",
           coaching_philosophy: profileData.coaching_philosophy || userData.coaching_philosophy || "",
           coachingPhilosophy: profileData.coachingPhilosophy || userData.coachingPhilosophy || "",
-          account_status: userData.account_status || userData.status || profileData.account_status || "Active",
-          is_approved: userData.is_approved ?? userData.isApproved ?? true,
           ...apiData,
           ...userData,
           ...profileData,
+          account_status: resolvedAccountStatus,
+          status: resolvedStatus,
+          rejection_reason: resolvedRejectionReason,
+          is_approved: hasDeclinedStatus ? false : (userData.is_approved ?? userData.isApproved ?? true),
         };
 
         setAccount(merged);
@@ -392,7 +429,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
 
   // 4. Update Profile Mutation with Instant State Re-render
   const updateAccount = useCallback(
-    async (updates: Partial<AccountUser>): Promise<AccountUser> => {
+    async (updates: Partial<AccountUser>, options?: { skipApiSync?: boolean }): Promise<AccountUser> => {
       let nextAccount: AccountUser | null = null;
       setAccount((prev) => {
         const merged = {
@@ -420,7 +457,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
         if (nextAccount) {
           CacheManager.set("account", nextAccount, { userId: cleanUid, ttlMs: 15 * 60 * 1000 }).catch(() => null);
         }
-        // Direct Firestore writes to canonical Users collection
+        // Direct Firestore client writes run non-blocking so REST callers are not stalled by client cache/rules
         const userPayload = sanitizeForFirestore({
           first_name: updates.first_name,
           last_name: updates.last_name,
@@ -440,39 +477,35 @@ export function AccountProvider({ children }: { children: ReactNode }) {
           updated_at: new Date().toISOString(),
         });
 
-        // Direct Firestore writes to Subtype Profile collection
         const profileCollection = role === "coach" ? "Coach_Profiles" : "Athlete_Profiles";
         const profilePayload = sanitizeForFirestore({
           ...updates,
           updated_at: new Date().toISOString(),
         });
 
-        try {
-          await Promise.all([
-            setDoc(doc(db, "Users", cleanUid), userPayload, { merge: true }),
-            setDoc(doc(db, profileCollection, canonicalId), profilePayload, { merge: true }),
-            setDoc(doc(db, profileCollection, cleanUid), profilePayload, { merge: true }),
-          ]);
-        } catch (fsErr) {
-          console.warn("Firestore updateAccount notice:", fsErr);
-        }
+        Promise.all([
+          setDoc(doc(db, "Users", cleanUid), userPayload, { merge: true }).catch(() => null),
+          setDoc(doc(db, profileCollection, canonicalId), profilePayload, { merge: true }).catch(() => null),
+          setDoc(doc(db, profileCollection, cleanUid), profilePayload, { merge: true }).catch(() => null),
+        ]).catch(() => null);
 
-        // Background sync with REST API
-        try {
-          if (role === "athlete") {
-            await requestAuthenticatedJson("/athletes/profile", "PATCH", updates).catch(() => null);
-          } else if (role === "coach") {
-            await requestAuthenticatedJson("/coaches/profile", "PATCH", updates).catch(() => null);
+        if (!options?.skipApiSync) {
+          try {
+            if (role === "athlete") {
+              await requestAuthenticatedJson("/athletes/profile", "PATCH", updates).catch(() => null);
+            } else if (role === "coach") {
+              await requestAuthenticatedJson("/coaches/profile", "PATCH", updates).catch(() => null);
+            }
+          } catch (apiErr) {
+            console.warn("REST API updateAccount notice:", apiErr);
           }
-        } catch (apiErr) {
-          console.warn("REST API updateAccount notice:", apiErr);
         }
 
         // Update legacy AsyncStorage keys for cross-component parity
         if (role === "athlete") {
-          await AsyncStorage.setItem("atleta_offline_athlete_profile_cache", JSON.stringify(nextAccount)).catch(() => null);
+          AsyncStorage.setItem("atleta_offline_athlete_profile_cache", JSON.stringify(nextAccount)).catch(() => null);
         } else if (role === "coach") {
-          await AsyncStorage.setItem("atleta_offline_coach_profile_cache", JSON.stringify(nextAccount)).catch(() => null);
+          AsyncStorage.setItem("atleta_offline_coach_profile_cache", JSON.stringify(nextAccount)).catch(() => null);
         }
       }
 

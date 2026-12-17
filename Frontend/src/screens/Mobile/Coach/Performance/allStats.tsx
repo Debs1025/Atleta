@@ -67,7 +67,7 @@ export const AllStats: React.FC<AllStatsProps> = ({
     const stl = Number(avg?.spg ?? avg?.steals_per_game ?? 0);
     const blk = Number(avg?.bpg ?? avg?.blocks_per_game ?? 0);
     const to = Number(avg?.tpg ?? avg?.turnovers_per_game ?? 0);
-    const fgPct = Number(avg?.fg_percentage ?? 50);
+    const fgPct = Number(avg?.fg_percentage ?? 0);
     const missedFgFactor = ((100 - fgPct) / 100) * (pts / 2);
     const calculated = pts + reb + ast + stl + blk - to - missedFgFactor;
     return Math.max(0, calculated).toFixed(1);
@@ -838,10 +838,14 @@ export const AllStats: React.FC<AllStatsProps> = ({
             />
 
             <Text style={styles.inputLabel}>TARGET SESSION INTENSITY (1 - 10)</Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.intensityPillScroll}
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                justifyContent: "space-between",
+                rowGap: 10,
+                marginBottom: 16,
+              }}
             >
               {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((num) => {
                 const isActive = targetIntensity === num;
@@ -850,6 +854,7 @@ export const AllStats: React.FC<AllStatsProps> = ({
                     key={num}
                     style={[
                       styles.intensityPill,
+                      { width: "18%", marginRight: 0 },
                       isActive && styles.intensityPillActive,
                     ]}
                     onPress={() => setTargetIntensity(num)}
@@ -866,7 +871,7 @@ export const AllStats: React.FC<AllStatsProps> = ({
                   </TouchableOpacity>
                 );
               })}
-            </ScrollView>
+            </View>
 
             <TouchableOpacity
               style={styles.logCtaButton}

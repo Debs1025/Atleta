@@ -13,6 +13,7 @@ import { AthleteHomePage } from "../Athlete/Dashboard/AthleteHomePage";
 import { CoachMainPage } from "../Coach/Dashboard/CoachMainPage";
 import { clearDiscoveryMemoryCache } from "../Coach/Discovery/DiscoveryContext";
 import { clearCoachesMemoryCache } from "../Athlete/Teams/Teams";
+import { CacheManager } from "../../../utils/cacheManager";
 import { verifyCoachApprovalRealtime, isCoachAccountApproved } from "./coachVerification";
 import { useAccount } from "../../../context/AccountContext";
 
@@ -51,6 +52,7 @@ export function AuthEntry() {
     clearFirebaseClientCaches();
     clearDiscoveryMemoryCache();
     clearCoachesMemoryCache();
+    await CacheManager.clearAll().catch(() => null);
     setAccount(null);
     try {
       await AsyncStorage.clear();
@@ -117,14 +119,17 @@ export function AuthEntry() {
               try {
                 const realtimeCheck = await verifyCoachApprovalRealtime(rawUid);
                 const tokenApproved = isCoachAccountApproved(payload);
-                if (!realtimeCheck.isApproved && !tokenApproved) {
+                const payloadStatus = String(payload?.status || payload?.account_status || "").toLowerCase();
+                const isDeclined =
+                  realtimeCheck.status === "rejected" ||
+                  realtimeCheck.status === "declined" ||
+                  payloadStatus === "rejected" ||
+                  payloadStatus === "declined";
+                if (!realtimeCheck.isApproved && !tokenApproved && !isDeclined) {
                   await handleLogout();
-                  const isDeclined = realtimeCheck.status === "rejected" || realtimeCheck.status === "declined";
                   Alert.alert(
                     "Pending Verification",
-                    isDeclined
-                      ? "Your coach account application was declined by the system administrator."
-                      : "Your account is currently pending System Admin verification."
+                    "Your account is currently pending System Admin verification."
                   );
                   setBooting(false);
                   return;
@@ -166,9 +171,19 @@ export function AuthEntry() {
             setScreen("signup");
           }}
           onGoReset={() => setScreen("reset")}
-          onAuthenticated={async (role) => {
+          onAuthenticated={async (role, loginUser) => {
             try {
-              await refreshAccount(true);
+              const refreshed = await refreshAccount(true);
+              const lStatus = String(loginUser?.status || loginUser?.account_status || "").toLowerCase();
+              if (loginUser && (lStatus === "rejected" || lStatus === "declined")) {
+                setAccount((prev) => ({
+                  ...(prev || refreshed || {}),
+                  ...loginUser,
+                  status: "rejected",
+                  account_status: "Rejected",
+                  rejection_reason: loginUser.rejection_reason || (prev || refreshed)?.rejection_reason || "",
+                } as any));
+              }
             } catch (e) {
               console.warn("Account pre-hydration notice:", e);
             }
@@ -183,7 +198,7 @@ export function AuthEntry() {
             setScreen("login");
           }}
           initialSocialData={socialSignupData}
-          onAuthenticated={async (role) => {
+          onAuthenticated={async (role: AuthRole) => {
             try {
               await refreshAccount(true);
             } catch (e) {

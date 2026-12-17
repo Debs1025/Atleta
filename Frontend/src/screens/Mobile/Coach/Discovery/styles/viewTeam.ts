@@ -6,16 +6,10 @@ const fontPlatform = Platform.select({
   default: 'sans-serif',
 });
 
-const fontBoldPlatform = Platform.select({
-  ios: 'System',
-  android: "sans-serif-medium",
-  default: 'sans-serif',
-});
-
 export const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#070D19',
+    backgroundColor: '#080F21',
   },
   headerBar: {
     flexDirection: 'row',
@@ -23,16 +17,16 @@ export const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 20,
     paddingBottom: 14,
-    backgroundColor: '#070D19',
+    backgroundColor: '#080F21',
     borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
+    borderBottomColor: '#1E293B',
   },
   headerTitle: {
     color: '#FFFFFF',
-    fontSize: 21,
+    fontSize: 20,
     fontWeight: '900',
     letterSpacing: 1,
-    fontFamily: fontBoldPlatform,
+    fontFamily: fontPlatform,
   },
   backButton: {
     flexDirection: 'row',
@@ -40,112 +34,274 @@ export const styles = StyleSheet.create({
     gap: 12,
   },
   scrollContent: {
-    paddingHorizontal: 16,
-    paddingBottom: 120,
+    paddingHorizontal: 20,
+    paddingTop: 22,
+    paddingBottom: 90,
   },
-  heroCard: {
-    backgroundColor: '#0F172A',
-    borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: '#00C8FF',
-    padding: 20,
-    marginTop: 12,
-    marginBottom: 14,
-    flexDirection: 'row',
+
+  // Simple centered Team Header Block (matches TeamDetails.tsx)
+  teamHeaderBlock: {
     alignItems: 'center',
-    gap: 14,
+    marginBottom: 22,
   },
   iconBadgeBox: {
-    width: 50,
-    height: 50,
-    borderRadius: 12,
-    backgroundColor: '#1E293B',
+    width: 78,
+    height: 78,
+    borderRadius: 18,
+    backgroundColor: '#111C35',
+    borderWidth: 1,
+    borderColor: '#1E293B',
     justifyContent: 'center',
     alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#334155',
+    marginBottom: 14,
+    overflow: 'hidden',
   },
   teamTitle: {
     color: '#FFFFFF',
-    fontSize: 17,
+    fontSize: 22,
     fontWeight: '900',
-    letterSpacing: 0.5,
-    fontFamily: fontBoldPlatform,
+    textAlign: 'center',
+    marginBottom: 4,
+    fontFamily: fontPlatform,
   },
   divisionTag: {
-    color: '#00C8FF',
+    color: '#38BDF8',
     fontSize: 11,
     fontWeight: '800',
-    marginTop: 3,
     letterSpacing: 1,
+    textAlign: 'center',
+    marginBottom: 10,
   },
-  infoCard: {
-    backgroundColor: '#0F172A',
+  teamDescription: {
+    color: '#94A3B8',
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
+    paddingHorizontal: 10,
+  },
+
+  // Clean Flat Stats Row
+  statsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 24,
+  },
+  statCard: {
+    flex: 1,
+    backgroundColor: '#111C35',
     borderRadius: 14,
     borderWidth: 1,
     borderColor: '#1E293B',
-    padding: 16,
-    marginBottom: 16,
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+  },
+  statLabel: {
+    color: '#94A3B8',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+    marginBottom: 5,
+  },
+  statValue: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  statValueAccent: {
+    color: '#38BDF8',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+
+  // Section Headers (matches TeamDetails.tsx)
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  sectionTitle: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  sectionMeta: {
+    color: '#64748B',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+
+  // Simple Coach Card
+  coachCard: {
+    backgroundColor: '#111C35',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#1E293B',
+    padding: 15,
+    marginBottom: 24,
   },
   coachRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
-    marginBottom: 14,
+    gap: 12,
   },
   coachAvatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    width: 48,
+    height: 48,
+    borderRadius: 12,
     backgroundColor: '#1E293B',
     justifyContent: 'center',
     alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#334155',
+    overflow: 'hidden',
   },
-  sectionHeader: {
+  coachInitials: {
+    color: '#38BDF8',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  coachName: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  coachSubtitle: {
     color: '#94A3B8',
     fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 1,
-    marginBottom: 10,
+    marginTop: 2,
   },
+  coachExp: {
+    color: '#38BDF8',
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 3,
+  },
+  coachQuote: {
+    color: '#94A3B8',
+    fontSize: 12.5,
+    fontStyle: 'italic',
+    lineHeight: 18,
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#1E293B',
+  },
+
+  // Clean Roster Cards (matches Discovery Players cards)
   rosterCard: {
-    backgroundColor: '#0F172A',
-    borderRadius: 12,
+    backgroundColor: '#111C35',
+    borderRadius: 14,
     borderWidth: 1,
     borderColor: '#1E293B',
-    padding: 12,
+    padding: 14,
+    marginBottom: 10,
+  },
+  rosterTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 8,
+    gap: 10,
   },
-  jerseyBadge: {
-    width: 38,
-    height: 38,
-    borderRadius: 8,
-    backgroundColor: '#00C8FF20',
-    borderWidth: 1,
-    borderColor: '#00C8FF50',
+  playerAvatar: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: '#1E293B',
     justifyContent: 'center',
     alignItems: 'center',
+    overflow: 'hidden',
   },
-  jerseyText: {
-    color: '#00C8FF',
-    fontSize: 12,
-    fontWeight: '900',
+  playerAvatarText: {
+    color: '#38BDF8',
+    fontSize: 13,
+    fontWeight: '800',
   },
   playerName: {
     color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 14.5,
     fontWeight: '800',
     fontFamily: fontPlatform,
   },
   playerPosition: {
     color: '#94A3B8',
-    fontSize: 11,
+    fontSize: 12,
     marginTop: 2,
+  },
+  ovrText: {
+    color: '#38BDF8',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  ovrSub: {
+    color: '#64748B',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  rosterStatRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#1E293B',
+  },
+  rosterStatCell: {
+    flex: 1,
+  },
+  rosterStatLabel: {
+    color: '#64748B',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  rosterStatValue: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+
+  // Clean Recent Matches / Meets List
+  matchCard: {
+    backgroundColor: '#111C35',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#1E293B',
+    padding: 14,
+    marginBottom: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  matchTitle: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  matchSub: {
+    color: '#94A3B8',
+    fontSize: 11.5,
+    marginTop: 3,
+  },
+  matchResultText: {
+    color: '#38BDF8',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+
+  emptyBox: {
+    padding: 20,
+    alignItems: 'center',
+    backgroundColor: '#111C35',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#1E293B',
+    marginBottom: 18,
+  },
+  emptyText: {
+    color: '#94A3B8',
+    fontSize: 13,
   },
 });
 

@@ -19,6 +19,8 @@ import {
   SPORT_METRICS,
   RankingSortMetric,
   getDefaultMetricForSport,
+  athleteHasSport,
+  resolveAthleteForSport,
 } from './discoveryTypes';
 import { AdvancedFilterModal } from './AdvancedFilterModal';
 import { getSportsOfflineFirst } from '../../../../services/firebaseClient';
@@ -155,23 +157,12 @@ export const RankingPage: React.FC<RankingProps> = ({
 
   const normSport = (s: string) => (s || '').toUpperCase().replace(/&/g, 'AND').replace(/\s+/g, '').trim();
 
-  // Dynamic ranking and filtering logic across ALL athletes (including those with coaches)
+  // Dynamic ranking and filtering logic across ALL athletes (supports multi-sport athletes)
   const allRankedAthletes = useMemo(() => {
-    const selNorm = normSport(selectedSport);
-
     return sourceAthletes
-      .filter((a) => {
-        const athNorm = normSport(a.sport_category);
-        let sportMatches = false;
-        if (selNorm.includes('SWIM')) sportMatches = athNorm.includes('SWIM');
-        else if (selNorm.includes('TRACK') || selNorm.includes('FIELD')) sportMatches = athNorm.includes('TRACK') || athNorm.includes('FIELD');
-        else if (selNorm.includes('BASKET')) sportMatches = athNorm.includes('BASKET') || !athNorm;
-        else sportMatches = athNorm === selNorm;
-
-        if (!sportMatches) return false;
-
-        return matchesAthleteFilters(a, advancedFilters, localSearch);
-      })
+      .filter((a) => athleteHasSport(a, selectedSport))
+      .map((a) => resolveAthleteForSport(a, selectedSport))
+      .filter((a) => matchesAthleteFilters(a, advancedFilters, localSearch))
       .sort((a, b) => {
         if (effectiveMetric === 'PPG') {
           const diff = Number(b.stats?.ppg || 0) - Number(a.stats?.ppg || 0);
@@ -199,25 +190,25 @@ export const RankingPage: React.FC<RankingProps> = ({
           return Number(b.stats?.ppg || 0) - Number(a.stats?.ppg || 0);
         }
         if (effectiveMetric === 'TIME_50M') {
-          return parseTimeToSeconds(a.stats?.times_50m_free) - parseTimeToSeconds(b.stats?.times_50m_free);
+          return parseTimeToSeconds(a.stats?.times_50m_free || a.stats?.pb_50m_free || a.averages?.pb_50m_free) - parseTimeToSeconds(b.stats?.times_50m_free || b.stats?.pb_50m_free || b.averages?.pb_50m_free);
         }
         if (effectiveMetric === 'TIME_100M') {
-          return parseTimeToSeconds(a.stats?.times_100m) - parseTimeToSeconds(b.stats?.times_100m);
+          return parseTimeToSeconds(a.stats?.times_100m || a.stats?.pb_100m || a.stats?.pb_100m_free || a.averages?.pb_100m || a.averages?.pb_100m_free) - parseTimeToSeconds(b.stats?.times_100m || b.stats?.pb_100m || b.stats?.pb_100m_free || b.averages?.pb_100m || b.averages?.pb_100m_free);
         }
         if (effectiveMetric === 'TIME_200M') {
-          return parseTimeToSeconds(a.stats?.times_200m) - parseTimeToSeconds(b.stats?.times_200m);
+          return parseTimeToSeconds(a.stats?.times_200m || a.stats?.pb_200m || a.averages?.pb_200m) - parseTimeToSeconds(b.stats?.times_200m || b.stats?.pb_200m || b.averages?.pb_200m);
         }
         if (effectiveMetric === 'TIME_400M') {
-          return parseTimeToSeconds(a.stats?.times_400m) - parseTimeToSeconds(b.stats?.times_400m);
+          return parseTimeToSeconds(a.stats?.times_400m || a.stats?.pb_400m || a.averages?.pb_400m) - parseTimeToSeconds(b.stats?.times_400m || b.stats?.pb_400m || b.averages?.pb_400m);
         }
         if (effectiveMetric === 'SPIKE_KILLS') {
-          return Number(b.stats?.spike_kills || 0) - Number(a.stats?.spike_kills || 0);
+          return Number(b.stats?.kills ?? b.stats?.spike_kills ?? b.stats?.ppg ?? 0) - Number(a.stats?.kills ?? a.stats?.spike_kills ?? a.stats?.ppg ?? 0);
         }
         if (effectiveMetric === 'BLOCK_POINTS') {
-          return Number(b.stats?.block_points || 0) - Number(a.stats?.block_points || 0);
+          return Number(b.stats?.blocks ?? b.stats?.block_points ?? b.averages?.bpg ?? 0) - Number(a.stats?.blocks ?? a.stats?.block_points ?? a.averages?.bpg ?? 0);
         }
         if (effectiveMetric === 'SERVICE_ACES') {
-          return Number(b.stats?.service_aces || 0) - Number(a.stats?.service_aces || 0);
+          return Number(b.stats?.aces ?? b.stats?.service_aces ?? b.stats?.ast ?? 0) - Number(a.stats?.aces ?? a.stats?.service_aces ?? a.stats?.ast ?? 0);
         }
         if (effectiveMetric === 'POINTS_SCORED') {
           return Number(b.stats?.points_scored || 0) - Number(a.stats?.points_scored || 0);
@@ -271,37 +262,41 @@ export const RankingPage: React.FC<RankingProps> = ({
       case 'FG_PCT':
         return {
           main: `${athlete.stats?.fg_pct ?? 0}% FG`,
-          sub: `${athlete.stats?.ppg ?? 0} PPG • ${athlete.efficiency_pct ?? 75}% EFF`,
+          sub: `${athlete.stats?.ppg ?? 0} PPG • ${athlete.efficiency_pct ?? 0}% EFF`,
         };
       case 'EFF': {
         const sc = String(athlete.sport_category || '').toUpperCase();
-        let subText = `${athlete.calculated_per ?? 25} PER`;
+        let subText = `${athlete.calculated_per ?? 0} PER`;
         if (sc.includes('VOLLEY')) {
-          subText = `${ath.stats?.digs ?? 0} DIGS • ${ath.stats?.spike_kills ?? 0} KILLS`;
+          const vDigs = athlete.stats?.digs ?? athlete.stats?.rpg ?? 0;
+          const vKills = athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0;
+          subText = `${vDigs} DIGS • ${vKills} KILLS`;
         } else if (sc.includes('SWIM')) {
-          subText = athlete.stats?.times_50m_free ? `${athlete.stats.times_50m_free} 50M` : 'SWIMMING';
+          const t50 = athlete.stats?.times_50m_free || athlete.stats?.pb_50m_free || athlete.averages?.pb_50m_free;
+          subText = t50 ? `${t50} 50M` : 'SWIMMING';
         } else if (sc.includes('TRACK') || sc.includes('FIELD')) {
-          subText = athlete.stats?.times_100m ? `${athlete.stats.times_100m} 100M` : 'TRACK';
+          const t100 = athlete.stats?.times_100m || athlete.stats?.pb_100m || athlete.averages?.pb_100m;
+          subText = t100 ? `${t100} 100M` : 'TRACK';
         }
         return {
-          main: `${athlete.efficiency_pct ?? 75}% EFF`,
+          main: `${athlete.efficiency_pct ?? 0}% EFF`,
           sub: subText,
         };
       }
       case 'SPIKE_KILLS':
         return {
-          main: `${athlete.stats?.spike_kills ?? 0} KILLS`,
-          sub: `${athlete.stats?.block_points ?? 0} BLOCKS • ${athlete.stats?.service_aces ?? 0} ACES`,
+          main: `${athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0} KILLS`,
+          sub: `${athlete.stats?.blocks ?? athlete.stats?.block_points ?? athlete.averages?.bpg ?? 0} BLOCKS • ${athlete.stats?.aces ?? athlete.stats?.service_aces ?? athlete.stats?.ast ?? 0} ACES`,
         };
       case 'BLOCK_POINTS':
         return {
-          main: `${athlete.stats?.block_points ?? 0} BLOCKS`,
-          sub: `${athlete.stats?.spike_kills ?? 0} KILLS • ${athlete.stats?.service_aces ?? 0} ACES`,
+          main: `${athlete.stats?.blocks ?? athlete.stats?.block_points ?? athlete.averages?.bpg ?? 0} BLOCKS`,
+          sub: `${athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0} KILLS • ${athlete.stats?.aces ?? athlete.stats?.service_aces ?? athlete.stats?.ast ?? 0} ACES`,
         };
       case 'SERVICE_ACES':
         return {
-          main: `${athlete.stats?.service_aces ?? 0} ACES`,
-          sub: `${athlete.stats?.spike_kills ?? 0} KILLS • ${athlete.stats?.block_points ?? 0} BLOCKS`,
+          main: `${athlete.stats?.aces ?? athlete.stats?.service_aces ?? athlete.stats?.ast ?? 0} ACES`,
+          sub: `${athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0} KILLS • ${athlete.stats?.blocks ?? athlete.stats?.block_points ?? athlete.averages?.bpg ?? 0} BLOCKS`,
         };
       case 'POINTS_SCORED':
         return {

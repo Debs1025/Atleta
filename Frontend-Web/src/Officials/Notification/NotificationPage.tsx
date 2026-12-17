@@ -123,7 +123,7 @@ export const NotificationPage: React.FC = () => {
       setUploadSuccessModal({ matchName, coachName });
 
       // Background fulfillment
-      fulfillScoresheetRequest(reqId, file, matchId)
+      fulfillScoresheetRequest(reqId, file, matchId, false)
         .then(() => refresh())
         .catch((err: any) => {
           console.error('Scoresheet background fulfillment error:', err);
@@ -131,6 +131,31 @@ export const NotificationPage: React.FC = () => {
     } catch (err: any) {
       console.error('Scoresheet fulfillment failed:', err);
       setUploadError(err?.message || 'Failed to upload and share scoresheet.');
+    } finally {
+      setUploadingId(null);
+    }
+  };
+
+  const handleAutoSendScopedScoresheet = async (notif: OfficialNotificationItem) => {
+    const notifId = notif.notification_id;
+    const reqId = notif.request_id || notif.requestId || notif.reference_id || notifId.replace(/^notif_req_/, '').replace(/^req_/, '');
+    const matchId = notif.match_id || notif.matchId || notif.reference_id || reqId;
+    const coachName = notif.requested_by_coach || notif.coach_name || 'Assigned Coach';
+    const matchName = notif.match_context || notif.match_name || 'Match';
+
+    try {
+      setUploadingId(notifId);
+      setUploadError(null);
+      setSuccessNotifId(notifId);
+      markSingleRead(notifId);
+
+      setUploadSuccessModal({ matchName, coachName });
+
+      await fulfillScoresheetRequest(reqId, undefined, matchId, true);
+      await refresh();
+    } catch (err: any) {
+      console.error('Scoped scoresheet fulfillment failed:', err);
+      setUploadError(err?.message || 'Failed to generate and share coach-scoped scoresheet.');
     } finally {
       setUploadingId(null);
     }
@@ -410,6 +435,29 @@ export const NotificationPage: React.FC = () => {
                         </div>
                       </div>
 
+                      {/* Scoped Coach Teams & Players Guidance Box */}
+                      {(Array.isArray(notif.coach_teams) && notif.coach_teams.length > 0) || (Array.isArray(notif.coach_players) && notif.coach_players.length > 0) ? (
+                        <div style={{
+                          backgroundColor: 'rgba(0, 200, 255, 0.06)',
+                          border: '1px solid rgba(2, 132, 199, 0.25)',
+                          borderRadius: '4px',
+                          padding: '8px 12px',
+                          marginBottom: '12px',
+                          fontSize: '11.5px',
+                          color: '#0F172A',
+                        }}>
+                          <div style={{ fontWeight: 800, color: '#0369A1', textTransform: 'uppercase', marginBottom: '3px', letterSpacing: '0.03em' }}>
+                            Coach Scope (Only Share These Teams / Players):
+                          </div>
+                          {Array.isArray(notif.coach_teams) && notif.coach_teams.length > 0 && (
+                            <div><strong>Teams:</strong> {notif.coach_teams.join(', ')}</div>
+                          )}
+                          {Array.isArray(notif.coach_players) && notif.coach_players.length > 0 && (
+                            <div><strong>Players ({notif.coach_players.length}):</strong> {notif.coach_players.map((p: any) => p.player_name).filter(Boolean).join(', ')}</div>
+                          )}
+                        </div>
+                      ) : null}
+
                       {/* Hidden File Input for Direct Scoresheet Upload */}
                       <input
                         type="file"
@@ -433,6 +481,31 @@ export const NotificationPage: React.FC = () => {
                           <button
                             type="button"
                             disabled={isUploadingThis || isRejectingThis}
+                            onClick={() => handleAutoSendScopedScoresheet(notif)}
+                            style={{
+                              ...styles.reviewBtn,
+                              backgroundColor: '#0284C7',
+                              color: '#FFFFFF',
+                              borderColor: '#0284C7',
+                            }}
+                          >
+                            {isUploadingThis ? (
+                              <>
+                                <Loader2 style={{ width: 14, height: 14, animation: 'spin 1s linear infinite' }} />
+                                <span>SENDING SCOPED PDF...</span>
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 style={{ width: 14, height: 14 }} />
+                                <span>{isFulfilled ? 'RE-SEND COACH SCOPED PDF' : "SEND COACH'S TEAM/PLAYERS PDF"}</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                        {!isRejected && (
+                          <button
+                            type="button"
+                            disabled={isUploadingThis || isRejectingThis}
                             onClick={() => {
                               fileInputRefs.current[notif.notification_id]?.click();
                             }}
@@ -447,12 +520,12 @@ export const NotificationPage: React.FC = () => {
                             ) : isFulfilled ? (
                               <>
                                 <CheckCircle2 style={{ width: 14, height: 14, color: '#10B981' }} />
-                                <span>RE-ATTACH SCORESHEET</span>
+                                <span>ATTACH CUSTOM FILE</span>
                                 <Plus style={{ width: 14, height: 14, strokeWidth: 3 }} />
                               </>
                             ) : (
                               <>
-                                <span>REVIEW & ATTACH SCORESHEET</span>
+                                <span>ATTACH CUSTOM FILE</span>
                                 <Plus style={{ width: 14, height: 14, strokeWidth: 3 }} />
                               </>
                             )}

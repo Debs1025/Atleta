@@ -213,19 +213,7 @@ export async function submitMatchSession(
   const cleanCoachRawId = String(coachId || (payload as any).coach_id || (payload as any).logged_by_coach_id || '').replace(/^coach_/, '') || 'coach_default';
   const canonicalCoachId = cleanCoachRawId !== 'coach_default' ? `coach_${cleanCoachRawId}` : 'coach_default';
 
-  // Check idempotency cache in Firestore
-  try {
-    const idempotencyDoc = await timedGet(db.collection('Idempotency_Keys').doc(key).get(), 1500);
-    if (idempotencyDoc && idempotencyDoc.exists) {
-      console.log(`ℹ️ [IDEMPOTENCY REPLAY] Returning cached result for key '${key}'`);
-      return idempotencyDoc.data()!.response;
-    }
-  } catch (err: any) {
-    console.warn(`⚠️ [SUBMIT MATCH] Idempotency lookup note:`, err?.message || err);
-  }
-
   const explicitMatchId = (payload as any).match_id;
-  const matchId = explicitMatchId || (await generateStandardId('MATCH'));
   const now = new Date().toISOString();
 
   const isTimedSport = String(payload.sport_type || '').toUpperCase().includes('SWIM') || 
@@ -236,6 +224,27 @@ export async function submitMatchSession(
   const homeTeamName = ((payload as any).home_team_name || (payload as any).home_team || payload.team_id || (isTimedSport ? 'ATLETA' : 'CELTICS')).trim();
   const oppTeamName = ((payload as any).away_team_name || (payload as any).away_team || payload.opponent_team_name || (isTimedSport ? '' : 'HAWKS')).trim();
   const defaultMatchTitle = isTimedSport ? `${homeTeamName} Meet` : `${homeTeamName} vs ${oppTeamName}`;
+
+  // Run initial idempotency check & explicit team lookups in parallel
+  const possibleCoachIds = Array.from(new Set([coachId, canonicalCoachId, cleanCoachRawId].filter(Boolean)));
+  const explicitHomeId = payload.team_id || '';
+  let oppTeamId = (payload as any).away_team_id || '';
+
+  const [idempotencyDoc, explicitTeamDoc, coachTeamsSnap, explicitOppDoc] = await Promise.all([
+    timedGet(db.collection('Idempotency_Keys').doc(key).get(), 1500).catch(() => null),
+    explicitHomeId ? timedGet(db.collection('Teams').doc(explicitHomeId).get(), 3000).catch(() => null) : Promise.resolve(null),
+    !explicitHomeId && possibleCoachIds.length > 0
+      ? timedGet(db.collection('Teams').where('coach_id', 'in', possibleCoachIds).get(), 3500).catch(() => null)
+      : Promise.resolve(null),
+    oppTeamName && oppTeamId ? timedGet(db.collection('Teams').doc(oppTeamId).get(), 2500).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  if (idempotencyDoc && idempotencyDoc.exists) {
+    console.log(`ℹ️ [IDEMPOTENCY REPLAY] Returning cached result for key '${key}'`);
+    return idempotencyDoc.data()!.response;
+  }
+
+  const matchId = explicitMatchId || (await generateStandardId('MATCH'));
 
   // Resolve Home and Away Scores
   const homeScore = isTimedSport
@@ -249,133 +258,94 @@ export async function submitMatchSession(
         ? Number((payload as any).away_score)
         : 103);
 
-  // Resolve or create Home Team doc in Teams collection (with case-insensitive matching & coach team reuse)
-  let homeTeamId = payload.team_id;
-  try {
-    // 1. If payload.team_id is provided, verify it exists in Teams
-    if (homeTeamId) {
-      const explicitTeamDoc = await timedGet(db.collection('Teams').doc(homeTeamId).get(), 3000);
-      if (!explicitTeamDoc || !explicitTeamDoc.exists) {
-        homeTeamId = '';
-      }
-    }
+  // Resolve Home Team & Opponent Team using parallel lookups (at most 1 fallback scan shared across both)
+  let homeTeamId = explicitHomeId;
+  let resolvedHomeTeamData: any = null;
+  if (explicitTeamDoc && explicitTeamDoc.exists) {
+    resolvedHomeTeamData = explicitTeamDoc.data();
+  } else {
+    homeTeamId = '';
+  }
 
-    // 2. Look for existing coach teams first (scoped to coach's managed teams)
-    if (!homeTeamId) {
-      const possibleCoachIds = Array.from(new Set([coachId, canonicalCoachId, cleanCoachRawId].filter(Boolean)));
-      const coachTeamsSnap = await timedGet(
-        db.collection('Teams').where('coach_id', 'in', possibleCoachIds).get(),
-        3500
-      );
-
-      if (coachTeamsSnap && !coachTeamsSnap.empty) {
-        const normHomeName = homeTeamName.toLowerCase().trim();
-        const normSport = String(payload.sport_type || '').toLowerCase().trim();
-
-        // Best match: exact case-insensitive name match
-        const exactMatch = coachTeamsSnap.docs.find((d: any) => {
-          const tName = String(d.data().team_name || '').toLowerCase().trim();
-          return tName === normHomeName;
-        });
-
-        // Secondary match: same sport match for coach if homeTeamName matches or is default
-        const sportMatch = coachTeamsSnap.docs.find((d: any) => {
-          const tSport = String(d.data().sport_type || '').toLowerCase().trim();
-          const tName = String(d.data().team_name || '').toLowerCase().trim();
-          return tSport === normSport && (normHomeName.includes(tName) || tName.includes(normHomeName));
-        });
-
-        const chosen = exactMatch || sportMatch;
-        if (chosen) {
-          homeTeamId = chosen.id;
-        }
-      }
-    }
-
-    // 3. Fallback: Search all teams case-insensitively before generating a new team
-    if (!homeTeamId) {
-      const allTeamsSnap = await timedGet(
-        db.collection('Teams').get(),
-        4000
-      );
-
-      if (allTeamsSnap && !allTeamsSnap.empty) {
-        const normHomeName = homeTeamName.toLowerCase().trim();
-        const normSport = String(payload.sport_type || '').toLowerCase().trim();
-        const matchedDoc = allTeamsSnap.docs.find((d: any) => {
-          const tName = String(d.data().team_name || '').toLowerCase().trim();
-          const tSport = String(d.data().sport_type || '').toLowerCase().trim();
-          return tName === normHomeName && (tSport === normSport || !normSport || !tSport);
-        });
-
-        if (matchedDoc) {
-          homeTeamId = matchedDoc.id;
-        }
-      }
-    }
-
-    // 4. Only if no matching team exists in database, create a new team document
-    if (!homeTeamId) {
-      homeTeamId = await generateStandardId('TEAM');
-      await db.collection('Teams').doc(homeTeamId).set({
-        team_id: homeTeamId,
-        team_name: homeTeamName,
-        sport_type: payload.sport_type,
-        division: 'Varsity Division',
-        coach_id: coachId,
-        season_record: { wins: (homeScore ?? 0) >= (awayScore ?? 0) ? 1 : 0, losses: (homeScore ?? 0) < (awayScore ?? 0) ? 1 : 0 },
-        roster_list: [],
-        created_at: now,
-      });
-    }
-  } catch (err: any) {
-    console.warn('⚠️ [SUBMIT MATCH] Home team query fallback:', err?.message || err);
-    if (!homeTeamId) {
-      homeTeamId = await generateStandardId('TEAM');
+  if (!homeTeamId && coachTeamsSnap && !coachTeamsSnap.empty) {
+    const normHomeName = homeTeamName.toLowerCase().trim();
+    const normSport = String(payload.sport_type || '').toLowerCase().trim();
+    const exactMatch = coachTeamsSnap.docs.find((d: any) => String(d.data().team_name || '').toLowerCase().trim() === normHomeName);
+    const sportMatch = coachTeamsSnap.docs.find((d: any) => {
+      const tSport = String(d.data().sport_type || '').toLowerCase().trim();
+      const tName = String(d.data().team_name || '').toLowerCase().trim();
+      return tSport === normSport && (normHomeName.includes(tName) || tName.includes(normHomeName));
+    });
+    const chosen = exactMatch || sportMatch;
+    if (chosen) {
+      homeTeamId = chosen.id;
+      resolvedHomeTeamData = chosen.data();
     }
   }
 
-  // Resolve or create Opponent / Away Team doc in Teams collection
-  let oppTeamId = (payload as any).away_team_id || '';
-  if (oppTeamName) {
-    try {
-      if (oppTeamId) {
-        const explicitOppDoc = await timedGet(db.collection('Teams').doc(oppTeamId).get(), 2500);
-        if (!explicitOppDoc || !explicitOppDoc.exists) {
-          oppTeamId = '';
-        }
-      }
+  if (oppTeamName && !(explicitOppDoc && explicitOppDoc.exists)) {
+    oppTeamId = '';
+  }
 
-      if (!oppTeamId) {
-        const allTeamsSnap = await timedGet(db.collection('Teams').get(), 3500);
-        if (allTeamsSnap && !allTeamsSnap.empty) {
-          const normOppName = oppTeamName.toLowerCase().trim();
-          const matchedOpp = allTeamsSnap.docs.find((d: any) => {
+  // Only scan Teams ONCE if either Home or Opponent still needs case-insensitive resolution
+  if (!homeTeamId || (oppTeamName && !oppTeamId)) {
+    try {
+      const allTeamsSnap = await timedGet(db.collection('Teams').get(), 4000);
+      if (allTeamsSnap && !allTeamsSnap.empty) {
+        if (!homeTeamId) {
+          const normHomeName = homeTeamName.toLowerCase().trim();
+          const normSport = String(payload.sport_type || '').toLowerCase().trim();
+          const matchedDoc = allTeamsSnap.docs.find((d: any) => {
             const tName = String(d.data().team_name || '').toLowerCase().trim();
-            return tName === normOppName;
+            const tSport = String(d.data().sport_type || '').toLowerCase().trim();
+            return tName === normHomeName && (tSport === normSport || !normSport || !tSport);
           });
-          if (matchedOpp) {
-            oppTeamId = matchedOpp.id;
+          if (matchedDoc) {
+            homeTeamId = matchedDoc.id;
+            resolvedHomeTeamData = matchedDoc.data();
           }
         }
-      }
-
-      if (!oppTeamId) {
-        oppTeamId = await generateStandardId('TEAM');
-        await db.collection('Teams').doc(oppTeamId).set({
-          team_id: oppTeamId,
-          team_name: oppTeamName,
-          sport_type: payload.sport_type,
-          division: 'Varsity Division',
-          coach_id: coachId,
-          season_record: { wins: (awayScore ?? 0) > (homeScore ?? 0) ? 1 : 0, losses: (awayScore ?? 0) <= (homeScore ?? 0) ? 1 : 0 },
-          roster_list: [],
-          created_at: now,
-        });
+        if (oppTeamName && !oppTeamId) {
+          const normOppName = oppTeamName.toLowerCase().trim();
+          const matchedOpp = allTeamsSnap.docs.find((d: any) => String(d.data().team_name || '').toLowerCase().trim() === normOppName);
+          if (matchedOpp) oppTeamId = matchedOpp.id;
+        }
       }
     } catch (err: any) {
-      console.warn('⚠️ [SUBMIT MATCH] Opponent team query fallback:', err?.message || err);
+      console.warn('⚠️ [SUBMIT MATCH] Teams query fallback:', err?.message || err);
     }
+  }
+
+  const teamCreationPromises: Promise<any>[] = [];
+  if (!homeTeamId) {
+    homeTeamId = await generateStandardId('TEAM');
+    resolvedHomeTeamData = {
+      team_id: homeTeamId,
+      team_name: homeTeamName,
+      sport_type: payload.sport_type,
+      division: 'Varsity Division',
+      coach_id: coachId,
+      season_record: { wins: (homeScore ?? 0) >= (awayScore ?? 0) ? 1 : 0, losses: (homeScore ?? 0) < (awayScore ?? 0) ? 1 : 0 },
+      roster_list: [],
+      created_at: now,
+    };
+    teamCreationPromises.push(db.collection('Teams').doc(homeTeamId).set(resolvedHomeTeamData));
+  }
+  if (oppTeamName && !oppTeamId) {
+    oppTeamId = await generateStandardId('TEAM');
+    teamCreationPromises.push(db.collection('Teams').doc(oppTeamId).set({
+      team_id: oppTeamId,
+      team_name: oppTeamName,
+      sport_type: payload.sport_type,
+      division: 'Varsity Division',
+      coach_id: coachId,
+      season_record: { wins: (awayScore ?? 0) > (homeScore ?? 0) ? 1 : 0, losses: (awayScore ?? 0) <= (homeScore ?? 0) ? 1 : 0 },
+      roster_list: [],
+      created_at: now,
+    }));
+  }
+  if (teamCreationPromises.length > 0) {
+    await Promise.all(teamCreationPromises).catch(() => null);
   }
 
   const performanceMetrics: any[] = [];
@@ -389,46 +359,58 @@ export async function submitMatchSession(
     ? payload.playerStats
     : (payload.player_stats || []);
 
-  // Pre-load coach's active team roster athlete profiles for robust matching by ID, name, or jersey number
+  // Pre-load coach's active team roster & explicit player athlete docs in parallel
   let homeTeamRosterProfiles: Array<{ id: string; ref: FirebaseFirestore.DocumentReference; data: any }> = [];
+  const preFetchedAthleteDocs = new Map<string, any>();
+  const explicitIdsToPrefetch = Array.from(
+    new Set(
+      playerStatsList
+        .map((it: any) => it?.athlete_id)
+        .filter((id: any): id is string => typeof id === 'string' && id.trim().length > 0)
+    )
+  );
   try {
-    const teamDoc = await timedGet(db.collection('Teams').doc(homeTeamId).get(), 1500);
-    if (teamDoc && teamDoc.exists) {
-      const tData = teamDoc.data() || {};
-      const map = new Map<string, { id: string; ref: FirebaseFirestore.DocumentReference; data: any }>();
+    const [teamDocSnap, byTeamSnap, ...explicitDocs] = await Promise.all([
+      resolvedHomeTeamData ? Promise.resolve(null) : (homeTeamId ? timedGet(db.collection('Teams').doc(homeTeamId).get(), 1500) : Promise.resolve(null)),
+      homeTeamId
+        ? timedGet(db.collection('Athlete_Profiles').where('team_id', '==', homeTeamId).limit(50).get(), 1500)
+        : Promise.resolve(null),
+      ...explicitIdsToPrefetch.map((id) => timedGet(db.collection('Athlete_Profiles').doc(id).get(), 1500).catch(() => null)),
+    ]);
 
-      // Extract athletes already present in roster_list directly
-      if (Array.isArray(tData.roster_list)) {
-        for (const item of tData.roster_list) {
-          if (typeof item === 'object' && item) {
-            const athId = item.athlete_id || item.id || item.user_id;
-            if (athId && !map.has(athId)) {
-              map.set(athId, {
-                id: athId,
-                ref: db.collection('Athlete_Profiles').doc(athId),
-                data: item,
-              });
-            }
+    explicitIdsToPrefetch.forEach((id, i) => {
+      if (explicitDocs[i]) preFetchedAthleteDocs.set(id, explicitDocs[i]);
+    });
+
+    const tData = resolvedHomeTeamData || (teamDocSnap && teamDocSnap.exists ? teamDocSnap.data() : null);
+    const map = new Map<string, { id: string; ref: FirebaseFirestore.DocumentReference; data: any }>();
+
+    if (tData && Array.isArray(tData.roster_list)) {
+      for (const item of tData.roster_list) {
+        if (typeof item === 'object' && item) {
+          const athId = item.athlete_id || item.id || item.user_id;
+          if (athId && !map.has(athId)) {
+            map.set(athId, {
+              id: athId,
+              ref: db.collection('Athlete_Profiles').doc(athId),
+              data: item,
+            });
           }
         }
       }
-
-      // Single query for athletes by team_id
-      const byTeamSnap = await timedGet(db.collection('Athlete_Profiles')
-        .where('team_id', '==', homeTeamId)
-        .limit(50)
-        .get(), 1500);
-
-      if (byTeamSnap && !byTeamSnap.empty) {
-        byTeamSnap.docs.forEach(d => {
-          map.set(d.id, { id: d.id, ref: d.ref, data: d.data() });
-        });
-      }
-      homeTeamRosterProfiles = Array.from(map.values());
     }
+
+    if (byTeamSnap && !byTeamSnap.empty) {
+      byTeamSnap.docs.forEach((d: any) => {
+        map.set(d.id, { id: d.id, ref: d.ref, data: d.data() });
+        preFetchedAthleteDocs.set(d.id, d);
+      });
+    }
+    homeTeamRosterProfiles = Array.from(map.values());
   } catch (err: any) {
     console.warn('⚠️ [SUBMIT MATCH] Could not pre-fetch team roster profiles:', err?.message || err);
   }
+  const queuedAthleteProfileUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, any> }> = [];
 
   for (let idx = 0; idx < playerStatsList.length; idx++) {
     const item = playerStatsList[idx];
@@ -692,9 +674,9 @@ export async function submitMatchSession(
       },
     });
 
-    // Ensure Athlete Profile exists in Athlete_Profiles and update their career averages
+    // Resolve Athlete Profile from pre-fetched map (avoid serial per-player read)
     const athleteRef = db.collection('Athlete_Profiles').doc(athleteId);
-    const athleteDoc: any = await timedGet(athleteRef.get(), 1500);
+    const athleteDoc: any = preFetchedAthleteDocs.get(athleteId) ?? null;
     
     const gamePts = Number(rawStats.points ?? rawStats.pts ?? (item as any).pts ?? (item as any).points ?? 0);
     const gameAst = Number(rawStats.assists ?? rawStats.ast ?? (item as any).ast ?? (item as any).assists ?? 0);
@@ -825,6 +807,16 @@ export async function submitMatchSession(
       const gameFta = Number(rawStats.ft_attempted ?? rawStats.fta ?? (item as any).fta ?? 0);
       const gameMin = Number(rawStats.minutes ?? rawStats.min ?? (item as any).min ?? 0);
 
+      // Sport-specific Volleyball stats (aligned with System Admin SPORT-004 schema)
+      const isVolleyMatch = String(payload.sport_type || currentData.sport_type || '').toUpperCase().includes('VOLLEY');
+      const gameKills = Number(rawStats.kills ?? rawStats.spike_kills ?? (item as any).kills ?? (item as any).spike_kills ?? (isVolleyMatch ? gamePts : 0));
+      const gameVolleyBlocks = Number(rawStats.blocks ?? rawStats.block_points ?? (item as any).blocks ?? (item as any).block_points ?? gameBlk);
+      const gameAces = Number(rawStats.aces ?? rawStats.service_aces ?? (item as any).aces ?? (item as any).service_aces ?? (isVolleyMatch ? gameAst : 0));
+      const gameDigs = Number(rawStats.digs ?? (item as any).digs ?? (isVolleyMatch ? gameReb : 0));
+      const gameVolleyAssists = Number(rawStats.assists ?? (item as any).assists ?? (isVolleyMatch ? gameStl : 0));
+      const gameServiceErrors = Number(rawStats.service_errors ?? (item as any).service_errors ?? 0);
+      const gameAttackAttempts = Number(rawStats.attack_attempts ?? (item as any).attack_attempts ?? 0);
+
       // Aggregate Career Totals
       const totalPts = Number(currentTotals.points ?? currentData.stats?.total_points ?? (Number(currentAvg.ppg || 0) * prevGames)) + gamePts;
       const totalAst = Number(currentTotals.assists ?? currentData.stats?.total_assists ?? (Number(currentAvg.apg || 0) * prevGames)) + gameAst;
@@ -841,12 +833,49 @@ export async function submitMatchSession(
       const totalFta = Number(currentTotals.ft_attempted ?? currentData.stats?.total_fta ?? 0) + gameFta;
       const totalMin = Number(currentTotals.minutes ?? currentData.stats?.total_minutes ?? 0) + gameMin;
 
+      const totalKills = Number(currentTotals.kills ?? (Number(currentAvg.kills || currentAvg.spike_kills || 0) * prevGames)) + gameKills;
+      const totalVolleyBlocks = Number(currentTotals.block_points ?? (Number(currentAvg.blocks || currentAvg.block_points || 0) * prevGames)) + gameVolleyBlocks;
+      const totalAces = Number(currentTotals.service_aces ?? (Number(currentAvg.aces || currentAvg.service_aces || 0) * prevGames)) + gameAces;
+      const totalDigs = Number(currentTotals.digs ?? (Number(currentAvg.digs || 0) * prevGames)) + gameDigs;
+      const totalServiceErrors = Number(currentTotals.service_errors ?? 0) + gameServiceErrors;
+      const totalAttackAttempts = Number(currentTotals.attack_attempts ?? 0) + gameAttackAttempts;
+
       // Calculate Updated Career Averages
       const newPpg = Number((totalPts / newGames).toFixed(1));
       const newApg = Number((totalAst / newGames).toFixed(1));
       const newRpg = Number((totalReb / newGames).toFixed(1));
       const newSpg = Number((totalStl / newGames).toFixed(1));
       const newBpg = Number((totalBlk / newGames).toFixed(1));
+
+      const volleyTotals = isVolleyMatch
+        ? {
+            kills: totalKills,
+            spike_kills: totalKills,
+            block_points: totalVolleyBlocks,
+            aces: totalAces,
+            service_aces: totalAces,
+            digs: totalDigs,
+            service_errors: totalServiceErrors,
+            attack_attempts: totalAttackAttempts,
+          }
+        : {};
+
+      const volleyAverages = isVolleyMatch
+        ? {
+            kills: Number((totalKills / newGames).toFixed(1)),
+            spike_kills: Number((totalKills / newGames).toFixed(1)),
+            blocks: Number((totalVolleyBlocks / newGames).toFixed(1)),
+            block_points: Number((totalVolleyBlocks / newGames).toFixed(1)),
+            aces: Number((totalAces / newGames).toFixed(1)),
+            service_aces: Number((totalAces / newGames).toFixed(1)),
+            digs: Number((totalDigs / newGames).toFixed(1)),
+            assists: Number((((Number(currentAvg.assists || 0) * prevGames) + gameVolleyAssists) / newGames).toFixed(1)),
+            service_errors: Number((totalServiceErrors / newGames).toFixed(1)),
+            ...(totalAttackAttempts > 0
+              ? { spike_accuracy: Number(((totalKills / totalAttackAttempts) * 100).toFixed(1)) }
+              : {}),
+          }
+        : {};
 
       const updatedTotals = {
         points: totalPts,
@@ -878,7 +907,12 @@ export async function submitMatchSession(
         minutes: totalMin,
         total_minutes: totalMin,
         games_played: newGames,
+        ...volleyTotals,
       };
+
+      const newFgPct = totalFga > 0
+        ? Math.round((totalFgm / totalFga) * 100)
+        : Number(currentAvg.fg_percentage ?? currentAvg.fg_pct ?? 0);
 
       const updatedAverages = {
         ...currentAvg,
@@ -887,13 +921,16 @@ export async function submitMatchSession(
         rpg: newRpg,
         spg: newSpg,
         bpg: newBpg,
+        fg_pct: newFgPct,
+        fg_percentage: newFgPct,
         games_played: newGames,
+        ...volleyAverages,
         ...dynamicAverages,
       };
 
       const prevTrends: number[] = Array.isArray(currentData.scoring_trends_last_10)
         ? currentData.scoring_trends_last_10
-        : (currentAvg.ppg ? [Number(currentAvg.ppg)] : []);
+        : [];
       const newTrends = [...prevTrends, gamePts].slice(-10);
 
       const profileUpdate: Record<string, any> = {
@@ -917,7 +954,7 @@ export async function submitMatchSession(
         updated_at: now,
       };
 
-      await targetAthleteRef.set(profileUpdate, { merge: true });
+      queuedAthleteProfileUpdates.push({ ref: targetAthleteRef, data: profileUpdate });
     } else {
       // Unregistered / guest opponent player: skip creating database user profiles or orphaned documents
       console.log(`[OCR / MATCH LOG] Skipping user profile creation for unregistered guest player: ${pName} (${athleteId})`);
@@ -1041,10 +1078,14 @@ export async function submitMatchSession(
     updated_at: now,
   };
 
-  // Execute atomic batch write: Match Log + Performance Metrics + Idempotency Record
+  // Execute atomic batch write: Match Log + Performance Metrics + Athlete Profiles + Idempotency Record
   const batch = db.batch();
   const matchRef = db.collection('Match_Logs').doc(matchId);
   batch.set(matchRef, matchLog);
+
+  for (const upd of queuedAthleteProfileUpdates) {
+    batch.set(upd.ref, upd.data, { merge: true });
+  }
 
   for (const metric of performanceMetrics) {
     const metricRef = db.collection('Performance_Metrics').doc(metric.metric_id);
@@ -3321,7 +3362,7 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
         };
 
         const computed = calculateBasketballMetrics(rawStats);
-        enrichedSportStats = computed.enrichedStats;
+        enrichedSportStats = { ...rawStats, ...computed.enrichedStats };
         efficiency = item.calculated_efficiency || item.calculated_player_efficiency || computed.efficiency || 0;
       }
 

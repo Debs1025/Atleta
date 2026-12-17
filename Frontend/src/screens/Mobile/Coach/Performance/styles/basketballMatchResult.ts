@@ -176,12 +176,12 @@ export const styles = StyleSheet.create({
     letterSpacing: 1,
   },
   colStatHeader: {
-    width: 44,
-    fontSize: 11,
+    width: 56,
+    fontSize: 10.5,
     fontWeight: "800",
     color: "#94A3B8",
     textAlign: "center",
-    letterSpacing: 1,
+    letterSpacing: 0.6,
   },
   tableRow: {
     flexDirection: "row",
@@ -198,7 +198,7 @@ export const styles = StyleSheet.create({
     fontFamily: fontBoldPlatform,
   },
   statValueText: {
-    width: 44,
+    width: 56,
     fontSize: 13,
     fontWeight: "700",
     color: "#38BDF8",

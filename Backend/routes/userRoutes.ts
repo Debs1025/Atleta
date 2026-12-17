@@ -38,8 +38,8 @@ router.post('/check-phone', checkPhoneHandler);
 router.post('/register-athlete', upload.single('eligible_documents'), registerUser);
 router.post('/register', upload.single('eligible_documents'), registerUser);
 router.post('/', upload.single('eligible_documents'), registerUser);
-router.post('/coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/register-coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
+router.post('/coach', authRateLimiter, upload.any(), registerCoach);
+router.post('/register-coach', authRateLimiter, upload.any(), registerCoach);
 router.post('/official', authRateLimiter, registerOfficialHandler);
 router.post('/register-official', authRateLimiter, registerOfficialHandler);
 

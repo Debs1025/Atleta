@@ -32,6 +32,7 @@ import { requestAuthenticatedJson, requestMultipart, getStoredAuthToken } from "
 import { getSportsOfflineFirst, db, storage } from "../../../../services/firebaseClient";
 import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
 import { doc, setDoc, getDoc } from "firebase/firestore";
+import { buildPastTeamCardModel, isPastTeamSameSport } from "../../../../utils/pastTeamStats";
 
 export interface DailySessionLog {
   date: string; // "YYYY-MM-DD"
@@ -195,6 +196,30 @@ export function AthleteProfilePage({
   const [gender, setGender] = useState(profile.gender || account?.gender || "");
   const [province, setProvince] = useState((profile.province || account?.province || "").replace(/,\s*PH(ILIPPINES)?$/i, "").trim());
   const [category, setCategory] = useState<AthleteProfile["category"]>(profile.category || (account?.category as any) || "BASKETBALL");
+  const [selectedSports, setSelectedSports] = useState<string[]>(() => {
+    const initial = Array.isArray(profile.sports) && profile.sports.length > 0
+      ? profile.sports
+      : Array.isArray(account?.sports) && account.sports.length > 0
+        ? account.sports
+        : [profile.category || (account?.category as any) || "BASKETBALL"];
+    return Array.from(new Set(initial.map((s) => String(s || "").toUpperCase().trim()).filter(Boolean)));
+  });
+
+  const toggleAdditionalSport = (sportName: string) => {
+    const norm = String(sportName || "").toUpperCase().trim();
+    if (!norm) return;
+    if (!isEditing) setIsEditing(true);
+    setSelectedSports((prev) => {
+      const primaryNorm = String(category || "").toUpperCase().trim();
+      const exists = prev.some((s) => s.toUpperCase().trim() === norm);
+      if (exists) {
+        // Keep primary sport always selected
+        if (norm === primaryNorm || prev.length <= 1) return prev;
+        return prev.filter((s) => s.toUpperCase().trim() !== norm);
+      }
+      return Array.from(new Set([...prev, norm]));
+    });
+  };
   const [contactNumber, setContactNumber] = useState(profile.contact_number || (profile as any).phone || account?.contact_number || account?.phoneNumber || "");
   const [contactNumberError, setContactNumberError] = useState("");
   const activeTeamId = (profile as any)?.team_id || (profile as any)?.current_affiliation?.team_id || (profile as any)?.teamId || null;
@@ -1120,6 +1145,7 @@ export function AthleteProfilePage({
       gender: gender,
       province: province,
       category: category,
+      sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
       contact_number: cleanedContact,
       phone: cleanedContact,
       height_cm: safeHeight,
@@ -1162,9 +1188,9 @@ export function AthleteProfilePage({
       setSaveSuccessMsg(true);
       setTimeout(() => setSaveSuccessMsg(false), 2500);
 
-      // 3. Persist via AccountContext
-      try {
-        await updateAccount({
+      // 3. Persist local AccountContext state + cache without launching duplicate PATCH calls
+      updateAccount(
+        {
           first_name: resolvedFirst,
           last_name: resolvedLast,
           full_name: resolvedFullName,
@@ -1175,17 +1201,19 @@ export function AthleteProfilePage({
           wingspan_cm: safeWingspan,
           category: category,
           sport_type: category,
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
           gender: gender,
           province: province,
           birthdate: safeBirthdate,
           avatar_url: avatarUri,
           eligible_documents: documents,
-        });
-      } catch (accErr) {
+        },
+        { skipApiSync: true }
+      ).catch((accErr) => {
         console.warn("updateAccount notice:", accErr);
-      }
+      });
 
-      // 4. Direct Firestore synchronization
+      // 4. Fire client Firestore sync non-blocking alongside single authoritative REST PATCH
       if (cleanId) {
         const firestorePayload = sanitizeForFirestore({
           first_name: resolvedFirst,
@@ -1195,6 +1223,9 @@ export function AthleteProfilePage({
           gender: gender || "",
           province: province || "",
           category: category || "BASKETBALL",
+          sport_type: category || "BASKETBALL",
+          sports_type: category || "BASKETBALL",
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
           position: category || "BASKETBALL",
           contact_number: cleanedContact || null,
           phoneNumber: cleanedContact || null,
@@ -1211,6 +1242,9 @@ export function AthleteProfilePage({
           first_name: resolvedFirst,
           last_name: resolvedLast,
           full_name: resolvedFullName,
+          category: category || "BASKETBALL",
+          sport_type: category || "BASKETBALL",
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
           contact_number: cleanedContact || null,
           phoneNumber: cleanedContact || null,
           avatar_url: avatarUri || "",
@@ -1218,21 +1252,17 @@ export function AthleteProfilePage({
           updated_at: new Date().toISOString(),
         });
 
-        try {
-          await Promise.all([
-            setDoc(doc(db, "Athlete_Profiles", canonicalId), firestorePayload, { merge: true }).catch(() => null),
-            setDoc(doc(db, "Athlete_Profiles", cleanId), firestorePayload, { merge: true }).catch(() => null),
-            setDoc(doc(db, "Users", cleanId), userPayload, { merge: true }).catch(() => null),
-          ]);
-        } catch (fErr) {
-          console.warn("AthleteProfilePage handleSave Firestore notice:", fErr);
-        }
+        Promise.all([
+          setDoc(doc(db, "Athlete_Profiles", canonicalId), firestorePayload, { merge: true }).catch(() => null),
+          setDoc(doc(db, "Athlete_Profiles", cleanId), firestorePayload, { merge: true }).catch(() => null),
+          setDoc(doc(db, "Users", cleanId), userPayload, { merge: true }).catch(() => null),
+        ]).catch(() => null);
       }
 
-      // 5. Persist to AsyncStorage immediately
-      await AsyncStorage.setItem("atleta_offline_athlete_profile_cache", JSON.stringify(updated)).catch(() => null);
+      // 5. Persist to AsyncStorage non-blocking
+      AsyncStorage.setItem("atleta_offline_athlete_profile_cache", JSON.stringify(updated)).catch(() => null);
 
-      // 6. Background sync to backend REST API (enforce phone uniqueness if needed)
+      // 6. Single authoritative backend REST API PATCH
       try {
         await requestAuthenticatedJson("/athletes/profile", "PATCH", {
           first_name: resolvedFirst,
@@ -1245,6 +1275,9 @@ export function AthleteProfilePage({
           wingspan_cm: safeWingspan,
           position: category,
           sport_type: category,
+          sports_type: category,
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
+          category: category,
           gender: gender,
           province: province,
           birthdate: safeBirthdate,
@@ -1469,6 +1502,42 @@ export function AthleteProfilePage({
               <Text style={styles.dropdownText}>{category}</Text>
               <Ionicons name="chevron-down" size={18} color="#38BDF8" />
             </Pressable>
+          </View>
+        </View>
+
+        {/* Multi-Sport Selection */}
+        <View style={[styles.fieldGroup, { marginTop: -4, marginBottom: 14 }]}>
+          <Text style={styles.fieldLabel}>ALL SPORTS PLAYED (MULTI-SPORT)</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
+            {dynamicCategories.map((spOption: string) => {
+              const normOpt = String(spOption || "").toUpperCase().trim();
+              const isPrimary = normOpt === String(category || "").toUpperCase().trim();
+              const isSelected = isPrimary || selectedSports.some((s) => s.toUpperCase().trim() === normOpt);
+              return (
+                <Pressable
+                  key={spOption}
+                  onPress={() => toggleAdditionalSport(spOption)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
+                    borderRadius: 18,
+                    borderWidth: 1,
+                    borderColor: isSelected ? "#00C8FF" : "rgba(255,255,255,0.12)",
+                    backgroundColor: isSelected ? "rgba(0,200,255,0.16)" : "#0B162C",
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: isSelected ? "#00C8FF" : "#94A3B8",
+                      fontSize: 12,
+                      fontWeight: isSelected ? "700" : "500",
+                    }}
+                  >
+                    {spOption}{isPrimary ? " ★" : ""}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
         </View>
 
@@ -1935,7 +2004,12 @@ export function AthleteProfilePage({
           </View>
         </View>
 
-        {/* Past Teams History Section */}
+        {/* Past Teams History Section (same sport only) */}
+        {(() => {
+          const sameSportPastTeams = pastTeamsList.filter((pt) =>
+            isPastTeamSameSport(pt, category || profile.category || profile.sport_type)
+          );
+          return (
         <View style={styles.drawerContainer}>
           <Pressable
             style={styles.drawerHeader}
@@ -1944,7 +2018,7 @@ export function AthleteProfilePage({
             <View style={styles.drawerTitleRow}>
               <Ionicons name="time-outline" size={16} color="#EF4444" />
               <Text style={styles.drawerTitleText}>
-                Past Teams History ({pastTeamsList.length} Team{pastTeamsList.length === 1 ? "" : "s"})
+                Past Teams History ({sameSportPastTeams.length} Team{sameSportPastTeams.length === 1 ? "" : "s"})
               </Text>
             </View>
             <Ionicons
@@ -1960,7 +2034,7 @@ export function AthleteProfilePage({
                 Historical record of your stats, averages, and accomplishments from teams you were terminated or released from.
               </Text>
 
-              {pastTeamsList.length === 0 ? (
+              {sameSportPastTeams.length === 0 ? (
                 <View
                   style={{
                     alignItems: "center",
@@ -1981,9 +2055,14 @@ export function AthleteProfilePage({
                   </Text>
                 </View>
               ) : (
-                pastTeamsList.map((pastTeam, idx) => {
+                sameSportPastTeams.map((pastTeam, idx) => {
                   const isSuspended = String(pastTeam.status || "").toLowerCase() === "suspended";
                   const badgeColor = isSuspended ? "#F59E0B" : "#EF4444";
+                  const { coachDisplay, tiles } = buildPastTeamCardModel(
+                    pastTeam,
+                    profile.category,
+                    profile.match_progression || []
+                  );
                   return (
                   <View
                     key={pastTeam.team_id || idx}
@@ -2012,7 +2091,7 @@ export function AthleteProfilePage({
                           {pastTeam.team_name}
                         </Text>
                         <Text style={{ color: "#94A3B8", fontSize: 11, marginTop: 2 }}>
-                          Coach {pastTeam.coach_name || "Head Coach"} • #{pastTeam.jersey_number ?? "--"} • {pastTeam.position || "Player"}
+                          {coachDisplay} • #{pastTeam.jersey_number ?? "--"} • {pastTeam.position || "Player"}
                         </Text>
                         <Text style={{ color: "#64748B", fontSize: 10, marginTop: 2 }}>
                           Tenure: {pastTeam.joined_at ? new Date(pastTeam.joined_at).toLocaleDateString() : "N/A"} - {pastTeam.terminated_at ? new Date(pastTeam.terminated_at).toLocaleDateString() : "N/A"}
@@ -2020,7 +2099,7 @@ export function AthleteProfilePage({
                       </View>
                     </View>
 
-                    {/* Stats Grid */}
+                    {/* Sport-Specific Stats Grid */}
                     <View style={{
                       flexDirection: "row",
                       justifyContent: "space-between",
@@ -2031,42 +2110,14 @@ export function AthleteProfilePage({
                       borderWidth: 1,
                       borderColor: "#1E293B",
                     }}>
-                      <View style={{ alignItems: "center" }}>
-                        <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>GAMES</Text>
-                        <Text style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "900", marginTop: 2 }}>
-                          {pastTeam.stats_summary?.matches_played || 0}
-                        </Text>
-                      </View>
-                      <View style={{ alignItems: "center" }}>
-                        <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>PPG</Text>
-                        <Text style={{ color: "#38BDF8", fontSize: 13, fontWeight: "900", marginTop: 2 }}>
-                          {pastTeam.stats_summary?.ppg || 0}
-                        </Text>
-                      </View>
-                      <View style={{ alignItems: "center" }}>
-                        <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>RPG</Text>
-                        <Text style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "900", marginTop: 2 }}>
-                          {pastTeam.stats_summary?.rpg || 0}
-                        </Text>
-                      </View>
-                      <View style={{ alignItems: "center" }}>
-                        <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>APG</Text>
-                        <Text style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "900", marginTop: 2 }}>
-                          {pastTeam.stats_summary?.apg || 0}
-                        </Text>
-                      </View>
-                      <View style={{ alignItems: "center" }}>
-                        <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>FG%</Text>
-                        <Text style={{ color: "#34D399", fontSize: 13, fontWeight: "900", marginTop: 2 }}>
-                          {pastTeam.stats_summary?.fg_pct || 0}%
-                        </Text>
-                      </View>
-                      <View style={{ alignItems: "center" }}>
-                        <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>PER</Text>
-                        <Text style={{ color: "#FBBF24", fontSize: 13, fontWeight: "900", marginTop: 2 }}>
-                          {pastTeam.stats_summary?.efficiency_rating || 0}
-                        </Text>
-                      </View>
+                      {tiles.map((tile) => (
+                        <View key={tile.label} style={{ alignItems: "center" }}>
+                          <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>{tile.label}</Text>
+                          <Text style={{ color: tile.color, fontSize: 13, fontWeight: "900", marginTop: 2 }}>
+                            {tile.value}
+                          </Text>
+                        </View>
+                      ))}
                     </View>
                   </View>
                 );
@@ -2075,6 +2126,8 @@ export function AthleteProfilePage({
             </View>
           )}
         </View>
+          );
+        })()}
 
         {/* Upload Eligible Documents */}
         <View style={styles.drawerContainer}>

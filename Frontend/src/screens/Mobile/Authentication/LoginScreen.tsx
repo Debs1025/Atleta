@@ -33,6 +33,7 @@ import {
 } from "./authShared";
 import * as SecureStore from "expo-secure-store";
 import { db, clearFirebaseClientCaches } from "../../../services/firebaseClient";
+import { CacheManager } from "../../../utils/cacheManager";
 import { doc, getDoc, collection, query, where, getDocs } from "firebase/firestore";
 import { InAppGoogleAuthModal } from "./InAppGoogleAuthModal";
 import {
@@ -80,7 +81,7 @@ export type SocialSignupPayload = {
 type LoginScreenProps = {
   onGoSignup: (socialData?: SocialSignupPayload) => void;
   onGoReset: () => void;
-  onAuthenticated?: (role: AuthRole) => void;
+  onAuthenticated?: (role: AuthRole, user?: any) => void | Promise<void>;
 };
 
 export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScreenProps) {
@@ -251,9 +252,10 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
 
       clearAuthMicroCache();
       clearFirebaseClientCaches();
+      await CacheManager.clearAll().catch(() => null);
       try {
         const allKeys = await AsyncStorage.getAllKeys();
-        const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_"));
+        const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_") || k.startsWith("@atleta:"));
         if (atletaKeys.length > 0) {
           await AsyncStorage.multiRemove(atletaKeys);
         }
@@ -265,7 +267,7 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
       await storeAuthRole(role);
 
       if (onAuthenticated) {
-        await onAuthenticated(role);
+        await onAuthenticated(role, result?.user);
       }
     } catch (error: any) {
       const msg = getAuthErrorMessage(error, `Unable to authenticate with ${provider}.`);
@@ -391,9 +393,10 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
 
         clearAuthMicroCache();
         clearFirebaseClientCaches();
+        await CacheManager.clearAll().catch(() => null);
         try {
           const allKeys = await AsyncStorage.getAllKeys();
-          const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_"));
+          const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_") || k.startsWith("@atleta:"));
           if (atletaKeys.length > 0) {
             await AsyncStorage.multiRemove(atletaKeys);
           }
@@ -405,7 +408,7 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
         await storeAuthRole(role);
 
         if (onAuthenticated) {
-          await onAuthenticated(role);
+          await onAuthenticated(role, result?.user);
         }
         form.reset(values);
       } catch (error: any) {

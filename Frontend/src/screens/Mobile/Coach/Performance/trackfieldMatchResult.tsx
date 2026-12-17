@@ -241,8 +241,11 @@ export const TrackfieldMatchResult: React.FC<TrackfieldMatchResultProps> = ({
             });
 
             if (Array.isArray(data.player_metrics) && data.player_metrics.length > 0) {
-              const mapped = data.player_metrics
-                .filter((p: any) => !/^Player\s*\d+$/i.test(p.player_name || '') && !/^Player\s*\d+$/i.test(p.first_name || '') && isAthleteFromCoachTeam(p))
+              const validMetrics = data.player_metrics.filter(
+                (p: any) => !/^Player\s*\d+$/i.test(p.player_name || '') && !/^Player\s*\d+$/i.test(p.first_name || '')
+              );
+              const listToRender = validMetrics.filter(isAthleteFromCoachTeam);
+              const mapped = listToRender
                 .map((p: any, idx: number) => {
                   const matched = pStatLookup.get(String(p.athlete_id || '').toLowerCase()) ||
                     pStatLookup.get(String(p.user_id || '').toLowerCase()) ||

@@ -484,9 +484,9 @@ export function CoachEditProfile({
       }
       setContactNumberError("");
 
-      // 3. Sync via AccountContext
-      try {
-        await updateAccount({
+      // 3. Sync local AccountContext state without triggering a duplicate PATCH
+      updateAccount(
+        {
           first_name: firstName,
           last_name: lastName,
           full_name: form.full_name.trim(),
@@ -501,14 +501,15 @@ export function CoachEditProfile({
           avatar_url: avatarUri,
           uploaded_documents: documents,
           professional_documents: documents.map((d) => d.file_name),
-        });
-      } catch (accErr) {
+        },
+        { skipApiSync: true }
+      ).catch((accErr) => {
         console.warn("CoachEditProfile updateAccount notice:", accErr);
-      }
+      });
 
-      // 4. Direct Firestore synchronization
+      // 4. Non-blocking client Firestore & AsyncStorage sync
       if (rawUid) {
-        await Promise.all([
+        Promise.all([
           setDoc(doc(db, "Coach_Profiles", canonicalCoachId), patchPayload, { merge: true }).catch(() => null),
           setDoc(doc(db, "Coach_Profiles", rawUid), patchPayload, { merge: true }).catch(() => null),
           setDoc(doc(db, "Users", rawUid), {
@@ -525,16 +526,15 @@ export function CoachEditProfile({
             quote: form.coaching_philosophy.trim(),
             updated_at: new Date().toISOString(),
           }, { merge: true }).catch(() => null),
-        ]);
+        ]).catch(() => null);
       }
 
-      // 5. Persist to local offline caches immediately
-      await AsyncStorage.setItem(
+      AsyncStorage.setItem(
         "atleta_offline_coach_profile_cache",
         JSON.stringify(updatedProfile)
       ).catch(() => null);
 
-      // 6. Sync to backend REST API
+      // 5. Single authoritative backend REST API PATCH
       try {
         await requestAuthenticatedJson("/coaches/me/profile", "PATCH", patchPayload)
           .catch(() => requestAuthenticatedJson("/coaches/profile", "PATCH", patchPayload));
@@ -592,27 +592,46 @@ export function CoachEditProfile({
         {/* AVATAR PREVIEW HEADER */}
         <View style={styles.avatarPreviewSection}>
           <TouchableOpacity
-            style={styles.avatarCircleFrame}
+            style={{ position: "relative" }}
             onPress={handlePickAvatarImage}
             activeOpacity={0.8}
             accessibilityLabel="Upload Profile Picture"
           >
-            {avatarUri ? (
-              <Image
-                source={{ uri: avatarUri }}
-                style={styles.avatarCircleImage}
-                resizeMode="cover"
-              />
-            ) : (
-              <View style={styles.editAvatarPlaceholder}>
-                <Text style={styles.editAvatarInitials}>
-                  {getCoachInitials(form.full_name || currentProfile.first_name || currentProfile.full_name)}
-                </Text>
-                <View style={styles.editAvatarCameraBadge}>
-                  <Ionicons name="camera" size={13} color="#070D19" />
+            <View style={styles.avatarCircleFrame}>
+              {avatarUri ? (
+                <Image
+                  source={{ uri: avatarUri }}
+                  style={styles.avatarCircleImage}
+                  resizeMode="cover"
+                />
+              ) : (
+                <View style={styles.editAvatarPlaceholder}>
+                  <Text style={styles.editAvatarInitials}>
+                    {getCoachInitials(form.full_name || currentProfile.first_name || currentProfile.full_name)}
+                  </Text>
                 </View>
-              </View>
-            )}
+              )}
+            </View>
+            <View
+              style={[
+                styles.editAvatarCameraBadge,
+                {
+                  position: "absolute",
+                  bottom: 2,
+                  right: 2,
+                  width: 28,
+                  height: 28,
+                  borderRadius: 14,
+                  backgroundColor: "#00C8FF",
+                  borderWidth: 2,
+                  borderColor: "#070D19",
+                  alignItems: "center",
+                  justifyContent: "center",
+                },
+              ]}
+            >
+              <Ionicons name="camera" size={14} color="#070D19" />
+            </View>
           </TouchableOpacity>
           <Text style={styles.avatarCaption}>TAP CIRCLE TO UPLOAD AVATAR</Text>
         </View>

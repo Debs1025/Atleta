@@ -20,6 +20,11 @@ import { getAllSportsService } from './sportService';
 import { getCoachManagedAthletes } from './teamService';
 import { eventBus, EVENTS } from '../utils/eventBus';
 import { serverCache } from '../utils/cache';
+import {
+  getCoachOwnershipScope,
+  isMatchVisibleToCoach,
+  filterMatchForCoach,
+} from './coachFilterHelper';
 
 export class ServiceError extends Error {
   statusCode: number;
@@ -566,25 +571,53 @@ export async function getCoachOfflineSnapshotService(coachId: string): Promise<C
       // Fetch dynamic sports configurations
       const sports = await getAllSportsService().catch(() => []);
 
-      // Fetch upcoming / recent matches
-      const matchMap = new Map<string, any>();
+      // Fetch upcoming / recent matches strictly scoped to ONLY the coach's teams and athletes
+      const scope = await getCoachOwnershipScope(coachId);
+      const [allMatchesSnap, coachReqSnap] = await Promise.all([
+        db.collection('Match_Logs').limit(60).get().catch(() => null),
+        db.collection('scoresheetRequests').where('coachId', 'in', scope.possibleCoachIds).get().catch(() => null),
+      ]);
+
+      const coachReqByMatchId = new Map<string, any>();
+      if (coachReqSnap && !coachReqSnap.empty) {
+        coachReqSnap.docs.forEach((d) => {
+          const r = d.data();
+          if (r?.matchId) coachReqByMatchId.set(String(r.matchId), r);
+        });
+      }
+
       const sanitizeMatchDoc = (d: any) => {
-        const data = { ...d.data(), match_id: d.id, id: d.id };
-        const sportUpper = String(data.sport_type || data.sport_category || '').toUpperCase();
+        const rawData = d.data();
+        const rawUrl = typeof rawData.scoresheet_url === 'string' ? rawData.scoresheet_url : (typeof rawData.scoresheetUrl === 'string' ? rawData.scoresheetUrl : '');
+        const hasLargeDataUrl = rawUrl.startsWith('data:') && rawUrl.length > 4096;
+        const raw: any = {
+          ...rawData,
+          match_id: d.id,
+          id: d.id,
+          scoresheet_data: undefined,
+          parsed_tables: undefined,
+          ocr_extracted_data_url: typeof rawData.ocr_extracted_data_url === 'string' && rawData.ocr_extracted_data_url.startsWith('data:') ? undefined : rawData.ocr_extracted_data_url,
+          playerStats: Array.isArray(rawData.player_stats) && rawData.player_stats.length > 0 ? undefined : rawData.playerStats,
+          scoresheetUrl: undefined,
+          ...(hasLargeDataUrl ? { scoresheet_url: undefined, has_scoresheet: true } : {}),
+        };
+        const sportUpper = String(raw.sport_type || raw.sport_category || '').toUpperCase();
         const isTimed = sportUpper.includes('SWIM') || sportUpper.includes('TRACK') || sportUpper.includes('FIELD');
         if (isTimed) {
-          delete data.home_score;
-          delete data.away_score;
+          delete raw.home_score;
+          delete raw.away_score;
         }
-        return data;
+        return filterMatchForCoach(raw, scope, coachReqByMatchId.get(d.id));
       };
-      const matchSnap = await db.collection('Match_Logs').where('logged_by_coach_id', '==', coachId).get().catch(() => null);
-      if (matchSnap) {
-        matchSnap.docs.forEach(d => matchMap.set(d.id, sanitizeMatchDoc(d)));
-      }
-      const allMatchesSnap = await db.collection('Match_Logs').limit(30).get().catch(() => null);
+
+      const matchMap = new Map<string, any>();
       if (allMatchesSnap) {
-        allMatchesSnap.docs.forEach(d => matchMap.set(d.id, sanitizeMatchDoc(d)));
+        allMatchesSnap.docs.forEach((d) => {
+          const m = { ...d.data(), match_id: d.id, id: d.id };
+          if (isMatchVisibleToCoach(m, scope)) {
+            matchMap.set(d.id, sanitizeMatchDoc(d));
+          }
+        });
       }
       const scheduledMatches = Array.from(matchMap.values());
 

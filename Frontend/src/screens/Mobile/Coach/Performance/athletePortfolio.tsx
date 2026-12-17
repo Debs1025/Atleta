@@ -32,7 +32,7 @@ import { styles } from "./styles/athletePortfolio";
 import {
   extractVerticalLeapInches,
 } from "../Discovery/playerBadgeEngine";
-import { calculateDynamicRadarCompetencies } from "./performanceUtils";
+import { calculateDynamicRadarCompetencies, parseTimeToSeconds } from "./performanceUtils";
 
 interface AthletePortfolioProps {
   athlete: AthletePerformanceProfile;
@@ -51,17 +51,122 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
   onViewMatchHistory,
   isSimpleView = false,
 }) => {
-  const athlete: any = rawAthlete;
+  const baseAthlete: any = rawAthlete;
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
 
-  // Local state for condition tracking
+  const [liveSports, setLiveSports] = useState<string[]>(
+    Array.isArray(baseAthlete.sports) ? baseAthlete.sports : []
+  );
+  const [liveStatsBySport, setLiveStatsBySport] = useState<Record<string, any> | null>(
+    baseAthlete.stats_by_sport && typeof baseAthlete.stats_by_sport === 'object'
+      ? baseAthlete.stats_by_sport
+      : null
+  );
+
+  const normalizeSp = (s: string) => {
+    const up = String(s || '').toUpperCase().replace(/&/g, 'AND').replace(/\s+/g, ' ').trim();
+    if (up.includes('TRACK') || up.includes('FIELD')) return 'TRACK AND FIELD';
+    if (up.includes('SWIM')) return 'SWIMMING';
+    return up;
+  };
+
+  const athleteSportsList = React.useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [
+      ...liveSports,
+      ...(liveStatsBySport ? Object.keys(liveStatsBySport) : []),
+      baseAthlete.sport_category || baseAthlete.sport_type || baseAthlete.sport || '',
+    ];
+    candidates.forEach((c) => {
+      const n = normalizeSp(String(c || ''));
+      if (n && !seen.has(n)) {
+        seen.add(n);
+        list.push(n);
+      }
+    });
+    return list;
+  }, [liveSports, liveStatsBySport, baseAthlete.sport_category, baseAthlete.sport_type, baseAthlete.sport]);
+
+  const [selectedPortfolioSport, setSelectedPortfolioSport] = useState<string>('');
+  const activePortfolioSport =
+    selectedPortfolioSport && athleteSportsList.includes(selectedPortfolioSport)
+      ? selectedPortfolioSport
+      : athleteSportsList[0] || normalizeSp(baseAthlete.sport_category || baseAthlete.sport_type || '');
+
+  const athlete: any = React.useMemo(() => {
+    if (!liveStatsBySport || !activePortfolioSport) return baseAthlete;
+    const matchedKey = Object.keys(liveStatsBySport).find(
+      (k) => normalizeSp(k) === activePortfolioSport
+    );
+    if (!matchedKey) return { ...baseAthlete, sport_category: activePortfolioSport, sport_type: activePortfolioSport };
+    const bucket = liveStatsBySport[matchedKey];
+    if (!bucket || typeof bucket !== 'object') return baseAthlete;
+    const bStats = bucket.stats && typeof bucket.stats === 'object' ? bucket.stats : bucket;
+    const bAvg = bucket.averages && typeof bucket.averages === 'object' ? bucket.averages : bStats;
+    return {
+      ...baseAthlete,
+      sport_category: activePortfolioSport,
+      sport_type: activePortfolioSport,
+      position: bucket.position_tag || bucket.position || baseAthlete.position,
+      stats: { ...(baseAthlete.stats || {}), ...bStats },
+      averages: { ...(baseAthlete.averages || {}), ...bAvg },
+      calculated_per: bucket.calculated_per ?? baseAthlete.calculated_per,
+      efficiency_pct: bucket.efficiency_pct ?? baseAthlete.efficiency_pct,
+    };
+  }, [baseAthlete, liveStatsBySport, activePortfolioSport]);
+
+  // Local state for condition tracking & live birthdate hydration
   const [currentStatus, setCurrentStatus] = useState<string>(athlete.player_status || athlete.playerStatus || 'Active');
   const [currentNotes, setCurrentNotes] = useState<string>(athlete.injury_notes || athlete.injuryNotes || '');
   const [showConditionModal, setShowConditionModal] = useState<boolean>(false);
   const [modalStatus, setModalStatus] = useState<string>(currentStatus);
   const [modalNotes, setModalNotes] = useState<string>(currentNotes);
   const [isSavingCondition, setIsSavingCondition] = useState<boolean>(false);
+  const [liveBirthdate, setLiveBirthdate] = useState<string>(
+    (athlete.birthdate && athlete.birthdate !== "-")
+      ? athlete.birthdate
+      : ((athlete as any).birth_date || (athlete as any).dob || "-")
+  );
+
+  React.useEffect(() => {
+    const initialBd = (baseAthlete.birthdate && baseAthlete.birthdate !== "-")
+      ? baseAthlete.birthdate
+      : ((baseAthlete as any).birth_date || (baseAthlete as any).dob || "");
+    if (initialBd) {
+      setLiveBirthdate(initialBd);
+    }
+    const athId = baseAthlete.athlete_id || baseAthlete.user_id;
+    if (!athId) return;
+    let active = true;
+    requestAuthenticatedJson(`/athletes/${encodeURIComponent(String(athId))}`, 'GET')
+      .then((res: any) => {
+        if (!active || !res) return;
+        const p = res.athlete || res.profile || res;
+        const bd = p?.birthdate || p?.birth_date || p?.dob || p?.user?.birthdate || "";
+        if (bd && bd !== "-") setLiveBirthdate(String(bd));
+        if (Array.isArray(p?.sports) && p.sports.length > 0) setLiveSports(p.sports);
+        if (p?.stats_by_sport && typeof p.stats_by_sport === 'object') setLiveStatsBySport(p.stats_by_sport);
+      })
+      .catch(() => null);
+    return () => { active = false; };
+  }, [baseAthlete.athlete_id, baseAthlete.user_id, baseAthlete.birthdate]);
+
+  const formatFtInSafe = (raw?: string): string => {
+    if (!raw) return "-";
+    const m = String(raw).trim().match(/^(\d+)'(\d+)"?$/);
+    if (m) {
+      let ft = parseInt(m[1], 10);
+      let inch = parseInt(m[2], 10);
+      if (inch >= 12) {
+        ft += Math.floor(inch / 12);
+        inch = inch % 12;
+      }
+      return `${ft}'${inch}"`;
+    }
+    return String(raw);
+  };
 
   const athleteSportUpper = String(athlete.sport_category || athlete.sport_type || athlete.sport || "").toUpperCase();
   const isAthleteTimed =
@@ -118,33 +223,142 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
     const stl = Number(avg?.spg ?? avg?.steals_per_game ?? 0);
     const blk = Number(avg?.bpg ?? avg?.blocks_per_game ?? 0);
     const to = Number(avg?.tpg ?? avg?.turnovers_per_game ?? 0);
-    const fgPct = Number(avg?.fg_percentage ?? 50);
+    const fgPct = Number(avg?.fg_percentage ?? 0);
     const missedFgFactor = ((100 - fgPct) / 100) * (pts / 2);
     const calculated = pts + reb + ast + stl + blk - to - missedFgFactor;
     return Math.max(0, calculated).toFixed(1);
   };
 
-  // Helper to construct smooth SVG Path for last 10 scoring trends
+  // Derive scoring/performance trend strictly from the matches actually played by this athlete
+  const getMatchScoringTrends = (): number[] => {
+    if (!Array.isArray(matches) || matches.length === 0) {
+      return [];
+    }
+
+    const athId = String(athlete.athlete_id || "").toLowerCase().trim();
+    const cleanAthId = athId.replace(/^ath_/, "");
+    const userId = String(athlete.user_id || "").toLowerCase().trim();
+    const athName = String(athlete.full_name || "").toLowerCase().trim();
+    const sc = String(athlete.sport_category || athlete.sport_type || athlete.sport || "").toUpperCase();
+    const isVolley = sc.includes("VOLLEY");
+    const isSoccer = sc.includes("SOCCER") || sc.includes("FOOTBALL");
+
+    const getMatchTimeMs = (m: any): number => {
+      const raw = m?.match_date || m?.date_time || m?.created_at || m?.date_formatted;
+      if (!raw) return 0;
+      const t = new Date(raw).getTime();
+      return Number.isFinite(t) ? t : 0;
+    };
+
+    const sortedMatches = [...matches].sort((a, b) => getMatchTimeMs(a) - getMatchTimeMs(b));
+    const extracted: number[] = [];
+
+    sortedMatches.forEach((m: any) => {
+      const statsArr = Array.isArray(m.player_stats)
+        ? m.player_stats
+        : Array.isArray(m.playerStats)
+        ? m.playerStats
+        : [];
+
+      const matchedStat = statsArr.find((p: any) => {
+        if (!p) return false;
+        const pId = String(p.athlete_id || p.user_id || p.id || "").toLowerCase().trim();
+        const cleanPId = pId.replace(/^ath_/, "");
+        if ((cleanAthId && cleanPId === cleanAthId) || (athId && pId === athId) || (userId && pId === userId)) {
+          return true;
+        }
+        const pName = String(p.player_name || p.name || p.athlete_name || p.full_name || "").toLowerCase().trim();
+        return Boolean(athName && pName && pName === athName);
+      });
+
+      const directMatchOwner =
+        !matchedStat &&
+        m.athlete_id &&
+        (String(m.athlete_id).toLowerCase() === athId ||
+          String(m.athlete_id).toLowerCase().replace(/^ath_/, "") === cleanAthId);
+
+      const statObj = matchedStat || (directMatchOwner ? m : null);
+      if (!statObj) return;
+
+      const nested = statObj.stats || statObj.sport_stats || {};
+
+      if (isAthleteTimed) {
+        const rawMark =
+          statObj.finish_time ??
+          statObj.time ??
+          statObj.formatted_time ??
+          statObj.time_or_distance ??
+          statObj.mark ??
+          nested.finish_time ??
+          nested.time ??
+          nested.mark ??
+          statObj.distance_meters ??
+          nested.distance_meters;
+        const numericMark =
+          typeof rawMark === "number" ? rawMark : parseTimeToSeconds(String(rawMark || ""));
+        if (Number.isFinite(numericMark) && numericMark > 0) {
+          extracted.push(numericMark);
+          return;
+        }
+        const ptsFallback = Number(statObj.pts ?? statObj.points ?? nested.pts ?? nested.points ?? 0);
+        if (Number.isFinite(ptsFallback) && ptsFallback >= 0) {
+          extracted.push(ptsFallback);
+        }
+        return;
+      }
+
+      let val: any;
+      if (isVolley) {
+        val =
+          statObj.pts ??
+          statObj.points ??
+          statObj.kills ??
+          statObj.spike_kills ??
+          nested.pts ??
+          nested.points ??
+          nested.kills ??
+          nested.spike_kills ??
+          0;
+      } else if (isSoccer) {
+        val =
+          statObj.pts ??
+          statObj.goals ??
+          statObj.points ??
+          nested.pts ??
+          nested.goals ??
+          nested.points ??
+          0;
+      } else {
+        val =
+          statObj.pts ??
+          statObj.points ??
+          statObj.points_scored ??
+          statObj.score ??
+          nested.pts ??
+          nested.points ??
+          nested.points_scored ??
+          nested.score ??
+          0;
+      }
+
+      const num = Number(val);
+      if (Number.isFinite(num) && !isNaN(num)) {
+        extracted.push(num);
+      }
+    });
+
+    return extracted.slice(-10);
+  };
+
   // Helper to construct smooth SVG Path for last 10 scoring trends with comprehensive labels
   const renderScoringTrendsChart = () => {
-    const rawData = athlete.scoring_trends_last_10;
-    const hasData = Array.isArray(rawData) && rawData.length > 0 && rawData.some((v) => Number(v) > 0);
-    if (!hasData) {
+    const data = getMatchScoringTrends();
+    if (data.length === 0) {
       return (
         <View style={{ paddingVertical: 24, alignItems: "center", justifyContent: "center" }}>
           <Text style={{ color: "#94A3B8", fontSize: 13 }}>No scoring trends recorded yet.</Text>
         </View>
       );
-    }
-
-    let data: number[] = rawData
-      .map((v) => (typeof v === "number" ? v : Number(v)))
-      .filter((v) => Number.isFinite(v) && !isNaN(v));
-
-    if (data.length === 0) {
-      data = [0, 0];
-    } else if (data.length === 1) {
-      data = [data[0], data[0]];
     }
 
     const width = 310;
@@ -179,7 +393,9 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
     const divisor = Math.max(1, count - 1);
 
     const points = data.map((val, index) => {
-      const calcX = paddingLeft + (index / divisor) * chartWidth;
+      const calcX = count === 1
+        ? paddingLeft + chartWidth / 2
+        : paddingLeft + (index / divisor) * chartWidth;
       const calcY =
         paddingTop +
         chartHeight -
@@ -192,7 +408,6 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
 
     const safePoints = points.length > 0 ? points : [
       { x: paddingLeft, y: paddingTop + chartHeight / 2, val: 0 },
-      { x: width - paddingRight, y: paddingTop + chartHeight / 2, val: 0 },
     ];
 
     let pathD = `M ${safePoints[0].x} ${safePoints[0].y}`;
@@ -200,9 +415,9 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
       pathD += ` L ${safePoints[i].x} ${safePoints[i].y}`;
     }
 
-    const fillD = `${pathD} L ${safePoints[safePoints.length - 1].x} ${baselineY} L ${
-      safePoints[0].x
-    } ${baselineY} Z`;
+    const fillD = safePoints.length > 1
+      ? `${pathD} L ${safePoints[safePoints.length - 1].x} ${baselineY} L ${safePoints[0].x} ${baselineY} Z`
+      : "";
 
     const midVal = Math.round((maxVal + minVal) / 2);
     const topGridY = paddingTop;
@@ -288,17 +503,19 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
         ))}
 
         {/* Fill Under Line */}
-        <Path d={fillD} fill="url(#cyanGrad)" />
+        {fillD ? <Path d={fillD} fill="url(#cyanGrad)" /> : null}
 
         {/* Main Line */}
-        <Path
-          d={pathD}
-          fill="none"
-          stroke="#00C8FF"
-          strokeWidth={2.5}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+        {safePoints.length > 1 ? (
+          <Path
+            d={pathD}
+            fill="none"
+            stroke="#00C8FF"
+            strokeWidth={2.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : null}
 
         {/* Data points & labels */}
         {safePoints.map((pt, idx) => {
@@ -507,7 +724,7 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
 
           <Text style={styles.heroName}>{athlete.full_name}</Text>
           <Text style={styles.heroBirthdate}>
-            Birthdate: {athlete.birthdate}
+            Birthdate: {liveBirthdate || "-"}
           </Text>
 
           {/* Condition & Medical Status Pill with Coach Tagging Action */}
@@ -574,6 +791,39 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
               <Text style={{ color: '#38BDF8', fontSize: 11, fontWeight: '700' }}>Tag Condition</Text>
             </TouchableOpacity>
           </View>
+
+          {/* Multi-Sport Switcher when athlete competes in multiple sports */}
+          {athleteSportsList.length > 1 && (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 8, marginTop: 10 }}
+            >
+              {athleteSportsList.map((sp) => {
+                const isActive = sp === activePortfolioSport;
+                const label = sp === 'TRACK AND FIELD' ? 'Track & Field' : sp.charAt(0) + sp.slice(1).toLowerCase();
+                return (
+                  <TouchableOpacity
+                    key={sp}
+                    onPress={() => setSelectedPortfolioSport(sp)}
+                    activeOpacity={0.8}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 5,
+                      borderRadius: 16,
+                      borderWidth: 1,
+                      borderColor: isActive ? '#00C8FF' : 'rgba(255,255,255,0.14)',
+                      backgroundColor: isActive ? 'rgba(0,200,255,0.16)' : '#0B162C',
+                    }}
+                  >
+                    <Text style={{ color: isActive ? '#00C8FF' : '#94A3B8', fontSize: 11, fontWeight: isActive ? '800' : '600' }}>
+                      {label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          )}
 
           {/* Active Injury Condition Notes */}
           {Boolean(currentNotes && currentStatus.toLowerCase() !== 'active') && (
@@ -682,8 +932,21 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
                 </>
               );
             } else if (sc.includes("SWIM")) {
-              const swimPodiums = athlete.averages?.podiums_count ?? athlete.averages?.podiums ?? athlete.stats?.podiums_count ?? athlete.stats?.podiums ?? "-";
-              const swimComps = athlete.averages?.meets_count ?? athlete.averages?.games_played ?? athlete.stats?.games_played ?? (typeof swimPodiums === 'number' && swimPodiums > 0 ? swimPodiums : "-");
+              const athIdLow = String(athlete.athlete_id || "").toLowerCase().trim();
+              const cleanAthLow = athIdLow.replace(/^ath_/, "");
+              const athNameLow = String(athlete.full_name || "").toLowerCase().trim();
+              const loggedSwimMeets = (Array.isArray(matches) ? matches : []).filter((m: any) => {
+                const pList = Array.isArray(m.player_stats) ? m.player_stats : (Array.isArray(m.playerStats) ? m.playerStats : []);
+                return pList.some((p: any) => {
+                  const pId = String(p?.athlete_id || p?.user_id || p?.id || "").toLowerCase().trim();
+                  const pName = String(p?.player_name || p?.name || "").toLowerCase().trim();
+                  return (pId && (pId === athIdLow || pId.replace(/^ath_/, "") === cleanAthLow)) || (pName && athNameLow && pName === athNameLow);
+                });
+              });
+              const swimPodiums = athlete.averages?.podiums_count ?? athlete.averages?.podiums ?? athlete.stats?.podiums_count ?? athlete.stats?.podiums ?? (loggedSwimMeets.length > 0 ? loggedSwimMeets.length : "-");
+              const swimComps = loggedSwimMeets.length > 0
+                ? loggedSwimMeets.length
+                : (athlete.averages?.games_played ?? athlete.stats?.games_played ?? athlete.averages?.meets_count ?? (typeof swimPodiums === 'number' && swimPodiums > 0 ? swimPodiums : "-"));
               const rawPb50 = athlete.averages?.pb_50m_free || athlete.stats?.pb_50m_free || athlete.stats?.times_50m_free || athlete.stats?.["50m_free"] || athlete.stats?.personal_best || "-";
               const rawPb100 = athlete.averages?.pb_100m_free || athlete.stats?.pb_100m_free || athlete.stats?.times_100m_free || athlete.stats?.times_100m || athlete.stats?.["100m_free"] || "-";
               const pb50 = (rawPb50 === "00:00.00" || rawPb50 === "-") ? (athlete.stats?.times_50m_free || "00:24.82") : rawPb50;
@@ -831,7 +1094,7 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
           <View style={styles.physicalRow}>
             <Text style={styles.physicalLabel}>Height</Text>
             <Text style={styles.physicalValue}>
-              {athlete.biometrics.height_ft || "-"}
+              {formatFtInSafe(athlete.biometrics.height_ft)}
             </Text>
           </View>
           <View style={styles.physicalRow}>
@@ -843,7 +1106,7 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
           <View style={styles.physicalRow}>
             <Text style={styles.physicalLabel}>Wingspan</Text>
             <Text style={styles.physicalValue}>
-              {athlete.biometrics.wingspan_ft || "-"}
+              {formatFtInSafe(athlete.biometrics.wingspan_ft)}
             </Text>
           </View>
           <View style={styles.physicalRow}>
@@ -1086,42 +1349,6 @@ export const AthletePortfolio: React.FC<AthletePortfolioProps> = ({
           </>
         )}
 
-        {/* Eligible Documents Grid */}
-        <Text style={[styles.sectionTitle, { marginBottom: 12 }]}>
-          ELIGIBLE DOCUMENTS
-        </Text>
-        <View style={styles.docsGrid}>
-          <View style={styles.docTile}>
-            <Ionicons
-              name="document-text-outline"
-              size={24}
-              color={
-                athlete.eligibility_documents?.psa_verified
-                  ? "#00C8FF"
-                  : "#64748B"
-              }
-            />
-            <Text style={styles.docLabel}>PSA</Text>
-            <Text style={{ fontSize: 11, color: athlete.eligibility_documents?.psa_verified ? "#00C8FF" : "#64748B", marginTop: 4 }}>
-              {athlete.eligibility_documents?.psa_verified ? "Verified" : "Pending"}
-            </Text>
-          </View>
-          <View style={styles.docTile}>
-            <Ionicons
-              name="home-outline"
-              size={24}
-              color={
-                athlete.eligibility_documents?.residency_verified
-                  ? "#00C8FF"
-                  : "#64748B"
-              }
-            />
-            <Text style={styles.docLabel}>Proof of Residency</Text>
-            <Text style={{ fontSize: 11, color: athlete.eligibility_documents?.residency_verified ? "#00C8FF" : "#64748B", marginTop: 4 }}>
-              {athlete.eligibility_documents?.residency_verified ? "Verified" : "Not Verified"}
-            </Text>
-          </View>
-        </View>
       </ScrollView>
 
       {/* Modal for Authorized Coach / Medical Staff to Tag Injury & Condition */}

@@ -347,7 +347,7 @@ export function OCRoutput({
     const filterCoachAthletesForTimedSport = useCallback((athletes: DetectedAthleteStat[], sportType: string) => {
         const sUpper = (sportType || "").toUpperCase();
         const isInd = sUpper.includes("SWIM") || sUpper.includes("TRACK") || sUpper.includes("FIELD") || sUpper.includes("RUN");
-        if (!isInd || !athletes || athletes.length === 0) return athletes;
+        if (!athletes || athletes.length === 0) return athletes;
 
         const allCoachTeams = Array.isArray(teams) && teams.length > 0 ? teams : (coachLockedTeam ? [coachLockedTeam] : []);
         const coachTeamNames = new Set(allCoachTeams.map((t: any) => (t?.team_name || "").trim().toUpperCase()).filter(Boolean));
@@ -371,7 +371,6 @@ export function OCRoutput({
             }
             const rName = String(r.full_name || `${r.first_name || ""} ${r.last_name || ""}`).trim().toLowerCase();
             if (rName) coachAthleteNames.add(rName);
-            if (r.last_name) coachAthleteNames.add(String(r.last_name).trim().toLowerCase());
         });
 
         const coachAthletes = athletes.filter((a) => {
@@ -396,7 +395,10 @@ export function OCRoutput({
             return coachTeamNames.has(aTeam);
         });
 
-        return coachAthletes.length > 0 ? coachAthletes.map(a => ({ ...a, team_name: coachLockedTeamName || a.team_name })) : athletes;
+        if (coachAthletes.length === 0) return athletes;
+        return isInd
+            ? coachAthletes.map(a => ({ ...a, team_name: coachLockedTeamName || a.team_name }))
+            : coachAthletes;
     }, [coachLockedTeam, coachLockedTeamName, teams, athletesPool]);
 
     // Dynamic Editable Athletes Data State (per active match)

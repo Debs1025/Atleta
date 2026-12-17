@@ -49,6 +49,7 @@ const styles = StyleSheet.create({
   viewAllStatsHeaderButton: {
     flexDirection: "row",
     alignItems: "center",
+    flexShrink: 0,
     gap: 4,
     backgroundColor: "rgba(0, 200, 255, 0.1)",
     borderWidth: 1,

@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import sharp from 'sharp';
 import { signInWithEmailAndPassword } from 'firebase/auth';
 import { OAuth2Client } from 'google-auth-library';
 import { auth, db } from '../utils/firebaseAdmin';
@@ -41,7 +42,13 @@ export interface TokenPair {
  * accessToken: short-lived (15 minutes by default).
  * refreshToken: long-lived (30 days by default).
  */
-export function generateToken(uid: string, email: string, role: string, isApproved: boolean = true): TokenPair {
+export function generateToken(
+  uid: string,
+  email: string,
+  role: string,
+  isApproved: boolean = true,
+  statusInfo?: { status?: string; account_status?: string; rejection_reason?: string | null }
+): TokenPair {
   const secret = process.env.JWT_SECRET;
   if (!secret) {
     throw new Error('JWT_SECRET is not configured in environment');
@@ -51,6 +58,8 @@ export function generateToken(uid: string, email: string, role: string, isApprov
   const refreshExpiresIn = (process.env.JWT_REFRESH_EXPIRES_IN || '30d') as any;
 
   const isSystemAdmin = String(role || '').toLowerCase().includes('admin');
+  const resolvedTokenStatus = statusInfo?.status || (isApproved ? 'approved' : 'pending');
+  const resolvedTokenAccountStatus = statusInfo?.account_status || (isApproved ? 'Active' : 'Pending');
   const payload = {
     uid,
     user_id: uid,
@@ -62,8 +71,9 @@ export function generateToken(uid: string, email: string, role: string, isApprov
     role,
     is_approved: isApproved,
     isApproved: isApproved,
-    status: isApproved ? 'approved' : 'pending',
-    account_status: isApproved ? 'Active' : 'Pending',
+    status: resolvedTokenStatus,
+    account_status: resolvedTokenAccountStatus,
+    ...(statusInfo?.rejection_reason ? { rejection_reason: statusInfo.rejection_reason } : {}),
     ...(isSystemAdmin ? {
       clearance_level: 4,
       department_code: 'SYS_ADMIN',
@@ -392,7 +402,7 @@ export async function assertPhoneNumberUnique(
  */
 export async function registerUserService(
   data: Record<string, unknown>,
-  file?: Express.Multer.File,
+  file?: Express.Multer.File | Express.Multer.File[],
 ) {
   const first_name = (data.first_name as string).trim();
   const last_name = (data.last_name as string).trim();
@@ -471,7 +481,22 @@ export async function registerUserService(
     const birthdate = String(data.birthdate || data.date_of_birth || '').trim();
     const gender = String(data.gender || '').trim();
     const province = String(data.province || data.location || '').trim();
-    const sportType = String(data.sport_type || data.sport || '').trim();
+    const rawSportsInput = Array.isArray(data.sports)
+      ? data.sports
+      : typeof data.sports === 'string' && data.sports.trim().startsWith('[')
+        ? (() => { try { return JSON.parse(data.sports); } catch { return []; } })()
+        : typeof data.sports === 'string' && data.sports.trim().length > 0
+          ? data.sports.split(',')
+          : [];
+    const normalizedSports = Array.from(
+      new Set(
+        [
+          ...rawSportsInput.map((s: any) => String(s || '').trim()),
+          String(data.sport_type || data.sport || '').trim(),
+        ].filter(Boolean)
+      )
+    );
+    const sportType = normalizedSports[0] || String(data.sport_type || data.sport || '').trim();
     const position = String(data.position || 'Unassigned').trim();
     const jerseyNumber = data.jersey_number !== undefined ? Number(data.jersey_number) : null;
     const recruitmentStatus = data.recruitment_status ? String(data.recruitment_status).trim() : 'Available';
@@ -504,10 +529,11 @@ export async function registerUserService(
       proof_of_residency: false,
       document_urls: [],
     };
-    if (file) {
+    const athleteFiles = Array.isArray(file) ? file : file ? [file] : [];
+    for (const f of athleteFiles) {
       const existingUrls = Array.isArray(docsPayload.document_urls) ? docsPayload.document_urls : [];
-      if (!existingUrls.includes(file.originalname)) {
-        docsPayload.document_urls = [...existingUrls, file.originalname];
+      if (!existingUrls.includes(f.originalname)) {
+        docsPayload.document_urls = [...existingUrls, f.originalname];
       }
     }
     const achievements = Array.isArray(data.achievements) ? data.achievements : [];
@@ -517,6 +543,7 @@ export async function registerUserService(
     userData.gender = gender;
     userData.province = province;
     userData.sport_type = sportType;
+    userData.sports = normalizedSports.length > 0 ? normalizedSports : (sportType ? [sportType] : []);
     userData.position = position;
     userData.jersey_number = jerseyNumber;
     userData.recruitment_status = recruitmentStatus;
@@ -536,6 +563,7 @@ export async function registerUserService(
     profileData.province = province;
     profileData.sports_type = sportType;
     profileData.sport_type = sportType;
+    profileData.sports = normalizedSports.length > 0 ? normalizedSports : (sportType ? [sportType] : []);
     profileData.position = position;
     profileData.jersey_number = jerseyNumber !== undefined ? jerseyNumber : null;
     profileData.height_cm = heightCm || null;
@@ -586,16 +614,73 @@ export async function registerUserService(
     const regionalAffiliation = String(data.regional_affiliation || '').trim();
     const nationalLeague = String(data.national_sports_league || data.league || '').trim();
     const quote = data.quote !== undefined && data.quote !== null ? String(data.quote).trim() : null;
-    let profDocs: string[] = Array.isArray(data.professional_documents)
-      ? (data.professional_documents as string[]).map((d) => typeof d === 'string' ? d : (d as any)?.name || 'document')
-      : [];
-    if (file && !profDocs.includes(file.originalname)) {
-      profDocs.push(file.originalname);
+
+    let rawProfDocs: any[] = [];
+    if (Array.isArray(data.professional_documents)) {
+      rawProfDocs = data.professional_documents;
+    } else if (typeof data.professional_documents === 'string') {
+      const trimmed = data.professional_documents.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) rawProfDocs = parsed;
+        } catch {
+          if (trimmed) rawProfDocs = [trimmed];
+        }
+      } else if (trimmed) {
+        rawProfDocs = [trimmed];
+      }
     }
-    profDocs = Array.from(new Set(profDocs));
-    const athletesManaged = Array.isArray(data.athlete_managed) ? data.athlete_managed : [];
+
+    const profDocs: Array<string | { name: string; url?: string }> = rawProfDocs
+      .map((d) => {
+        if (typeof d === 'string') return d.trim();
+        if (d && typeof d === 'object') {
+          const name = String((d as any).name || 'coach_license.pdf').trim();
+          const url = typeof (d as any).url === 'string' ? (d as any).url.trim() : undefined;
+          return url ? { name, url } : name;
+        }
+        return '';
+      })
+      .filter((d) => (typeof d === 'string' ? d.length > 0 : Boolean(d.name)));
+
+    const uploadedFiles: Express.Multer.File[] = Array.isArray(file) ? file : file ? [file] : [];
+    for (const uploaded of uploadedFiles) {
+      const fileName = uploaded.originalname || 'coach_license.pdf';
+      let inlineUrl: string | undefined;
+      try {
+        if (uploaded.buffer && uploaded.mimetype?.startsWith('image/')) {
+          const compressed = await sharp(uploaded.buffer)
+            .resize({ width: 1000, withoutEnlargement: true })
+            .jpeg({ quality: 72 })
+            .toBuffer();
+          if (compressed.length <= 650 * 1024) {
+            inlineUrl = `data:image/jpeg;base64,${compressed.toString('base64')}`;
+          }
+        } else if (uploaded.buffer && uploaded.buffer.length <= 650 * 1024) {
+          const mime = uploaded.mimetype || 'application/pdf';
+          inlineUrl = `data:${mime};base64,${uploaded.buffer.toString('base64')}`;
+        }
+      } catch {
+        // Fallback to storing filename reference
+      }
+      const existingIdx = profDocs.findIndex((d) => (typeof d === 'string' ? d : d.name) === fileName);
+      const entry = inlineUrl ? { name: fileName, url: inlineUrl } : fileName;
+      if (existingIdx >= 0) {
+        profDocs[existingIdx] = entry;
+      } else {
+        profDocs.push(entry);
+      }
+    }
 
     const certLicense = String(data.certification_license_num || data.coach_license_number || data.license_number || '').trim();
+    if (!certLicense) {
+      throw new ServiceError('Coach license number is required before signing up.', 400);
+    }
+    if (profDocs.length === 0) {
+      throw new ServiceError('Coach license or certification document is required before signing up.', 400);
+    }
+    const athletesManaged = Array.isArray(data.athlete_managed) ? data.athlete_managed : [];
 
     // Complete info on Users table
     userData.sport_type = sportType;
@@ -603,10 +688,11 @@ export async function registerUserService(
     userData.current_institution = institution;
     userData.regional_affiliation = regionalAffiliation;
     userData.national_sports_league = nationalLeague;
-    userData.certification_license_num = certLicense || null;
-    userData.coach_license_number = certLicense || null;
+    userData.certification_license_num = certLicense;
+    userData.coach_license_number = certLicense;
     userData.quote = quote;
     userData.professional_documents = profDocs;
+    userData.uploaded_documents = profDocs;
     userData.athlete_managed = athletesManaged;
 
     // Complete research paper data dictionary for Coach_Profiles table
@@ -621,8 +707,8 @@ export async function registerUserService(
     profileData.current_institution = institution;
     profileData.regional_affiliation = regionalAffiliation;
     profileData.national_sports_league = nationalLeague;
-    profileData.certification_license_num = certLicense || null;
-    profileData.coach_license_number = certLicense || null;
+    profileData.certification_license_num = certLicense;
+    profileData.coach_license_number = certLicense;
     profileData.team_id = (data.team_id as string) || null;
     profileData.teams_managed = Array.isArray(data.teams_managed) ? data.teams_managed : [];
     profileData.athletes_managed = Array.isArray(data.athletes_managed) ? data.athletes_managed : [];
@@ -630,6 +716,7 @@ export async function registerUserService(
     profileData.matches_logged = 0;
     profileData.total_matches_logged = 0;
     profileData.professional_documents = profDocs;
+    profileData.uploaded_documents = profDocs;
     profileData.profile_image = avatar_url || null;
     profileData.avatar_url = avatar_url || null;
     profileData.quote = quote;
@@ -785,22 +872,52 @@ export async function registerUserService(
  * ACCEPTANCE CRITERIA: Missing certification files block creation with 400 Bad Request.
  * Creates Users, Coach_Profiles, and Coach_Settings records atomically in Firestore.
  */
-export async function registerCoachService(data: Record<string, unknown>, file?: Express.Multer.File) {
-  const docs = data.professional_documents;
-  const validDocs = Array.isArray(docs)
-    ? (docs as any[]).map((d) => (typeof d === 'string' ? d.trim() : d?.name || 'coach_document.pdf')).filter(Boolean)
-    : typeof docs === 'string' && docs.trim().length > 0
-    ? [docs.trim()]
-    : [];
+export async function registerCoachService(data: Record<string, unknown>, file?: Express.Multer.File | Express.Multer.File[]) {
+  const certLicense = String(data.certification_license_num || data.coach_license_number || data.license_number || '').trim();
+  if (!certLicense) {
+    throw new ServiceError('Coach license number is required before signing up.', 400);
+  }
 
-  if (file && validDocs.length === 0) {
-    validDocs.push(file.originalname || 'coach_document.pdf');
+  const docs = data.professional_documents;
+  let parsedDocs: any[] = [];
+  if (Array.isArray(docs)) {
+    parsedDocs = docs;
+  } else if (typeof docs === 'string' && docs.trim().length > 0) {
+    const trimmed = docs.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) parsedDocs = parsed;
+      } catch {
+        parsedDocs = [trimmed];
+      }
+    } else {
+      parsedDocs = [trimmed];
+    }
+  }
+
+  const validDocs = parsedDocs
+    .map((d) => {
+      if (typeof d === 'string') return d.trim();
+      if (d && typeof d === 'object') {
+        const name = String((d as any).name || 'coach_document.pdf').trim();
+        const url = typeof (d as any).url === 'string' ? (d as any).url.trim() : undefined;
+        return url ? { name, url } : name;
+      }
+      return '';
+    })
+    .filter((d) => (typeof d === 'string' ? d.length > 0 : Boolean(d.name)));
+
+  const uploadedFiles = Array.isArray(file) ? file : file ? [file] : [];
+  if (uploadedFiles.length === 0 && validDocs.length === 0) {
+    throw new ServiceError('Coach license or certification document is required before signing up.', 400);
   }
 
   // Force role to Coach
   const payload = {
     ...data,
     role: 'Coach',
+    certification_license_num: certLicense,
     professional_documents: validDocs,
   };
 
@@ -957,7 +1074,11 @@ export async function loginUserService(email: string, password: string) {
     }
   }
 
-  const tokenData = generateToken(canonicalUid, userData.email, role, isApprovedStatus);
+  const tokenData = generateToken(canonicalUid, userData.email, role, isApprovedStatus, {
+    status: isApprovedStatus ? 'approved' : (userData.status || 'pending'),
+    account_status: isApprovedStatus ? 'Active' : (userData.account_status || 'Pending'),
+    rejection_reason: userData.rejection_reason || null,
+  });
 
   return {
     user: sanitizeUser({
@@ -1530,6 +1651,36 @@ export async function socialLoginService(
       profileData.weight_kg = additionalData?.weight_kg ?? null;
       profileData.recruitment_status = 'Available';
     } else if (userRole === 'Coach') {
+      const certLicense = String(
+        additionalData?.certification_license_num ||
+        additionalData?.coach_license_number ||
+        additionalData?.license_number ||
+        ''
+      ).trim();
+      const rawSocialDocs = Array.isArray(additionalData?.professional_documents)
+        ? additionalData.professional_documents
+        : typeof additionalData?.professional_documents === 'string' && additionalData.professional_documents.trim()
+        ? [additionalData.professional_documents.trim()]
+        : [];
+      const validSocialDocs = rawSocialDocs
+        .map((d: any) => {
+          if (typeof d === 'string') return d.trim();
+          if (d && typeof d === 'object') {
+            const name = String(d.name || 'coach_license.pdf').trim();
+            const url = typeof d.url === 'string' ? d.url.trim() : undefined;
+            return url ? { name, url } : name;
+          }
+          return '';
+        })
+        .filter((d: any) => (typeof d === 'string' ? d.length > 0 : Boolean(d.name)));
+
+      if (!certLicense) {
+        throw new ServiceError('Coach license number is required before signing up.', 400);
+      }
+      if (validSocialDocs.length === 0) {
+        throw new ServiceError('Coach license or certification document is required before signing up.', 400);
+      }
+
       const coachId = `coach_${uid}`;
       profileData.coach_id = coachId;
       profileData.avatar_url = resolvedSocialAvatar;
@@ -1542,7 +1693,10 @@ export async function socialLoginService(
       profileData.national_sports_league = additionalData?.national_sports_league || null;
       profileData.accreditation_number = additionalData?.accreditation_number || null;
       profileData.years_of_experience = Number(additionalData?.years_of_experience || 0);
-      profileData.certification_license_num = additionalData?.certification_license_num || null;
+      profileData.certification_license_num = certLicense;
+      profileData.coach_license_number = certLicense;
+      profileData.professional_documents = validSocialDocs;
+      profileData.uploaded_documents = validSocialDocs;
       profileData.account_status = 'Pending';
       profileData.status = 'pending';
       profileData.is_approved = false;
@@ -1553,7 +1707,10 @@ export async function socialLoginService(
       userData.regional_affiliation = profileData.regional_affiliation;
       userData.national_sports_league = profileData.national_sports_league;
       userData.years_of_experience = profileData.years_of_experience;
-      userData.certification_license_num = profileData.certification_license_num;
+      userData.certification_license_num = certLicense;
+      userData.coach_license_number = certLicense;
+      userData.professional_documents = validSocialDocs;
+      userData.uploaded_documents = validSocialDocs;
     }
 
     sanitizeProfile(profileData);
@@ -1712,6 +1869,9 @@ export async function getUserProfileService(uid: string) {
     profile_image: userAvatar,
     organization_name: orgName,
     organization: orgName,
+    status: userData.status || null,
+    account_status: userData.account_status || null,
+    rejection_reason: userData.rejection_reason || null,
     user: sanitizeUser({
       user_id: uid,
       uid,
@@ -1722,6 +1882,9 @@ export async function getUserProfileService(uid: string) {
       email: userData.email || '',
       contact_number: userData.contact_number || '',
       role,
+      status: userData.status || null,
+      account_status: userData.account_status || null,
+      rejection_reason: userData.rejection_reason || null,
       avatar_url: userAvatar,
       profile_image: userAvatar,
       organization_name: orgName,
@@ -1730,6 +1893,12 @@ export async function getUserProfileService(uid: string) {
       regional_affiliation: userData.regional_affiliation || profileData?.regional_affiliation || null,
       national_sports_league: userData.national_sports_league || profileData?.national_sports_league || null,
       sport: userData.sport || profileData?.sport || userData.sport_type || profileData?.sport_type || null,
+      sports: Array.isArray(profileData?.sports) && profileData.sports.length > 0
+        ? profileData.sports
+        : Array.isArray(userData.sports) && userData.sports.length > 0
+          ? userData.sports
+          : (userData.sport_type || profileData?.sport_type ? [userData.sport_type || profileData?.sport_type] : []),
+      stats_by_sport: profileData?.stats_by_sport || userData.stats_by_sport || undefined,
       created_at: userData.created_at,
       updated_at: userData.updated_at,
     }),

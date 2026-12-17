@@ -96,7 +96,7 @@ export function CoachProfile({
             getCoachProfileOfflineFirst(profileData?.user_id || profileData?.coach_id, forceFresh).catch(() => null),
             requestAuthenticatedJson("/coaches/profile").catch(() => null),
             requestAuthenticatedJson("/teams").catch(() => null),
-            requestAuthenticatedJson("/matches").catch(() => null),
+            requestAuthenticatedJson("/matches?scope=coach").catch(() => null),
           ]);
 
           const combined = profileRes || offlineProfileRes;
@@ -138,16 +138,11 @@ export function CoachProfile({
               totalAthletesCount = data.athletes_managed.length;
             }
 
-            const rawMatches = Array.isArray(matchesRes) ? matchesRes : (Array.isArray(matchesRes?.matches) ? matchesRes.matches : []);
-            const coachMatches = rawMatches.filter((m: any) => {
-              if (!currentCoachId) return true;
-              const mCoach = String(m.coach_id || m.logged_by_coach_id || "").replace(/^coach_/, "").toLowerCase();
-              if (mCoach && mCoach === currentCoachId) return true;
-              if (coachTeams.some((t: any) => t.team_id === m.team_id)) return true;
-              return false;
-            });
+            const rawMatches = (Array.isArray(matchesRes) ? matchesRes : (Array.isArray(matchesRes?.matches) ? matchesRes.matches : []))
+              .filter((m: any) => m && !m.deleted && !m.is_deleted);
 
-            let totalMatchesCount = coachMatches.length;
+            // /matches?scope=coach already scopes results to the authenticated coach's matches
+            let totalMatchesCount = rawMatches.length;
             if (!totalMatchesCount && (data.total_matches_logged || data.matches_logged)) {
               totalMatchesCount = Number(data.total_matches_logged || data.matches_logged || 0);
             }

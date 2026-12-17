@@ -234,15 +234,19 @@ export const SwimmingMatchResult: React.FC<SwimmingMatchResultProps> = ({
             });
 
             if (Array.isArray(data.player_metrics) && data.player_metrics.length > 0) {
-              const mapped = data.player_metrics
-                .filter((p: any) => !/^Player\s*\d+$/i.test(p.player_name || '') && !/^Player\s*\d+$/i.test(p.first_name || '') && isAthleteFromCoachTeam(p))
+              const validMetrics = data.player_metrics.filter(
+                (p: any) => !/^Player\s*\d+$/i.test(p.player_name || '') && !/^Player\s*\d+$/i.test(p.first_name || '')
+              );
+              const listToRender = validMetrics.filter(isAthleteFromCoachTeam);
+              const mapped = listToRender
                 .map((p: any, idx: number) => {
                   const matched = pStatLookup.get(String(p.athlete_id || '').toLowerCase()) ||
                     pStatLookup.get(String(p.user_id || '').toLowerCase()) ||
                     pStatLookup.get(String(p.player_name || '').toLowerCase().trim());
 
-                  const dist = p.sport_stats?.distance || (p.sport_stats?.distance_meters ? `${p.sport_stats.distance_meters}m` : (matched?.distance_m ? `${matched.distance_m}m` : ""));
+                  const rawDist = p.sport_stats?.distance || (p.sport_stats?.distance_meters ? `${p.sport_stats.distance_meters}m` : (matched?.distance_m ? `${matched.distance_m}m` : ""));
                   const event = p.sport_stats?.event_name || p.sport_stats?.event || matched?.event || matched?.event_name || "";
+                  const dist = event && /\d+\s*m/i.test(String(event)) ? "" : rawDist;
                   const detailStr = [dist, event, p.team_name || matched?.team_name].filter(Boolean).join(" • ") || p.position || "Swimmer";
 
                   const coachAth = coachAthletesMap.get(String(p.athlete_id || matched?.athlete_id || '').toLowerCase()) ||

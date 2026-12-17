@@ -152,7 +152,7 @@ export const OfficialMatchesListContent: React.FC<OfficialMatchesListProps> = ({
           contentContainerStyle={styles.cardList}
           refreshControl={
             <RefreshControl
-              refreshing={isLoadingMatches}
+              refreshing={isLoadingMatches && matches.length > 0}
               onRefresh={refreshMatches}
               tintColor="#00C8FF"
               colors={['#00C8FF']}

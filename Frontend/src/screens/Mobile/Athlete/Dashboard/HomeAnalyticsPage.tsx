@@ -8,7 +8,6 @@ import {
   View,
   LayoutChangeEvent,
   TouchableOpacity,
-  Modal,
 } from "react-native";
 import { AthleteAllStatsModal } from "./AthleteAllStatsModal";
 import Svg, {
@@ -25,6 +24,7 @@ import { Ionicons } from "@expo/vector-icons";
 import styles from "./styles/HomeAnalyticsPage";
 import { Coach } from "../Teams/Teams";
 import { getSportsOfflineFirst } from "../../../../services/firebaseClient";
+import { buildPastTeamCardModel, isPastTeamSameSport, sanitizePastStatsSummary } from "../../../../utils/pastTeamStats";
 import {
   getEventsForSport,
   matchesEvent,
@@ -58,6 +58,12 @@ export interface PastTeamStatsSummary {
   losses?: number;
   best_time?: string | number;
   top_sprint_time?: string | number;
+  events_participated?: number;
+  podiums?: number;
+  total_kills?: number;
+  total_digs?: number;
+  total_blocks_logged?: number;
+  total_aces?: number;
 }
 
 export interface PastTeamAffiliation {
@@ -184,6 +190,8 @@ export interface AthleteProfile {
   eligible_documents?: EligibleDocument[];
   auth_provider?: string;
   sport_type?: string;
+  sports?: string[];
+  stats_by_sport?: Record<string, any>;
   player_status?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
   playerStatus?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
   injury_notes?: string;
@@ -219,13 +227,13 @@ export function HomeAnalyticsPage({
 }: HomeAnalyticsPageProps) {
   const scrollViewRef = useRef<ScrollView>(null);
   const [dynamicSports, setDynamicSports] = useState<any[]>([]);
+  const [selectedSportTab, setSelectedSportTab] = useState<string>("");
   const [selectedTeamFilter, setSelectedTeamFilter] = useState<string>("ALL");
   const [chartMode, setChartMode] = useState<"PERFORMANCE" | "WORKLOAD">("PERFORMANCE");
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
   const [chartCanvasWidth, setChartCanvasWidth] = useState<number>(330);
   const [showAllStatsModal, setShowAllStatsModal] = useState<boolean>(false);
   const [selectedEventType, setSelectedEventType] = useState<string>("");
-  const [isEventModalVisible, setIsEventModalVisible] = useState<boolean>(false);
 
   useEffect(() => {
     let isMounted = true;
@@ -250,18 +258,73 @@ export function HomeAnalyticsPage({
   const rawPAverages = rawP?.averages || {};
   const analytics = profile?.analytics || {};
 
-  // Resolve active past team if filter is active
-  const pastTeamsList: PastTeamAffiliation[] = Array.isArray(profile?.past_teams) ? profile.past_teams : [];
-  const activePastTeam = pastTeamsList.find((t) => t.team_id === selectedTeamFilter);
-
-  // Resolve active sport name (use past team's sport if filtered)
-  const rawSportName = String(
-    (activePastTeam?.sport_type) ||
+  // Base sport of the athlete profile (past teams must match this same sport)
+  const athleteBaseSport = String(
     profile?.category ||
     profile?.sport_type ||
     rawP?.sport_type ||
     rawP?.sport ||
     "BASKETBALL"
+  ).trim();
+
+  // Multi-sport list for this athlete (from profile.sports + stats_by_sport keys + primary sport)
+  const athleteSportsList = React.useMemo(() => {
+    const normalizeSp = (s: string) => {
+      const up = String(s || "").toUpperCase().replace(/&/g, "AND").replace(/\s+/g, " ").trim();
+      if (up.includes("TRACK") || up.includes("FIELD")) return "TRACK AND FIELD";
+      if (up.includes("SWIM")) return "SWIMMING";
+      return up;
+    };
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [
+      ...(Array.isArray(profile?.sports) ? profile.sports : []),
+      ...(profile?.stats_by_sport && typeof profile.stats_by_sport === "object"
+        ? Object.keys(profile.stats_by_sport)
+        : []),
+      athleteBaseSport,
+    ];
+    candidates.forEach((c) => {
+      const norm = normalizeSp(String(c || ""));
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        list.push(norm);
+      }
+    });
+    return list;
+  }, [profile?.sports, profile?.stats_by_sport, athleteBaseSport]);
+
+  const effectiveSelectedSport =
+    selectedSportTab && athleteSportsList.includes(selectedSportTab)
+      ? selectedSportTab
+      : athleteSportsList[0] || athleteBaseSport.toUpperCase();
+
+  // Find sport-specific bucket if available in stats_by_sport
+  const activeSportBucket = React.useMemo(() => {
+    const map = profile?.stats_by_sport;
+    if (!map || typeof map !== "object") return null;
+    const normTarget = effectiveSelectedSport.toUpperCase().replace(/&/g, "AND").trim();
+    const matchedKey = Object.keys(map).find((k) => {
+      const nk = k.toUpperCase().replace(/&/g, "AND").trim();
+      return nk === normTarget || (normTarget.includes("TRACK") && nk.includes("TRACK")) || (normTarget.includes("SWIM") && nk.includes("SWIM"));
+    });
+    return matchedKey ? map[matchedKey] : null;
+  }, [profile?.stats_by_sport, effectiveSelectedSport]);
+
+  const activeBucketStats = activeSportBucket
+    ? (activeSportBucket.stats && typeof activeSportBucket.stats === "object" ? activeSportBucket.stats : activeSportBucket)
+    : null;
+
+  // Only show past teams that match the athlete's currently viewed sport
+  const rawPastTeamsList: PastTeamAffiliation[] = Array.isArray(profile?.past_teams) ? profile.past_teams : [];
+  const pastTeamsList: PastTeamAffiliation[] = rawPastTeamsList.filter((pt) =>
+    isPastTeamSameSport(pt, effectiveSelectedSport)
+  );
+  const activePastTeam = pastTeamsList.find((t) => t.team_id === selectedTeamFilter);
+
+  // Resolve active sport name (use past team's sport if filtered, otherwise selected multi-sport tab)
+  const rawSportName = String(
+    (activePastTeam?.sport_type) || effectiveSelectedSport || athleteBaseSport
   ).trim();
 
   const upperSport = rawSportName.toUpperCase();
@@ -282,53 +345,118 @@ export function HomeAnalyticsPage({
   };
 
   const advStats: AdvancedCoachStats =
-    profile?.advanced_coach_stats ||
-    rawP?.advanced_coach_stats ||
-    deriveClientAdvancedCoachStats(upperSport, { ...rawPStats, ...rawPAverages, ...analytics }, profile?.workload_analytics);
+    (!activeSportBucket ? (profile?.advanced_coach_stats || rawP?.advanced_coach_stats) : undefined) ||
+    deriveClientAdvancedCoachStats(
+      upperSport,
+      {
+        ...rawPStats,
+        ...rawPAverages,
+        ...analytics,
+        ...(activeBucketStats || {}),
+        ...(activeSportBucket?.efficiency_pct !== undefined ? { efficiency_rating: activeSportBucket.efficiency_pct } : {}),
+        ...(activeSportBucket?.calculated_per !== undefined ? { per: activeSportBucket.calculated_per } : {}),
+      },
+      profile?.workload_analytics
+    );
 
   const hasCoachLogs = Boolean(advStats?.has_coach_logs);
+
+  const pastTeamSummary: any = sanitizePastStatsSummary(activePastTeam?.stats_summary);
+  const pastTeamGames = pastTeamSummary.matches_played;
+  const cleanPastFg = pastTeamSummary.fg_pct;
+  const cleanPastThree = pastTeamSummary.three_pct;
+  const cleanPastFt = pastTeamSummary.ft_pct;
+  const cleanPastPer = pastTeamSummary.efficiency_rating;
 
   // Build stats when filtering by past team
   const displayStats = activePastTeam
     ? {
-        points_per_game: activePastTeam.stats_summary?.ppg || 0,
-        ppg: activePastTeam.stats_summary?.ppg || 0,
-        assists_per_game: activePastTeam.stats_summary?.apg || 0,
-        apg: activePastTeam.stats_summary?.apg || 0,
-        rebounds_per_game: activePastTeam.stats_summary?.rpg || 0,
-        rpg: activePastTeam.stats_summary?.rpg || 0,
-        steals_per_game: activePastTeam.stats_summary?.spg || 0,
-        blocks_per_game: activePastTeam.stats_summary?.bpg || 0,
-        field_goal_percentage: activePastTeam.stats_summary?.fg_pct || 0,
-        free_throw_percentage: activePastTeam.stats_summary?.ft_pct || 0,
-        three_pt_percentage: activePastTeam.stats_summary?.three_pct || 0,
-        efficiency_rating: activePastTeam.stats_summary?.efficiency_rating || 0,
-        games_played: activePastTeam.stats_summary?.matches_played || 0,
-        last_5_games_scores: activePastTeam.stats_summary?.ppg ? [activePastTeam.stats_summary.ppg] : [],
+        points_per_game: pastTeamSummary.ppg || 0,
+        ppg: pastTeamSummary.ppg || 0,
+        assists_per_game: pastTeamSummary.apg || 0,
+        apg: pastTeamSummary.apg || 0,
+        rebounds_per_game: pastTeamSummary.rpg || 0,
+        rpg: pastTeamSummary.rpg || 0,
+        steals_per_game: pastTeamSummary.spg || 0,
+        blocks_per_game: pastTeamSummary.bpg || 0,
+        field_goal_percentage: cleanPastFg,
+        fg_pct: cleanPastFg,
+        free_throw_percentage: cleanPastFt,
+        ft_pct: cleanPastFt,
+        three_pt_percentage: cleanPastThree,
+        three_pct: cleanPastThree,
+        efficiency_rating: cleanPastPer,
+        games_played: pastTeamGames,
+        wins: Number(pastTeamSummary.wins || 0),
+        losses: Number(pastTeamSummary.losses || 0),
+        best_time: pastTeamSummary.best_time,
+        top_sprint_time: pastTeamSummary.top_sprint_time || pastTeamSummary.best_time,
+        spike_kills: Number(pastTeamSummary.total_kills || 0),
+        kills: Number(pastTeamSummary.total_kills || 0),
+        digs: Number(pastTeamSummary.total_digs || 0),
+        block_points: Number(pastTeamSummary.total_blocks_logged ?? pastTeamSummary.total_blocks ?? 0),
+        service_aces: Number(pastTeamSummary.total_aces || 0),
+        last_5_games_scores: pastTeamSummary.ppg ? [pastTeamSummary.ppg] : [],
       }
-    : rawPStats;
+    : activeBucketStats
+      ? {
+          ...rawPStats,
+          ...activeBucketStats,
+          points_per_game: activeBucketStats.ppg ?? activeBucketStats.points_per_game ?? rawPStats.points_per_game,
+          assists_per_game: activeBucketStats.ast ?? activeBucketStats.apg ?? activeBucketStats.assists_per_game ?? rawPStats.assists_per_game,
+          rebounds_per_game: activeBucketStats.rpg ?? activeBucketStats.rebounds_per_game ?? rawPStats.rebounds_per_game,
+          field_goal_percentage: activeBucketStats.fg_pct ?? activeBucketStats.field_goal_percentage ?? rawPStats.field_goal_percentage,
+          efficiency_rating: activeSportBucket?.efficiency_pct ?? activeBucketStats.efficiency_rating ?? rawPStats.efficiency_rating,
+          top_sprint_formatted: activeBucketStats.times_100m || activeBucketStats.pb_100m || activeBucketStats.top_sprint_formatted || rawPStats.top_sprint_formatted,
+          best_time_formatted: activeBucketStats.times_50m_free || activeBucketStats.pb_50m_free || activeBucketStats.times_100m || rawPStats.best_time_formatted,
+        }
+      : rawPStats;
 
   const displayAverages = activePastTeam
     ? {
-        ppg: activePastTeam.stats_summary?.ppg || 0,
-        apg: activePastTeam.stats_summary?.apg || 0,
-        rpg: activePastTeam.stats_summary?.rpg || 0,
-        fg_percentage: activePastTeam.stats_summary?.fg_pct || 0,
-        free_throw_percentage: activePastTeam.stats_summary?.ft_pct || 0,
-        efficiency_rating: activePastTeam.stats_summary?.efficiency_rating || 0,
+        ppg: pastTeamSummary.ppg || 0,
+        apg: pastTeamSummary.apg || 0,
+        rpg: pastTeamSummary.rpg || 0,
+        fg_percentage: cleanPastFg,
+        three_pt_percentage: cleanPastThree,
+        free_throw_percentage: cleanPastFt,
+        ft_percentage: cleanPastFt,
+        efficiency_rating: cleanPastPer,
+        games_played: pastTeamGames,
+        wins: Number(pastTeamSummary.wins || 0),
       }
-    : rawPAverages;
+    : activeSportBucket
+      ? {
+          ...rawPAverages,
+          ...(activeSportBucket.averages && typeof activeSportBucket.averages === "object"
+            ? activeSportBucket.averages
+            : activeBucketStats || {}),
+          efficiency_rating: activeSportBucket.efficiency_pct ?? rawPAverages.efficiency_rating,
+        }
+      : rawPAverages;
 
   const displayAnalytics = activePastTeam
     ? {
-        points_per_game: activePastTeam.stats_summary?.ppg || 0,
-        assists_per_game: activePastTeam.stats_summary?.apg || 0,
-        rebounds_per_game: activePastTeam.stats_summary?.rpg || 0,
-        field_goal_percentage: activePastTeam.stats_summary?.fg_pct || 0,
-        free_throw_percentage: activePastTeam.stats_summary?.ft_pct || 0,
-        last_5_games_scores: activePastTeam.stats_summary?.ppg ? [activePastTeam.stats_summary.ppg] : [],
+        points_per_game: pastTeamSummary.ppg || 0,
+        assists_per_game: pastTeamSummary.apg || 0,
+        rebounds_per_game: pastTeamSummary.rpg || 0,
+        field_goal_percentage: cleanPastFg,
+        free_throw_percentage: cleanPastFt,
+        best_time: pastTeamSummary.best_time,
+        top_sprint_time: pastTeamSummary.top_sprint_time || pastTeamSummary.best_time,
+        last_5_games_scores: pastTeamSummary.ppg ? [pastTeamSummary.ppg] : [],
       }
-    : analytics;
+    : activeBucketStats
+      ? {
+          ...analytics,
+          points_per_game: activeBucketStats.ppg ?? analytics.points_per_game,
+          assists_per_game: activeBucketStats.ast ?? activeBucketStats.apg ?? analytics.assists_per_game,
+          rebounds_per_game: activeBucketStats.rpg ?? analytics.rebounds_per_game,
+          field_goal_percentage: activeBucketStats.fg_pct ?? analytics.field_goal_percentage,
+          top_sprint_formatted: activeBucketStats.times_100m || activeBucketStats.pb_100m || analytics.top_sprint_formatted,
+          best_time_formatted: activeBucketStats.times_50m_free || activeBucketStats.pb_50m_free || analytics.best_time_formatted,
+        }
+      : analytics;
 
   // Build Sport Layout Config
   const layout = deriveSportDashboardLayout(upperSport, rawSportName, displayAnalytics, displayStats, displayAverages, matchedAdminSport);
@@ -437,7 +565,7 @@ export function HomeAnalyticsPage({
       },
       secondaryMetric: {
         label: "COMPETITIONS & PODIUMS",
-        value: `${totalMeetsForEvent} Meets`,
+        value: `${totalMeetsForEvent} ${totalMeetsForEvent === 1 ? "Meet" : "Meets"}`,
         subtext: `In ${activeEventOption.label}`,
         level: totalMeetsForEvent > 0 ? Math.min(4, Math.ceil(totalMeetsForEvent / 2)) : 1,
       },
@@ -629,11 +757,54 @@ export function HomeAnalyticsPage({
         <Text style={styles.categoryBadgeText}>{layout.badge}</Text>
       </View>
 
+      {/* Multi-Sport Switcher (shown when athlete participates in multiple sports) */}
+      {athleteSportsList.length > 1 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: 8, paddingVertical: 8, paddingRight: 12 }}
+          style={{ marginBottom: 4 }}
+        >
+          {athleteSportsList.map((sp) => {
+            const isActive = sp === effectiveSelectedSport;
+            const displayLabel = sp === "TRACK AND FIELD" ? "Track & Field" : sp.charAt(0) + sp.slice(1).toLowerCase();
+            return (
+              <TouchableOpacity
+                key={sp}
+                onPress={() => {
+                  setSelectedSportTab(sp);
+                  setSelectedTeamFilter("ALL");
+                }}
+                activeOpacity={0.8}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 7,
+                  borderRadius: 20,
+                  borderWidth: 1,
+                  borderColor: isActive ? "#00C8FF" : "rgba(255,255,255,0.12)",
+                  backgroundColor: isActive ? "rgba(0,200,255,0.16)" : "#0F172A",
+                }}
+              >
+                <Text
+                  style={{
+                    color: isActive ? "#00C8FF" : "#94A3B8",
+                    fontSize: 12,
+                    fontWeight: isActive ? "800" : "600",
+                  }}
+                >
+                  {displayLabel}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      )}
+
       {/* Section Heading & Team Filter Controls */}
       <View style={styles.sectionHeadingContainer}>
-        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-end" }}>
-          <View>
-            <Text style={styles.mainTitle}>
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+          <View style={{ flex: 1, flexShrink: 1 }}>
+            <Text style={styles.mainTitle} numberOfLines={2}>
               {activePastTeam ? `${activePastTeam.team_name} Stats` : "Personal Analytics"}
             </Text>
             <View style={[styles.activeUnderline, activePastTeam && { backgroundColor: "#EF4444" }]} />
@@ -740,7 +911,10 @@ export function HomeAnalyticsPage({
       )}
 
       {/* --- PAST TEAM STATS ACTIVE BANNER --- */}
-      {activePastTeam && (
+      {activePastTeam && (() => {
+        const { coachDisplay, tiles } = buildPastTeamCardModel(activePastTeam, rawSportName, matchProgList);
+
+        return (
         <View style={{
           backgroundColor: "#161B26",
           borderRadius: 16,
@@ -765,7 +939,7 @@ export function HomeAnalyticsPage({
                 {activePastTeam.team_name}
               </Text>
               <Text style={{ color: "#94A3B8", fontSize: 12, marginTop: 2 }}>
-                Coach {activePastTeam.coach_name || "Head Coach"} • Jersey #{activePastTeam.jersey_number ?? "--"} • {activePastTeam.position || "Player"}
+                {coachDisplay} • Jersey #{activePastTeam.jersey_number ?? "--"} • {activePastTeam.position || "Player"}
               </Text>
               <Text style={{ color: "#64748B", fontSize: 11, marginTop: 4 }}>
                 Left: {new Date(activePastTeam.terminated_at || "").toLocaleDateString()}
@@ -779,7 +953,7 @@ export function HomeAnalyticsPage({
             </Pressable>
           </View>
 
-          {/* Quick Summary Strip */}
+          {/* Sport-Specific Quick Summary Strip */}
           <View style={{
             flexDirection: "row",
             justifyContent: "space-around",
@@ -790,87 +964,38 @@ export function HomeAnalyticsPage({
             borderWidth: 1,
             borderColor: "#1E293B",
           }}>
-            <View style={{ alignItems: "center" }}>
-              <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800" }}>GAMES</Text>
-              <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "900", marginTop: 2 }}>
-                {activePastTeam.stats_summary?.matches_played || 0}
-              </Text>
-            </View>
-            <View style={{ width: 1, backgroundColor: "#1E293B" }} />
-            <View style={{ alignItems: "center" }}>
-              <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800" }}>TOTAL PTS</Text>
-              <Text style={{ color: "#38BDF8", fontSize: 16, fontWeight: "900", marginTop: 2 }}>
-                {activePastTeam.stats_summary?.total_points || 0}
-              </Text>
-            </View>
-            <View style={{ width: 1, backgroundColor: "#1E293B" }} />
-            <View style={{ alignItems: "center" }}>
-              <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800" }}>PPG</Text>
-              <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "900", marginTop: 2 }}>
-                {activePastTeam.stats_summary?.ppg || 0}
-              </Text>
-            </View>
-            <View style={{ width: 1, backgroundColor: "#1E293B" }} />
-            <View style={{ alignItems: "center" }}>
-              <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800" }}>PER</Text>
-              <Text style={{ color: "#34D399", fontSize: 16, fontWeight: "900", marginTop: 2 }}>
-                {activePastTeam.stats_summary?.efficiency_rating || 0}
-              </Text>
-            </View>
+            {tiles.slice(0, 4).map((tile, idx) => (
+              <React.Fragment key={tile.label}>
+                {idx > 0 && <View style={{ width: 1, backgroundColor: "#1E293B" }} />}
+                <View style={{ alignItems: "center" }}>
+                  <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800" }}>{tile.label}</Text>
+                  <Text style={{ color: tile.color, fontSize: 16, fontWeight: "900", marginTop: 2 }}>
+                    {tile.value}
+                  </Text>
+                </View>
+              </React.Fragment>
+            ))}
           </View>
         </View>
-      )}
+        );
+      })()}
 
-      {/* --- EVENT TYPE SELECTOR & DROPDOWN FILTER (SWIMMING & TRACK) --- */}
+      {/* --- EVENT TYPE HORIZONTAL PILL SELECTOR (SWIMMING & TRACK) --- */}
       {isTimedSport && (
         <View style={styles.eventTypeContainer}>
           <View style={styles.eventTypeHeaderRow}>
             <Text style={styles.eventTypeHeaderTitle}>
               FILTER BY EVENT TYPE
             </Text>
-            <TouchableOpacity
-              onPress={() => setShowAllStatsModal(true)}
-              activeOpacity={0.7}
-            >
-              <Text style={styles.eventTypeViewAllLink}>VIEW ALL STATS →</Text>
-            </TouchableOpacity>
           </View>
 
-          {/* Dropdown Selector Button */}
-          <TouchableOpacity
-            style={styles.eventTypeTrigger}
-            onPress={() => setIsEventModalVisible(true)}
-            activeOpacity={0.8}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-              <Ionicons
-                name={upperSport.includes("SWIM") ? "water-outline" : "stopwatch-outline"}
-                size={18}
-                color="#00C8FF"
-              />
-              <View>
-                <Text style={styles.eventTypeTriggerSub}>
-                  ACTIVE DISCIPLINE
-                </Text>
-                <Text style={styles.eventTypeTriggerValue}>
-                  {activeEventOption?.label || selectedEventType || "Select Event"}
-                </Text>
-              </View>
-            </View>
-            <View style={styles.eventTypeTriggerBadge}>
-              <Text style={styles.eventTypeTriggerBadgeText}>CHOOSE</Text>
-              <Ionicons name="chevron-down" size={14} color="#00C8FF" />
-            </View>
-          </TouchableOpacity>
-
-          {/* Quick Filter Horizontal Scroll */}
+          {/* Horizontal Scrollable Event Filter */}
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
-            style={{ marginTop: 10 }}
             contentContainerStyle={{ gap: 8 }}
           >
-            {availableSportEvents.slice(0, 8).map((evt) => {
+            {availableSportEvents.map((evt) => {
               const isSelected = matchesEvent(evt.label, activeEventType) || evt.key === activeEventType;
               return (
                 <TouchableOpacity
@@ -894,87 +1019,6 @@ export function HomeAnalyticsPage({
               );
             })}
           </ScrollView>
-
-          {/* Modal Event Picker */}
-          <Modal
-            visible={isEventModalVisible}
-            transparent
-            animationType="fade"
-            onRequestClose={() => setIsEventModalVisible(false)}
-          >
-            <Pressable
-              style={styles.modalBackdrop}
-              onPress={() => setIsEventModalVisible(false)}
-            >
-              <Pressable style={styles.modalContent} onPress={(e) => e.stopPropagation()}>
-                <View style={styles.modalHeader}>
-                  <View>
-                    <Text style={styles.modalTitle}>Select Event Type</Text>
-                    <Text style={styles.modalSubtitle}>
-                      Filter progression for {upperSport.includes("SWIM") ? "Swimming" : "Track & Field"}
-                    </Text>
-                  </View>
-                  <TouchableOpacity
-                    onPress={() => setIsEventModalVisible(false)}
-                    style={{ padding: 4 }}
-                  >
-                    <Ionicons name="close" size={20} color="#94A3B8" />
-                  </TouchableOpacity>
-                </View>
-
-                <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
-                  {availableSportEvents.map((evt) => {
-                    const isSelected = matchesEvent(evt.label, activeEventType) || evt.key === activeEventType;
-                    return (
-                      <TouchableOpacity
-                        key={evt.key}
-                        style={[
-                          styles.modalOptionItem,
-                          isSelected && styles.modalOptionItemSelected,
-                        ]}
-                        onPress={() => {
-                          setSelectedEventType(evt.label);
-                          setIsEventModalVisible(false);
-                        }}
-                        activeOpacity={0.7}
-                      >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                          <View
-                            style={[
-                              styles.modalOptionIconBox,
-                              isSelected && styles.modalOptionIconBoxSelected,
-                            ]}
-                          >
-                            <Ionicons
-                              name={evt.isDistanceEvent ? "trending-up-outline" : "timer-outline"}
-                              size={16}
-                              color={isSelected ? "#00C8FF" : "#64748B"}
-                            />
-                          </View>
-                          <View>
-                            <Text
-                              style={[
-                                styles.modalOptionLabel,
-                                isSelected && styles.modalOptionLabelSelected,
-                              ]}
-                            >
-                              {evt.label}
-                            </Text>
-                            <Text style={styles.modalOptionSub}>
-                              {evt.shortLabel} {evt.isDistanceEvent ? "• Field Event" : "• Timed Event"}
-                            </Text>
-                          </View>
-                        </View>
-                        {isSelected && (
-                          <Ionicons name="checkmark-circle" size={20} color="#00C8FF" />
-                        )}
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-              </Pressable>
-            </Pressable>
-          </Modal>
         </View>
       )}
 
@@ -1110,29 +1154,36 @@ export function HomeAnalyticsPage({
                 <View style={styles.chartKpiAvgPill}>
                   <Text style={styles.chartKpiAvgText}>Avg: {chartAvg}</Text>
                 </View>
-                <View
-                  style={[
-                    styles.chartKpiTrendPill,
-                    chartTrendPct < 0 && {
-                      backgroundColor: "rgba(239, 68, 68, 0.14)",
-                      borderColor: "rgba(239, 68, 68, 0.3)",
-                    },
-                  ]}
-                >
-                  <Ionicons
-                    name={chartTrendPct >= 0 ? "arrow-up" : "arrow-down"}
-                    size={11}
-                    color={chartTrendPct >= 0 ? "#10B981" : "#EF4444"}
-                  />
-                  <Text
-                    style={[
-                      styles.chartKpiTrendText,
-                      chartTrendPct < 0 && { color: "#EF4444" },
-                    ]}
-                  >
-                    {chartTrendPct >= 0 ? `+${chartTrendPct}%` : `${chartTrendPct}%`}
-                  </Text>
-                </View>
+                {(() => {
+                  // For timed sports (Swimming/Track races) on PERFORMANCE view, lower time (negative delta) is an improvement (green)
+                  const isLowerBetter = isTimedSport && chartMode === "PERFORMANCE" && !timedEventMetrics?.isDist;
+                  const isNegativeOutcome = isLowerBetter ? chartTrendPct > 0 : chartTrendPct < 0;
+                  return (
+                    <View
+                      style={[
+                        styles.chartKpiTrendPill,
+                        isNegativeOutcome && {
+                          backgroundColor: "rgba(239, 68, 68, 0.14)",
+                          borderColor: "rgba(239, 68, 68, 0.3)",
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={chartTrendPct >= 0 ? "arrow-up" : "arrow-down"}
+                        size={11}
+                        color={isNegativeOutcome ? "#EF4444" : "#10B981"}
+                      />
+                      <Text
+                        style={[
+                          styles.chartKpiTrendText,
+                          isNegativeOutcome && { color: "#EF4444" },
+                        ]}
+                      >
+                        {chartTrendPct >= 0 ? `+${chartTrendPct}%` : `${chartTrendPct}%`}
+                      </Text>
+                    </View>
+                  );
+                })()}
               </View>
             </View>
 
@@ -1400,106 +1451,6 @@ export function HomeAnalyticsPage({
             </View>
           )}
         </View>
-
-        {/* --- PAST TEAMS HISTORY SECTION --- */}
-        {pastTeamsList.length > 0 && (
-          <View style={{ marginTop: 24 }}>
-            <View style={styles.sectionTitleRow}>
-              <View style={[styles.cyanAccentBar, { backgroundColor: "#EF4444" }]} />
-              <Text style={styles.sectionTitleText}>PAST TEAMS &amp; CAREER HISTORY</Text>
-            </View>
-            <Text style={{ color: "#94A3B8", fontSize: 12, marginBottom: 12 }}>
-              Historical stats and records from teams you were previously part of.
-            </Text>
-
-            {pastTeamsList.map((pastTeam, idx) => (
-              <View
-                key={pastTeam.team_id || idx}
-                style={{
-                  backgroundColor: "#111C35",
-                  borderRadius: 16,
-                  padding: 16,
-                  borderWidth: 1,
-                  borderColor: selectedTeamFilter === pastTeam.team_id ? "#EF4444" : "#1E2C4A",
-                  marginBottom: 12,
-                }}
-              >
-                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                  <View style={{ flex: 1 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "900" }}>
-                        {pastTeam.team_name}
-                      </Text>
-                      <View style={{ backgroundColor: "rgba(239, 68, 68, 0.2)", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
-                        <Text style={{ color: "#F87171", fontSize: 9, fontWeight: "900" }}>TERMINATED</Text>
-                      </View>
-                    </View>
-                    <Text style={{ color: "#94A3B8", fontSize: 11, marginTop: 2 }}>
-                      Coach {pastTeam.coach_name || "Head Coach"} • #{pastTeam.jersey_number ?? "--"} ({pastTeam.position || "Player"})
-                    </Text>
-                    <Text style={{ color: "#64748B", fontSize: 10, marginTop: 2 }}>
-                      Left: {new Date(pastTeam.terminated_at || "").toLocaleDateString()}
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Team Stats Summary Grid */}
-                <View style={{
-                  flexDirection: "row",
-                  justifyContent: "space-between",
-                  backgroundColor: "#0A1124",
-                  borderRadius: 10,
-                  padding: 10,
-                  marginTop: 10,
-                }}>
-                  <View style={{ alignItems: "center" }}>
-                    <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "700" }}>GAMES</Text>
-                    <Text style={{ color: "#FFFFFF", fontSize: 14, fontWeight: "900" }}>{pastTeam.stats_summary?.matches_played || 0}</Text>
-                  </View>
-                  <View style={{ alignItems: "center" }}>
-                    <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "700" }}>PPG</Text>
-                    <Text style={{ color: "#38BDF8", fontSize: 14, fontWeight: "900" }}>{pastTeam.stats_summary?.ppg || 0}</Text>
-                  </View>
-                  <View style={{ alignItems: "center" }}>
-                    <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "700" }}>RPG</Text>
-                    <Text style={{ color: "#FFFFFF", fontSize: 14, fontWeight: "900" }}>{pastTeam.stats_summary?.rpg || 0}</Text>
-                  </View>
-                  <View style={{ alignItems: "center" }}>
-                    <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "700" }}>APG</Text>
-                    <Text style={{ color: "#FFFFFF", fontSize: 14, fontWeight: "900" }}>{pastTeam.stats_summary?.apg || 0}</Text>
-                  </View>
-                  <View style={{ alignItems: "center" }}>
-                    <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "700" }}>FG%</Text>
-                    <Text style={{ color: "#34D399", fontSize: 14, fontWeight: "900" }}>{pastTeam.stats_summary?.fg_pct || 0}%</Text>
-                  </View>
-                </View>
-
-                <Pressable
-                  onPress={() => {
-                    setSelectedTeamFilter(pastTeam.team_id);
-                    scrollViewRef.current?.scrollTo({ y: 0, animated: true });
-                  }}
-                  style={{
-                    backgroundColor: selectedTeamFilter === pastTeam.team_id ? "#EF4444" : "rgba(56, 189, 248, 0.15)",
-                    borderRadius: 8,
-                    paddingVertical: 8,
-                    alignItems: "center",
-                    marginTop: 10,
-                  }}
-                >
-                  <Text style={{
-                    color: selectedTeamFilter === pastTeam.team_id ? "#FFFFFF" : "#38BDF8",
-                    fontSize: 11,
-                    fontWeight: "800",
-                    letterSpacing: 0.5,
-                  }}>
-                    {selectedTeamFilter === pastTeam.team_id ? "CURRENTLY FILTERED" : "FILTER THIS TEAM'S STATS"}
-                  </Text>
-                </Pressable>
-              </View>
-            ))}
-          </View>
-        )}
       </View>
     </ScrollView>
 
@@ -1541,28 +1492,28 @@ export function deriveClientAdvancedCoachStats(
   const upperSport = (sportCategory || 'BASKETBALL').toUpperCase();
 
   if (upperSport.includes('BASKETBALL') || upperSport.includes('HOOPS')) {
-    const ppg = Number(stats.ppg ?? (stats.points ? stats.points / totalMatches : 18.0));
-    const rpg = Number(stats.rpg ?? 6.0);
-    const apg = Number(stats.apg ?? 4.0);
-    const spg = Number(stats.spg ?? 1.5);
-    const fgPct = Number(stats.fg_pct ?? 48.0);
-    const ftPct = Number(stats.ft_pct ?? 78.0);
+    const ppg = Number(stats.ppg ?? (stats.points ? stats.points / totalMatches : 0));
+    const rpg = Number(stats.rpg ?? 0);
+    const apg = Number(stats.apg ?? 0);
+    const spg = Number(stats.spg ?? 0);
+    const fgPct = Number(stats.fg_pct ?? 0);
+    const ftPct = Number(stats.ft_pct ?? 0);
 
     const tsPct = Number(
       stats.true_shooting_pct ??
       stats.ts_pct ??
-      (fgPct * 0.95 + ftPct * 0.15 > 0 ? Number((fgPct * 0.95 + ftPct * 0.15).toFixed(1)) : 56.8)
+      (fgPct * 0.95 + ftPct * 0.15 > 0 ? Number((fgPct * 0.95 + ftPct * 0.15).toFixed(1)) : 0)
     );
     const usg = Number(
       stats.usage_rate ??
       stats.usg_pct ??
-      Math.min(36, Math.max(16, Number((18 + (ppg * 0.45) + (apg * 0.35)).toFixed(1))))
+      (ppg > 0 || apg > 0 ? Math.min(36, Math.max(16, Number((18 + (ppg * 0.45) + (apg * 0.35)).toFixed(1)))) : 0)
     );
     const orebEst = Number(stats.oreb ?? (rpg * 0.3).toFixed(1));
     const drebEst = Number(stats.dreb ?? (rpg * 0.7).toFixed(1));
-    const ratioVal = orebEst > 0 ? (drebEst / orebEst).toFixed(1) : '2.3';
-    const ptsOffTo = Number(stats.points_off_turnovers ?? Number((spg * 1.8 + 2.2).toFixed(1)));
-    const pmAvg = Number(stats.plus_minus ?? (ppg > 15 ? 7.8 : 3.4));
+    const ratioVal = orebEst > 0 ? (drebEst / orebEst).toFixed(1) : '0';
+    const ptsOffTo = Number(stats.points_off_turnovers ?? (spg > 0 ? Number((spg * 1.8).toFixed(1)) : 0));
+    const pmAvg = Number(stats.plus_minus ?? 0);
     const plusMinusStr = pmAvg >= 0 ? `+${pmAvg.toFixed(1)}` : pmAvg.toFixed(1);
 
     return {
@@ -1572,7 +1523,7 @@ export function deriveClientAdvancedCoachStats(
       basketball: {
         true_shooting_pct: tsPct,
         usage_rate_pct: usg,
-        off_def_rebound_ratio: `1 : ${ratioVal}`,
+        off_def_rebound_ratio: rpg > 0 ? `1 : ${ratioVal}` : '0 : 0',
         points_off_turnovers: ptsOffTo,
         plus_minus: plusMinusStr,
       },
@@ -1580,14 +1531,14 @@ export function deriveClientAdvancedCoachStats(
   }
 
   if (upperSport.includes('VOLLEY') || upperSport.includes('VBALL')) {
-    const kills = Number(stats.kills ?? stats.spike_kills ?? 14);
-    const attempts = Number(stats.attack_attempts ?? (kills * 2.1));
-    const killPct = attempts > 0 ? Number(((kills / attempts) * 100).toFixed(1)) : Number(stats.spike_accuracy ?? stats.kill_pct ?? 48.5);
-    const passingAccuracy = Number(stats.passing_accuracy ?? stats.passing_pct ?? 74.0);
-    const aces = Number(stats.service_aces ?? stats.aces ?? 3);
-    const errors = Number(stats.service_errors ?? 2);
-    const aceRatio = errors > 0 ? (aces / errors).toFixed(1) : (aces > 0 ? aces.toFixed(1) : '1.5');
-    const digToKill = Number(stats.dig_to_kill_conversion ?? stats.dig_to_kill ?? 36.5);
+    const kills = Number(stats.kills ?? stats.spike_kills ?? 0);
+    const attempts = Number(stats.attack_attempts ?? 0);
+    const killPct = attempts > 0 ? Number(((kills / attempts) * 100).toFixed(1)) : Number(stats.spike_accuracy ?? stats.kill_pct ?? 0);
+    const passingAccuracy = Number(stats.passing_accuracy ?? stats.passing_pct ?? 0);
+    const aces = Number(stats.service_aces ?? stats.aces ?? 0);
+    const errors = Number(stats.service_errors ?? 0);
+    const aceRatio = errors > 0 ? (aces / errors).toFixed(1) : (aces > 0 ? aces.toFixed(1) : '0');
+    const digToKill = Number(stats.dig_to_kill_conversion ?? stats.dig_to_kill ?? 0);
 
     return {
       has_coach_logs: true,
@@ -1602,24 +1553,26 @@ export function deriveClientAdvancedCoachStats(
     };
   }
 
-  const eff = Number(stats.efficiency_pct ?? stats.consistency ?? 88);
+  const eff = Number(stats.efficiency_pct ?? stats.consistency ?? 0);
   const wins = Number(stats.wins ?? 0);
   const consistencyPct = wins > 0
-    ? Math.min(98, Math.max(72, Math.round(78 + (wins / totalMatches) * 18)))
-    : Math.min(98, Math.max(68, eff));
+    ? Math.min(98, Math.max(0, Math.round(78 + (wins / totalMatches) * 18)))
+    : eff;
 
   const acwr = Number(
     workloadAnalytics?.acute_load_7day_avg && workloadAnalytics?.chronic_load_28day_avg
       ? workloadAnalytics.acute_load_7day_avg / Math.max(1, workloadAnalytics.chronic_load_28day_avg)
-      : 1.05
+      : 0
   );
-  const srpeCorr = acwr >= 0.85 && acwr <= 1.25
-    ? 'Optimal (+0.82)'
-    : acwr > 1.25
-      ? 'High Load Response (+0.68)'
-      : 'Moderate Adaptation (+0.74)';
+  const srpeCorr = acwr === 0
+    ? 'No Load Data'
+    : acwr >= 0.85 && acwr <= 1.25
+      ? 'Optimal (+0.82)'
+      : acwr > 1.25
+        ? 'High Load Response (+0.68)'
+        : 'Moderate Adaptation (+0.74)';
 
-  const ratingScore = Number(stats.coach_rating ?? (consistencyPct >= 90 ? 9.2 : consistencyPct >= 80 ? 8.7 : 8.1));
+  const ratingScore = Number(stats.coach_rating ?? 0);
 
   return {
     has_coach_logs: true,
@@ -1628,7 +1581,7 @@ export function deriveClientAdvancedCoachStats(
     general: {
       consistency_pct: consistencyPct,
       srpe_correlation: srpeCorr,
-      coach_rating_trend: `${ratingScore.toFixed(1)} / 10 (+0.4 Trend)`,
+      coach_rating_trend: ratingScore > 0 ? `${ratingScore.toFixed(1)} / 10` : 'No Rating',
       rating_score: ratingScore,
     },
   };

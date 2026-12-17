@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import {
   Alert,
+  BackHandler,
   Modal,
   ScrollView,
   Switch,
@@ -177,6 +178,22 @@ export function CoachSettings({
   const [showPasswordSuccessModal, setShowPasswordSuccessModal] = useState(false);
   const [showTermsModal, setShowTermsModal] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (showLogoutModal) { setShowLogoutModal(false); return true; }
+      if (showChangePasswordModal) { setShowChangePasswordModal(false); return true; }
+      if (showPasswordSuccessModal) { setShowPasswordSuccessModal(false); return true; }
+      if (showTermsModal) { setShowTermsModal(false); return true; }
+      if (showPrivacyModal) { setShowPrivacyModal(false); return true; }
+      if (onBack) {
+        onBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [onBack, showLogoutModal, showChangePasswordModal, showPasswordSuccessModal, showTermsModal, showPrivacyModal]);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -381,7 +398,7 @@ export function CoachSettings({
                 1. ACCEPTANCE OF TERMS & ATHLETIC INTEGRITY
               </Text>
               <Text style={{ color: "#94A3B8", fontSize: 12.5, lineHeight: 18, marginBottom: 12 }}>
-                By accessing the Atleta Sports Management Platform, coaches agree to uphold professional coaching ethics, verify athlete roster eligibility, and adhere to national and regional tournament standards (e.g., Batang Pinoy, BRAA, DepEd, PSC).
+                By accessing the Atleta Sports Management Platform, coaches agree to uphold professional coaching ethics and adhere to national and regional tournament standards (e.g., Batang Pinoy, BRAA, DepEd, PSC).
               </Text>
 
               <Text style={{ color: "#00C8FF", fontWeight: "800", fontSize: 13, marginBottom: 4 }}>

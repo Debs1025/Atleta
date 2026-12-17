@@ -25,10 +25,10 @@ const upload = multer({
 });
 
 // Coach Registration & Auth (Named and Root Routes)
-router.post('/register-coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/register', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/', authRateLimiter, upload.single('professional_documents'), registerCoach);
+router.post('/register-coach', authRateLimiter, upload.any(), registerCoach);
+router.post('/register', authRateLimiter, upload.any(), registerCoach);
+router.post('/coach', authRateLimiter, upload.any(), registerCoach);
+router.post('/', authRateLimiter, upload.any(), registerCoach);
 router.post('/login', authRateLimiter, loginUser);
 
 // Coach Re-Application & Credential Resubmission

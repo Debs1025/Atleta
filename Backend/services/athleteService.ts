@@ -3,7 +3,7 @@ import { AthleteFullProfile, AthleteDocument, PastTeamAffiliation, AdvancedCoach
 import { AthleteHomeSummary } from '../models/notificationModel';
 import { eventBus, EVENTS } from '../utils/eventBus';
 import { getAthleteWorkloadSummary } from './workloadService';
-import { getAthleteTeam, getAthletePastTeams } from './teamService';
+import { getAthleteTeam, getAthletePastTeams, sanitizePastTeams } from './teamService';
 import { assertPhoneNumberUnique, normalizePhoneNumber } from './userService';
 import { serverCache } from '../utils/cache';
 
@@ -33,18 +33,18 @@ export async function getAthleteProfile(athleteId: string): Promise<AthleteFullP
   const rawUid = athleteId.replace(/^ath_/, '');
   const canonicalAthleteId = athleteId.startsWith('ath_') ? athleteId : `ath_${athleteId}`;
 
-  let userDoc = await db.collection('Users').doc(rawUid).get();
-  if (!userDoc.exists) {
-    userDoc = await db.collection('Users').doc(canonicalAthleteId).get();
-  }
+  const [uRawDoc, uCanDoc, pCanDoc, pRawDoc] = await Promise.all([
+    db.collection('Users').doc(rawUid).get().catch(() => null),
+    canonicalAthleteId !== rawUid ? db.collection('Users').doc(canonicalAthleteId).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Athlete_Profiles').doc(canonicalAthleteId).get().catch(() => null),
+    rawUid !== canonicalAthleteId ? db.collection('Athlete_Profiles').doc(rawUid).get().catch(() => null) : Promise.resolve(null),
+  ]);
 
-  let profileDoc = await db.collection('Athlete_Profiles').doc(canonicalAthleteId).get();
-  if (!profileDoc.exists) {
-    profileDoc = await db.collection('Athlete_Profiles').doc(rawUid).get();
-  }
+  const userDoc = (uRawDoc && uRawDoc.exists) ? uRawDoc : (uCanDoc && uCanDoc.exists ? uCanDoc : null);
+  const profileDoc = (pCanDoc && pCanDoc.exists) ? pCanDoc : (pRawDoc && pRawDoc.exists ? pRawDoc : null);
 
-  const userData = userDoc.exists ? userDoc.data()! : {};
-  const profileData = profileDoc.exists ? profileDoc.data()! : {};
+  const userData = userDoc ? userDoc.data()! : {};
+  const profileData = profileDoc ? profileDoc.data()! : {};
 
   const firstName = userData.first_name || profileData.first_name || '';
   const lastName = userData.last_name || profileData.last_name || '';
@@ -63,10 +63,10 @@ export async function getAthleteProfile(athleteId: string): Promise<AthleteFullP
   const coachTarget = profileData.workload_target;
   const mergedWorkload = rawWorkload
     ? {
-        ...rawWorkload,
-        target_7day_effort_pts: Number(coachTarget?.target_7day_effort_pts || rawWorkload.target_7day_effort_pts || 0),
-        target_intensity: Number(coachTarget?.target_intensity || rawWorkload.target_intensity || 0),
-      }
+      ...rawWorkload,
+      target_7day_effort_pts: Number(coachTarget?.target_7day_effort_pts || rawWorkload.target_7day_effort_pts || 0),
+      target_intensity: Number(coachTarget?.target_intensity || rawWorkload.target_intensity || 0),
+    }
     : await getAthleteWorkloadSummary(canonicalAthleteId).catch(() => undefined);
 
   return {
@@ -81,7 +81,13 @@ export async function getAthleteProfile(athleteId: string): Promise<AthleteFullP
     position: profileData.position || userData.position || 'Unassigned',
     location: profileData.province || userData.province || '',
     province: profileData.province || userData.province || 'Camarines Sur',
-    sport_type: profileData.sport_type || userData.sport_type || '',
+    sport_type: profileData.sport_type || (profileData as any).category || userData.sport_type || (userData as any).category || '',
+    sports: Array.isArray(profileData.sports) && profileData.sports.length > 0
+      ? profileData.sports
+      : Array.isArray(userData.sports) && userData.sports.length > 0
+        ? userData.sports
+        : (profileData.sport_type || userData.sport_type ? [profileData.sport_type || userData.sport_type] : []),
+    stats_by_sport: profileData.stats_by_sport || userData.stats_by_sport || undefined,
 
     physical_attributes: {
       height_cm: heightCm,
@@ -143,7 +149,13 @@ export async function getAthleteProfile(athleteId: string): Promise<AthleteFullP
     excel_tags: profileData.excel_tags || profileData.excelTags || profileData.specialties || userData.excel_tags || userData.excelTags || userData.specialties || [],
     excelTags: profileData.excel_tags || profileData.excelTags || profileData.specialties || userData.excel_tags || userData.excelTags || userData.specialties || [],
     specialties: profileData.excel_tags || profileData.excelTags || profileData.specialties || userData.excel_tags || userData.excelTags || userData.specialties || [],
-    past_teams: Array.isArray(profileData.past_teams) ? profileData.past_teams : (await getAthletePastTeams(canonicalAthleteId).catch(() => [])),
+    past_teams: Array.isArray(profileData.past_teams)
+      ? await sanitizePastTeams(
+        canonicalAthleteId,
+        profileData.past_teams,
+        profileData.sport_type || (profileData as any).category || userData.sport_type
+      ).catch(() => profileData.past_teams)
+      : (await getAthletePastTeams(canonicalAthleteId).catch(() => [])),
     workload_analytics: mergedWorkload,
     workload: mergedWorkload,
     workload_target: coachTarget || undefined,
@@ -161,13 +173,13 @@ export async function updateAthleteProfile(
   const canonicalAthleteId = athleteId.startsWith('ath_') ? athleteId : `ath_${athleteId}`;
 
   const profileRef = db.collection('Athlete_Profiles').doc(canonicalAthleteId);
-  let profileDoc = await profileRef.get();
-  if (!profileDoc.exists) {
-    const rawDoc = await db.collection('Athlete_Profiles').doc(rawUid).get();
-    if (rawDoc.exists) {
-      profileDoc = rawDoc;
-    }
-  }
+  const rawProfileRef = db.collection('Athlete_Profiles').doc(rawUid);
+
+  const [canDoc, rawDoc] = await Promise.all([
+    profileRef.get().catch(() => null),
+    rawUid !== canonicalAthleteId ? rawProfileRef.get().catch(() => null) : Promise.resolve(null),
+  ]);
+  const profileDoc = (canDoc && canDoc.exists) ? canDoc : (rawDoc && rawDoc.exists ? rawDoc : canDoc);
 
   const payload: Record<string, any> = {
     ...updateData,
@@ -176,7 +188,7 @@ export async function updateAthleteProfile(
     updated_at: new Date(),
   };
 
-  const existingData = profileDoc.exists ? (profileDoc.data() || {}) : {};
+  const existingData = profileDoc && profileDoc.exists ? (profileDoc.data() || {}) : {};
   const existingSport = String(existingData.sport_type || existingData.sports_type || existingData.category || '').trim();
   const rawNewSport = updateData.sport_type || updateData.sports_type || (updateData as any).category;
   const newSport = rawNewSport !== undefined ? String(rawNewSport).trim() : '';
@@ -235,7 +247,34 @@ export async function updateAthleteProfile(
   }
   if (updateData.gender) userPayload.gender = String(updateData.gender).trim();
   if (updateData.province) userPayload.province = String(updateData.province).trim();
-  if (updateData.sport_type) userPayload.sport_type = String(updateData.sport_type).trim();
+  if (Array.isArray((updateData as any).sports)) {
+    const cleanedSports = Array.from(
+      new Set((updateData as any).sports.map((s: any) => String(s || '').trim()).filter(Boolean))
+    );
+    if (cleanedSports.length > 0) {
+      payload.sports = cleanedSports;
+      userPayload.sports = cleanedSports;
+      if (!newSport) {
+        payload.sport_type = cleanedSports[0];
+        payload.sports_type = cleanedSports[0];
+        payload.category = cleanedSports[0];
+        userPayload.sport_type = cleanedSports[0];
+        userPayload.category = cleanedSports[0];
+      }
+    }
+  }
+  if (newSport) {
+    payload.sport_type = newSport;
+    payload.sports_type = newSport;
+    payload.category = newSport;
+    userPayload.sport_type = newSport;
+    userPayload.category = newSport;
+    if (!Array.isArray(payload.sports)) {
+      const existingSports = Array.isArray(existingData.sports) ? existingData.sports : [];
+      payload.sports = Array.from(new Set([newSport, ...existingSports].filter(Boolean)));
+      userPayload.sports = payload.sports;
+    }
+  }
   if (updateData.position) userPayload.position = String(updateData.position).trim();
   if (updateData.avatar_url && String(updateData.avatar_url).trim().length > 0) {
     payload.avatar_url = String(updateData.avatar_url).trim();
@@ -291,8 +330,8 @@ export async function updateAthleteProfile(
     const tagsArr = Array.isArray(rawTags)
       ? rawTags.map(t => String(t).trim()).filter(Boolean)
       : typeof rawTags === 'string'
-      ? rawTags.split(',').map(t => t.trim()).filter(Boolean)
-      : [];
+        ? rawTags.split(',').map(t => t.trim()).filter(Boolean)
+        : [];
     payload.excel_tags = tagsArr;
     payload.excelTags = tagsArr;
     payload.specialties = tagsArr;
@@ -301,9 +340,11 @@ export async function updateAthleteProfile(
     userPayload.specialties = tagsArr;
   }
 
-  // Auto-package physical attributes and recompute sports science metrics (BMI & Ape Index)
+  // Record or update Anthropometric_Measurements, Athlete_Profiles, orphan cleanup, and Users in one atomic batch
+  const writeBatch = db.batch();
+
   if (payload.height_cm !== undefined || payload.weight_kg !== undefined || payload.wingspan_cm !== undefined || payload.vertical_cm !== undefined) {
-    const existing = profileDoc.exists ? (profileDoc.data()?.physical_profile || {}) : {};
+    const existing = profileDoc && profileDoc.exists ? (profileDoc.data()?.physical_profile || {}) : {};
     const height = payload.height_cm !== undefined ? Number(payload.height_cm) : (existing.height_cm ?? 0);
     const weight = payload.weight_kg !== undefined ? Number(payload.weight_kg) : (existing.weight_kg ?? 0);
     const wingspan = payload.wingspan_cm !== undefined ? Number(payload.wingspan_cm) : (existing.wingspan_cm ?? 0);
@@ -332,26 +373,21 @@ export async function updateAthleteProfile(
     userPayload.physical_profile = payload.physical_profile;
     userPayload.computed_metrics = payload.computed_metrics;
 
-    // Record or update Anthropometric_Measurements collection
     const measurementId = `meas_${canonicalAthleteId}`;
-    try {
-      await db.collection('Anthropometric_Measurements').doc(measurementId).set({
-        measurement_id: measurementId,
-        athlete_id: canonicalAthleteId,
-        recorded_by: rawUid,
-        height_cm: height || null,
-        weight_kg: weight || null,
-        wingspan_cm: wingspan || null,
-        standing_reach_cm: (payload as any).standing_reach_cm ?? null,
-        vertical_jump_cm: vertical || null,
-        body_fat_pct: (payload as any).body_fat_pct ?? null,
-        recorded_at: new Date().toISOString(),
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }, { merge: true });
-    } catch (measErr) {
-      console.warn('Anthropometric_Measurements sync warning:', measErr);
-    }
+    writeBatch.set(db.collection('Anthropometric_Measurements').doc(measurementId), {
+      measurement_id: measurementId,
+      athlete_id: canonicalAthleteId,
+      recorded_by: rawUid,
+      height_cm: height || null,
+      weight_kg: weight || null,
+      wingspan_cm: wingspan || null,
+      standing_reach_cm: (payload as any).standing_reach_cm ?? null,
+      vertical_jump_cm: vertical || null,
+      body_fat_pct: (payload as any).body_fat_pct ?? null,
+      recorded_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }, { merge: true });
   }
 
   // Ensure sports_type matches research data dictionary
@@ -361,30 +397,17 @@ export async function updateAthleteProfile(
     payload.sport_type = payload.sports_type;
   }
 
-  // Preserve first_name and last_name in Athlete_Profiles per research paper
   delete payload.email;
 
-  if (profileDoc.exists && profileDoc.id === canonicalAthleteId) {
-    await profileRef.update(payload);
-  } else {
-    await profileRef.set(payload, { merge: true });
+  writeBatch.set(profileRef, payload, { merge: true });
+  if (rawUid !== canonicalAthleteId && rawDoc && rawDoc.exists) {
+    writeBatch.delete(rawProfileRef);
   }
-
-  // Delete any legacy orphan document under rawUid in Athlete_Profiles
-  if (rawUid !== canonicalAthleteId) {
-    await db.collection('Athlete_Profiles').doc(rawUid).delete().catch(() => null);
-  }
-
-  // Synchronize to canonical Users collection document
   if (Object.keys(userPayload).length > 1) {
-    const userRef = db.collection('Users').doc(rawUid);
-    const userDoc = await userRef.get();
-    if (userDoc.exists) {
-      await userRef.update(userPayload);
-    } else {
-      await userRef.set(userPayload, { merge: true });
-    }
+    writeBatch.set(db.collection('Users').doc(rawUid), userPayload, { merge: true });
   }
+
+  await writeBatch.commit();
 
   // Invalidate home summary cache
   invalidateAthleteHomeCache(rawUid);
@@ -536,37 +559,37 @@ export function buildAdvancedCoachStats(
       });
     }
 
-    const ppg = Number(stats.ppg ?? (totalPts > 0 ? (totalPts / totalMatches) : 18.0));
-    const rpg = Number(stats.rpg ?? 6.0);
-    const apg = Number(stats.apg ?? 4.0);
-    const spg = Number(stats.spg ?? 1.5);
-    const fgPct = Number(stats.fg_pct ?? 48.0);
-    const ftPct = Number(stats.ft_pct ?? 78.0);
+    const ppg = Number(stats.ppg ?? (totalPts > 0 ? (totalPts / totalMatches) : 0));
+    const rpg = Number(stats.rpg ?? 0);
+    const apg = Number(stats.apg ?? 0);
+    const spg = Number(stats.spg ?? 0);
+    const fgPct = Number(stats.fg_pct ?? 0);
+    const ftPct = Number(stats.ft_pct ?? 0);
 
     const tsDenom = 2 * (totalFga + 0.44 * totalFta);
     const tsPct = tsDenom > 0
       ? Number(((totalPts / tsDenom) * 100).toFixed(1))
-      : Number(stats.true_shooting_pct ?? stats.ts_pct ?? ((fgPct * 0.95 + ftPct * 0.15) > 0 ? Number((fgPct * 0.95 + ftPct * 0.15).toFixed(1)) : 56.8));
+      : Number(stats.true_shooting_pct ?? stats.ts_pct ?? ((fgPct * 0.95 + ftPct * 0.15) > 0 ? Number((fgPct * 0.95 + ftPct * 0.15).toFixed(1)) : 0));
 
-    const usg = Number(stats.usage_rate ?? stats.usg_pct ?? Math.min(36, Math.max(16, Number((18 + (ppg * 0.45) + (apg * 0.35)).toFixed(1)))));
+    const usg = Number(stats.usage_rate ?? stats.usg_pct ?? (ppg > 0 || apg > 0 ? Math.min(36, Math.max(16, Number((18 + (ppg * 0.45) + (apg * 0.35)).toFixed(1)))) : 0));
 
-    let offDefRatio = '1 : 2.3';
+    let offDefRatio = '0 : 0';
     if (totalOreb > 0 && totalDreb > 0) {
       offDefRatio = `1 : ${(totalDreb / totalOreb).toFixed(1)}`;
-    } else {
+    } else if (rpg > 0) {
       const orebEst = Number(stats.oreb ?? (rpg * 0.3).toFixed(1));
       const drebEst = Number(stats.dreb ?? (rpg * 0.7).toFixed(1));
-      const ratioVal = orebEst > 0 ? (drebEst / orebEst).toFixed(1) : '2.3';
+      const ratioVal = orebEst > 0 ? (drebEst / orebEst).toFixed(1) : '0';
       offDefRatio = `1 : ${ratioVal}`;
     }
 
     const ptsOffTo = totalPtsOffTo > 0
       ? Number((totalPtsOffTo / totalMatches).toFixed(1))
-      : Number(stats.points_off_turnovers ?? Number((spg * 1.8 + 2.2).toFixed(1)));
+      : Number(stats.points_off_turnovers ?? (spg > 0 ? Number((spg * 1.8).toFixed(1)) : 0));
 
     const pmAvg = totalPlusMinus !== 0
       ? (totalPlusMinus / totalMatches)
-      : Number(stats.plus_minus ?? (ppg > 15 ? 7.8 : 3.4));
+      : Number(stats.plus_minus ?? 0);
     const plusMinusStr = pmAvg >= 0 ? `+${pmAvg.toFixed(1)}` : pmAvg.toFixed(1);
 
     return {
@@ -584,14 +607,14 @@ export function buildAdvancedCoachStats(
   }
 
   if (upperSport.includes('VOLLEY') || upperSport.includes('VBALL')) {
-    const kills = Number(stats.kills ?? stats.spike_kills ?? 14);
-    const attempts = Number(stats.attack_attempts ?? (kills * 2.1));
-    const killPct = attempts > 0 ? Number(((kills / attempts) * 100).toFixed(1)) : Number(stats.spike_accuracy ?? stats.kill_pct ?? 48.5);
-    const passingAccuracy = Number(stats.passing_accuracy ?? stats.passing_pct ?? 74.0);
-    const aces = Number(stats.service_aces ?? stats.aces ?? 3);
-    const errors = Number(stats.service_errors ?? 2);
-    const aceRatio = errors > 0 ? (aces / errors).toFixed(1) : (aces > 0 ? aces.toFixed(1) : '1.5');
-    const digToKill = Number(stats.dig_to_kill_conversion ?? stats.dig_to_kill ?? 36.5);
+    const kills = Number(stats.kills ?? stats.spike_kills ?? 0);
+    const attempts = Number(stats.attack_attempts ?? 0);
+    const killPct = attempts > 0 ? Number(((kills / attempts) * 100).toFixed(1)) : Number(stats.spike_accuracy ?? stats.kill_pct ?? 0);
+    const passingAccuracy = Number(stats.passing_accuracy ?? stats.passing_pct ?? 0);
+    const aces = Number(stats.service_aces ?? stats.aces ?? 0);
+    const errors = Number(stats.service_errors ?? 0);
+    const aceRatio = errors > 0 ? (aces / errors).toFixed(1) : (aces > 0 ? aces.toFixed(1) : '0');
+    const digToKill = Number(stats.dig_to_kill_conversion ?? stats.dig_to_kill ?? 0);
 
     return {
       has_coach_logs: true,
@@ -607,20 +630,22 @@ export function buildAdvancedCoachStats(
   }
 
   // General Sports: Track & Field, Swimming, Badminton, etc.
-  const eff = Number(stats.efficiency_pct ?? stats.consistency ?? 88);
+  const eff = Number(stats.efficiency_pct ?? stats.consistency ?? 0);
   const wins = Number(stats.wins ?? 0);
   const consistencyPct = wins > 0
-    ? Math.min(98, Math.max(72, Math.round(78 + (wins / totalMatches) * 18)))
-    : Math.min(98, Math.max(68, eff));
+    ? Math.min(98, Math.max(0, Math.round(78 + (wins / totalMatches) * 18)))
+    : eff;
 
-  const acwr = Number(workloadSummary?.acwr_ratio || 1.05);
-  const srpeCorr = acwr >= 0.85 && acwr <= 1.25
-    ? 'Optimal (+0.82)'
-    : acwr > 1.25
-      ? 'High Load Response (+0.68)'
-      : 'Moderate Adaptation (+0.74)';
+  const acwr = Number(workloadSummary?.acwr_ratio || 0);
+  const srpeCorr = acwr === 0
+    ? 'No Load Data'
+    : acwr >= 0.85 && acwr <= 1.25
+      ? 'Optimal (+0.82)'
+      : acwr > 1.25
+        ? 'High Load Response (+0.68)'
+        : 'Moderate Adaptation (+0.74)';
 
-  const ratingScore = Number(stats.coach_rating ?? (consistencyPct >= 90 ? 9.2 : consistencyPct >= 80 ? 8.7 : 8.1));
+  const ratingScore = Number(stats.coach_rating ?? 0);
 
   return {
     has_coach_logs: true,
@@ -629,7 +654,7 @@ export function buildAdvancedCoachStats(
     general: {
       consistency_pct: consistencyPct,
       srpe_correlation: srpeCorr,
-      coach_rating_trend: `${ratingScore.toFixed(1)} / 10 (+0.4 Trend)`,
+      coach_rating_trend: ratingScore > 0 ? `${ratingScore.toFixed(1)} / 10` : 'No Rating',
       rating_score: ratingScore,
     },
   };
@@ -653,47 +678,43 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
 
   const rawUid = athleteId.replace(/^ath_/, '');
   const canonicalAthleteId = athleteId.startsWith('ath_') ? athleteId : `ath_${athleteId}`;
+  const idVariants = Array.from(new Set([athleteId, rawUid, canonicalAthleteId]));
 
-  // 3. Check if user exists in Firestore Users / Athlete_Profiles collection or Auth
-  let userExists = false;
-  let userData: Record<string, any> = {};
-  try {
-    let userDoc = await db.collection('Users').doc(rawUid).get();
-    if (!userDoc.exists) {
-      userDoc = await db.collection('Users').doc(canonicalAthleteId).get();
+  // 3. Fire independent Firestore reads in parallel (1 round-trip instead of 7 sequential RTTs)
+  const [
+    uRawDoc,
+    uCanDoc,
+    pCanDoc,
+    pRawDoc,
+    workloadSnapshot,
+    metricsSnapshot,
+    matchQueryFallback,
+  ] = await Promise.all([
+    db.collection('Users').doc(rawUid).get().catch(() => null),
+    canonicalAthleteId !== rawUid ? db.collection('Users').doc(canonicalAthleteId).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Athlete_Profiles').doc(canonicalAthleteId).get().catch(() => null),
+    rawUid !== canonicalAthleteId ? db.collection('Athlete_Profiles').doc(rawUid).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Workload_Analysis').where('athlete_id', 'in', idVariants).get().catch(() => null),
+    db.collection('Performance_Metrics').where('athlete_id', 'in', idVariants).get().catch(() => null),
+    db.collection('Match_Logs').where('roster_athletes', 'array-contains-any', idVariants).limit(20).get().catch(() => null),
+  ]);
+
+  const userDoc = (uRawDoc && uRawDoc.exists) ? uRawDoc : (uCanDoc && uCanDoc.exists ? uCanDoc : null);
+  const profileDoc = (pCanDoc && pCanDoc.exists) ? pCanDoc : (pRawDoc && pRawDoc.exists ? pRawDoc : null);
+
+  let userExists = Boolean(userDoc || profileDoc);
+  const userData: Record<string, any> = userDoc ? (userDoc.data() || {}) : {};
+  const profileData: Record<string, any> = profileDoc ? (profileDoc.data() || {}) : {};
+
+  if (!userExists) {
+    const userRecord = await auth.getUser(rawUid).catch(() => null);
+    if (!userRecord) {
+      return null;
     }
-    if (userDoc.exists) {
-      userExists = true;
-      userData = userDoc.data() || {};
-    } else {
-      const profileCheck = await db.collection('Athlete_Profiles').doc(canonicalAthleteId).get();
-      if (profileCheck.exists) {
-        userExists = true;
-      } else {
-        const rawProfileCheck = await db.collection('Athlete_Profiles').doc(rawUid).get();
-        if (rawProfileCheck.exists) {
-          userExists = true;
-        } else {
-          const userRecord = await auth.getUser(rawUid).catch(() => null);
-          if (userRecord) userExists = true;
-        }
-      }
-    }
-  } catch (err) {
     userExists = true;
   }
 
-  if (!userExists) {
-    return null;
-  }
-
-  let profileDoc = await db.collection('Athlete_Profiles').doc(canonicalAthleteId).get();
-  if (!profileDoc.exists) {
-    profileDoc = await db.collection('Athlete_Profiles').doc(rawUid).get();
-  }
-  const profileData = profileDoc.exists ? profileDoc.data()! : {};
-
-  const sportCategory = profileData.sport_type || userData.sport_type || 'Basketball';
+  const sportCategory = profileData.sport_type || (profileData as any).category || userData.sport_type || (userData as any).category || 'Basketball';
 
   const rawStats = profileData.stats || {};
   const rawAverages = profileData.averages || {};
@@ -803,11 +824,10 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
     }
   }
 
-  // Fetch recent workload indicators logged by coach/athlete
+  // Fetch recent workload indicators logged by coach/athlete (from initial parallel batch)
   let workloadSummary = undefined;
   try {
-    const workloadSnapshot = await db.collection('Workload_Analysis').where('athlete_id', 'in', [athleteId, `ath_${athleteId}`, athleteId.replace(/^ath_/, '')]).get();
-    if (!workloadSnapshot.empty) {
+    if (workloadSnapshot && !workloadSnapshot.empty) {
       const entries = workloadSnapshot.docs.map(d => d.data() as any);
       const sorted = entries.sort((a, b) => new Date(b.entry_date || b.created_at).getTime() - new Date(a.entry_date || a.created_at).getTime());
       const loads = sorted.map(e => Number(e.daily_load || 0));
@@ -837,10 +857,10 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
       };
     }
   } catch (err) {
-    // Continue if workload query encounters error
+    // Continue if workload parsing encounters error
   }
 
-  // Fetch recent performance metrics and match logs to derive real match scoring history & last 5 games scores
+  // Derive real match scoring history & last 5 games scores from initial parallel batch
   let realScoringTrend: number[] = [];
   let totalMatchFgm = 0;
   let totalMatchFga = 0;
@@ -849,12 +869,7 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
   let sortedMetrics: any[] = [];
 
   try {
-    const metricsSnapshot = await db
-      .collection('Performance_Metrics')
-      .where('athlete_id', 'in', [athleteId, rawUid, canonicalAthleteId])
-      .get();
-
-    if (!metricsSnapshot.empty) {
+    if (metricsSnapshot && !metricsSnapshot.empty) {
       sortedMetrics = metricsSnapshot.docs
         .map((d) => d.data())
         .sort(
@@ -875,19 +890,26 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
       });
     }
 
-    // If Performance_Metrics were empty, inspect Match_Logs using indexed array-contains query
+    // If Performance_Metrics were empty, reuse already-fetched Match_Logs query
     if (realScoringTrend.length === 0) {
-      const matchQuery = await db
-        .collection('Match_Logs')
-        .where('roster_athletes', 'array-contains-any', [athleteId, rawUid, canonicalAthleteId])
-        .limit(10)
-        .get()
-        .catch(() => null);
+      const matchQuery = matchQueryFallback;
 
       if (matchQuery && !matchQuery.empty) {
-        matchQuery.docs.forEach((d) => {
-          const m = d.data();
-          const pStats = (m.player_stats || []).find(
+        const sortedMatchDocs = [...matchQuery.docs]
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort(
+            (a: any, b: any) =>
+              new Date(b.match_date || b.date_time || b.date || b.created_at || 0).getTime() -
+              new Date(a.match_date || a.date_time || a.date || a.created_at || 0).getTime()
+          );
+
+        sortedMatchDocs.forEach((m: any) => {
+          const pStatsList = Array.isArray(m.player_stats)
+            ? m.player_stats
+            : Array.isArray(m.playerStats)
+              ? m.playerStats
+              : [];
+          const pStats = pStatsList.find(
             (p: any) =>
               p.athlete_id === athleteId ||
               p.athlete_id === rawUid ||
@@ -895,10 +917,8 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
               (fullName && (p.player_name || p.name || "").toLowerCase() === fullName.toLowerCase())
           );
           if (pStats) {
-            const pts = Number(pStats.pts ?? pStats.points ?? pStats.stats?.points ?? 0);
-            if (pts > 0 && !realScoringTrend.includes(pts)) {
-              realScoringTrend.push(pts);
-            }
+            const pts = Number(pStats.pts ?? pStats.points ?? pStats.kills ?? pStats.stats?.points ?? pStats.stats?.pts ?? 0);
+            realScoringTrend.push(Number.isFinite(pts) ? pts : 0);
             const s = pStats.stats || {};
             totalMatchFgm += Number(s.fg_made || 0);
             totalMatchFga += Number(s.fg_attempted || 0);
@@ -906,14 +926,13 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
             totalMatchFta += Number(s.ft_attempted || 0);
 
             const mEvent = pStats.eventType || pStats.event_type || pStats.event || pStats.event_name || m.eventType || m.event_type || m.event_name || '';
-            const mRawVal = pStats.finish_time || pStats.time || pStats.time_or_distance || pStats.mark || pStats.distance || '';
 
             sortedMetrics.push({
-              id: d.id,
-              match_id: d.id,
-              match_name: m.match_name || m.custom_game_title || m.opponent_team || 'Certified Meet',
-              date: m.match_date || m.date,
-              timestamp: m.match_date || m.date,
+              id: m.id,
+              match_id: m.match_id || m.id,
+              match_name: m.match_name || m.game_name || m.custom_game_title || m.opponent_team || 'Certified Meet',
+              date: m.match_date || m.date_time || m.date,
+              timestamp: m.match_date || m.date_time || m.date,
               sport_category: m.sport_type || m.sport_category,
               eventType: mEvent,
               event_type: mEvent,
@@ -948,16 +967,9 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
 
   const efgPct = (fgPct + 0.5 * threePct) > 0 ? parseFloat((fgPct + 0.5 * threePct).toFixed(1)) : fgPct;
 
-  // Filter positive scores to avoid placeholder zeros from initial dummy metrics
-  const positiveScores = realScoringTrend.filter((s) => s > 0);
-  const validProfileScores = Array.isArray(fiveGameTrend) ? fiveGameTrend.filter((s: any) => Number(s) > 0) : [];
-  
-  const derivedScores = positiveScores.length > 0
-    ? positiveScores.slice(0, 5).reverse()
-    : validProfileScores.length > 0
-    ? validProfileScores.slice(-5)
-    : realScoringTrend.length > 0
-    ? realScoringTrend.slice(0, 5).reverse()
+  // Derive chart scores strictly from matches played (chronological oldest -> newest, up to last 10)
+  const derivedScores = realScoringTrend.length > 0
+    ? realScoringTrend.slice(0, 10).reverse()
     : [];
 
   // Calculate default or derived radar competencies strictly derived from verified match stats
@@ -1029,6 +1041,12 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
     avatar_url: profileData.avatar_url || userData.avatar_url || userData.profile_image || '',
     sport_category: sportCategory,
     sport_type: sportCategory,
+    sports: Array.isArray(profileData.sports) && profileData.sports.length > 0
+      ? profileData.sports
+      : Array.isArray(userData.sports) && userData.sports.length > 0
+        ? userData.sports
+        : (sportCategory ? [sportCategory] : []),
+    stats_by_sport: profileData.stats_by_sport || userData.stats_by_sport || undefined,
     height_cm: profileData.height_cm ?? userData.height_cm ?? null,
     weight_kg: profileData.weight_kg ?? userData.weight_kg ?? null,
     wingspan_cm: profileData.wingspan_cm ?? userData.wingspan_cm ?? null,
@@ -1054,7 +1072,13 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
     last_5_games_scores: derivedScores,
     current_team_summary: currentTeamSummary,
     workload_summary: workloadSummary,
-    past_teams: Array.isArray(profileData.past_teams) ? profileData.past_teams : (await getAthletePastTeams(canonicalAthleteId).catch(() => [])),
+    past_teams: Array.isArray(profileData.past_teams)
+      ? await sanitizePastTeams(
+        canonicalAthleteId,
+        profileData.past_teams,
+        profileData.sport_type || (profileData as any).category || userData.sport_type
+      ).catch(() => profileData.past_teams)
+      : (await getAthletePastTeams(canonicalAthleteId).catch(() => [])),
     match_progression: matchProgressionTrend,
     advanced_coach_stats: buildAdvancedCoachStats(sportCategory, stats, sortedMetrics || [], workloadSummary),
   } as any;
@@ -1074,26 +1098,29 @@ export async function getAthleteHomeSummary(athleteId: string): Promise<AthleteH
  */
 export async function getAthleteExpandedCareerStats(athleteId: string): Promise<any> {
   const strippedId = athleteId.replace(/^ath_/, '');
+  const canonicalId = `ath_${strippedId}`;
 
-  const [profileDoc, userDoc, metricsSnapshot] = await Promise.all([
-    db.collection('Athlete_Profiles').doc(athleteId).get().then(async (doc) => {
-      if (doc.exists) return doc;
-      return db.collection('Athlete_Profiles').doc(strippedId).get();
-    }),
-    db.collection('Users').doc(athleteId).get().then(async (doc) => {
-      if (doc.exists) return doc;
-      return db.collection('Users').doc(strippedId).get();
-    }),
-    db.collection('Performance_Metrics').where('athlete_id', 'in', [athleteId, strippedId, `ath_${strippedId}`]).get(),
+  const [p1, pCan, pRaw, u1, uCan, uRaw, metricsSnapshot] = await Promise.all([
+    db.collection('Athlete_Profiles').doc(athleteId).get().catch(() => null),
+    canonicalId !== athleteId ? db.collection('Athlete_Profiles').doc(canonicalId).get().catch(() => null) : Promise.resolve(null),
+    strippedId !== athleteId && strippedId !== canonicalId ? db.collection('Athlete_Profiles').doc(strippedId).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Users').doc(athleteId).get().catch(() => null),
+    canonicalId !== athleteId ? db.collection('Users').doc(canonicalId).get().catch(() => null) : Promise.resolve(null),
+    strippedId !== athleteId && strippedId !== canonicalId ? db.collection('Users').doc(strippedId).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Performance_Metrics').where('athlete_id', 'in', [athleteId, strippedId, canonicalId]).get(),
   ]);
 
-  if (!profileDoc.exists && !userDoc.exists) {
+  const profileDoc = (p1 && p1.exists) ? p1 : (pCan && pCan.exists) ? pCan : (pRaw && pRaw.exists ? pRaw : null);
+  const userDoc = (u1 && u1.exists) ? u1 : (uCan && uCan.exists) ? uCan : (uRaw && uRaw.exists ? uRaw : null);
+
+  if (!profileDoc && !userDoc) {
     const { ServiceError } = require('../validators/matchValidator');
     throw new ServiceError(`Athlete with ID '${athleteId}' was not found.`, 404);
   }
 
-  const profileData = profileDoc.exists ? profileDoc.data()! : {};
-  const sportCategory = profileData.sport_type || 'Basketball';
+  const profileData = profileDoc ? profileDoc.data()! : {};
+  const userData = userDoc ? userDoc.data()! : {};
+  const sportCategory = profileData.sport_type || (profileData as any).category || userData.sport_type || (userData as any).category || 'Basketball';
   const metrics = metricsSnapshot.docs.map((d) => d.data());
 
   let totalGames = metrics.length;
@@ -1184,13 +1211,9 @@ export async function getAthleteExpandedCareerStats(athleteId: string): Promise<
   const topg = totalGames > 0 ? parseFloat((totalTo / totalGames).toFixed(1)) : 0;
   const fpg = totalGames > 0 ? parseFloat((totalFouls / totalGames).toFixed(1)) : 0;
 
-  const positiveScores = metrics.map((m: any) => Number(m.sport_stats?.points ?? m.calculated_player_efficiency ?? 0)).filter((s) => s > 0);
-  const fallbackLast5 = profileData.stats?.last_5_games_scores || profileData.five_game_trend || profileData.scoring_trends_last_10 || [];
-  const validFallbackScores = Array.isArray(fallbackLast5) ? fallbackLast5.filter((s: any) => Number(s) > 0) : [];
-  const last5 = positiveScores.length > 0
-    ? positiveScores.slice(0, 5).reverse()
-    : validFallbackScores.length > 0
-    ? validFallbackScores.slice(-5)
+  const matchScores = metrics.map((m: any) => Number(m.sport_stats?.points ?? m.sport_stats?.pts ?? m.calculated_player_efficiency ?? 0));
+  const last5 = matchScores.length > 0
+    ? matchScores.slice(0, 10).reverse()
     : [];
 
   return {
@@ -1283,26 +1306,29 @@ export async function getAthleteExpandedCareerStats(athleteId: string): Promise<
  */
 export async function getAthleteDateGroupedMatches(athleteId: string): Promise<any> {
   const strippedId = athleteId.replace(/^ath_/, '');
+  const canonicalId = `ath_${strippedId}`;
 
-  const [profileDoc, userDoc, metricsSnapshot] = await Promise.all([
-    db.collection('Athlete_Profiles').doc(athleteId).get().then(async (doc) => {
-      if (doc.exists) return doc;
-      return db.collection('Athlete_Profiles').doc(strippedId).get();
-    }),
-    db.collection('Users').doc(athleteId).get().then(async (doc) => {
-      if (doc.exists) return doc;
-      return db.collection('Users').doc(strippedId).get();
-    }),
-    db.collection('Performance_Metrics').where('athlete_id', 'in', [athleteId, strippedId, `ath_${strippedId}`]).get(),
+  const [p1, pCan, pRaw, u1, uCan, uRaw, metricsSnapshot] = await Promise.all([
+    db.collection('Athlete_Profiles').doc(athleteId).get().catch(() => null),
+    canonicalId !== athleteId ? db.collection('Athlete_Profiles').doc(canonicalId).get().catch(() => null) : Promise.resolve(null),
+    strippedId !== athleteId && strippedId !== canonicalId ? db.collection('Athlete_Profiles').doc(strippedId).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Users').doc(athleteId).get().catch(() => null),
+    canonicalId !== athleteId ? db.collection('Users').doc(canonicalId).get().catch(() => null) : Promise.resolve(null),
+    strippedId !== athleteId && strippedId !== canonicalId ? db.collection('Users').doc(strippedId).get().catch(() => null) : Promise.resolve(null),
+    db.collection('Performance_Metrics').where('athlete_id', 'in', [athleteId, strippedId, canonicalId]).get(),
   ]);
 
-  if (!profileDoc.exists && !userDoc.exists) {
+  const profileDoc = (p1 && p1.exists) ? p1 : (pCan && pCan.exists) ? pCan : (pRaw && pRaw.exists ? pRaw : null);
+  const userDoc = (u1 && u1.exists) ? u1 : (uCan && uCan.exists) ? uCan : (uRaw && uRaw.exists ? uRaw : null);
+
+  if (!profileDoc && !userDoc) {
     const { ServiceError } = require('../validators/matchValidator');
     throw new ServiceError(`Athlete with ID '${athleteId}' was not found.`, 404);
   }
 
-  const profileData = profileDoc.exists ? profileDoc.data()! : {};
-  const defaultSport = profileData.sport_type || 'Basketball';
+  const profileData = profileDoc ? profileDoc.data()! : {};
+  const userData = userDoc ? userDoc.data()! : {};
+  const defaultSport = profileData.sport_type || (profileData as any).category || userData.sport_type || (userData as any).category || 'Basketball';
 
   const matchesList: any[] = [];
   const metricsDocs = metricsSnapshot.docs.map((d) => d.data());

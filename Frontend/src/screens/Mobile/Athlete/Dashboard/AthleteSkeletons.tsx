@@ -45,7 +45,7 @@ export const SkeletonBox = React.memo(function SkeletonBox({
           width: width as any,
           height: height as any,
           borderRadius,
-          backgroundColor: "#cbd5e1",
+          backgroundColor: "#1E293B",
           opacity: sharedOpacity,
         },
         style,
@@ -121,16 +121,16 @@ export function AthleteProfilePageSkeleton() {
 const skeletonStyles = StyleSheet.create({
   container: {
     padding: 16,
-    backgroundColor: "#f8fafc",
+    backgroundColor: "#070D19",
     flex: 1,
   },
   headerCard: {
-    backgroundColor: "#ffffff",
+    backgroundColor: "#0E172A",
     borderRadius: 16,
     padding: 20,
     marginBottom: 16,
     borderWidth: 1,
-    borderColor: "#e2e8f0",
+    borderColor: "rgba(255, 255, 255, 0.08)",
   },
   headerRow: {
     flexDirection: "row",
@@ -141,12 +141,12 @@ const skeletonStyles = StyleSheet.create({
     flex: 1,
   },
   card: {
-    backgroundColor: "#ffffff",
+    backgroundColor: "#0E172A",
     borderRadius: 16,
     padding: 18,
     marginBottom: 16,
     borderWidth: 1,
-    borderColor: "#e2e8f0",
+    borderColor: "rgba(255, 255, 255, 0.08)",
   },
   grid: {
     flexDirection: "row",

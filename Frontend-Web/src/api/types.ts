@@ -311,6 +311,8 @@ export interface OfficialNotificationItem {
   requested_by_coach?: string;
   match_context?: string;
   sport_discipline?: string;
+  coach_teams?: string[];
+  coach_players?: Array<{ athlete_id?: string; player_name: string; team_name?: string }>;
   [key: string]: any;
 }
 
@@ -350,11 +352,13 @@ export interface AdminCoachQueueItem {
   first_name?: string;
   last_name?: string;
   email?: string;
+  certification_license_num?: string;
+  coach_license_number?: string;
   sport_type?: string;
   years_of_experience?: number;
   current_institution?: string;
   institutional_affiliation?: string;
-  professional_documents?: string[];
+  professional_documents?: Array<string | { name: string; url?: string }>;
   account_status: string;
   status?: string;
   rejection_reason?: string;

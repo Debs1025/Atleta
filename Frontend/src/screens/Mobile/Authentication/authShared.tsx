@@ -194,12 +194,14 @@ export const coachSignupSchema = z.object({
   eligible_documents: z
     .object({
       name: z.string().optional(),
-      uri: z.string(),
+      uri: z.string().min(1, "Please upload your coach license document."),
       mimeType: z.string().optional().nullable(),
       size: z.number().optional().nullable()
     })
     .nullable()
-    .optional(),
+    .refine((val) => Boolean(val && val.uri), {
+      message: "Coach license or certification document is required before signing up."
+    }),
   terms_accepted: z.boolean().refine((val) => val === true, {
     message: "You must agree to the Terms of Service and Privacy Protocol."
   }),
@@ -258,8 +260,12 @@ export function getAuthErrorMessage(error: unknown, fallback: string) {
   return authErrorMessage(status, fallback);
 }
 
+// Keeps an in-memory copy of the bearer token to avoid repeated Android SecureStore IPC decryption on every request
+let inMemoryAuthToken: string | null | undefined = undefined;
+
 // This lets users to stay logged in when reopenning the app
 export async function storeAuthToken(token: string) {
+  inMemoryAuthToken = token;
   clearAuthMicroCache();
   await SecureStore.setItemAsync(AUTH_TOKEN_KEY, token);
 }
@@ -273,6 +279,7 @@ export async function getStoredAuthRefreshToken(): Promise<string | null> {
 }
 
 export async function clearAuthTokens() {
+  inMemoryAuthToken = null;
   clearAuthMicroCache();
   await Promise.all([
     SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null),
@@ -395,8 +402,6 @@ async function fetchApi(path: string, options: RequestInit, isRetry = false): Pr
   const primaryUrl = `${CLOUD_PROD_API}${path}`;
 
   const headers: Record<string, string> = {
-    "Cache-Control": "no-cache",
-    Pragma: "no-cache",
     ...((options.headers as Record<string, string>) || {}),
   };
 
@@ -471,7 +476,12 @@ async function fetchApi(path: string, options: RequestInit, isRetry = false): Pr
 
 
 export async function getStoredAuthToken(): Promise<string | null> {
-  return await SecureStore.getItemAsync(AUTH_TOKEN_KEY).catch(() => null);
+  if (inMemoryAuthToken !== undefined) {
+    return inMemoryAuthToken;
+  }
+  const tok = await SecureStore.getItemAsync(AUTH_TOKEN_KEY).catch(() => null);
+  inMemoryAuthToken = tok;
+  return tok;
 }
 
 const inFlightGetRequests = new Map<string, Promise<any>>();
@@ -541,8 +551,7 @@ export async function requestAuthenticatedJson(
       const token = await getStoredAuthToken();
       const headers: Record<string, string> = {
         Accept: "application/json",
-        "Cache-Control": "no-cache",
-        Pragma: "no-cache",
+        ...(forceRefresh ? { "Cache-Control": "no-cache", Pragma: "no-cache" } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {})
       };
       if (!isGet) {

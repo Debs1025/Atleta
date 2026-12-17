@@ -478,7 +478,7 @@ export async function saveMatchOfflineFirst(payload: any): Promise<{ success: bo
             const newApg = Math.round(((prevApg * prevGp + newAst) / newGp) * 10) / 10;
             const newPer = Math.round(newPpg * 1.2 + newRpg * 1.0 + newApg * 1.5);
 
-            const prevTrends = Array.isArray(ath.scoring_trends_last_10) ? ath.scoring_trends_last_10 : (prevPpg > 0 ? [prevPpg] : []);
+            const prevTrends = Array.isArray(ath.scoring_trends_last_10) ? ath.scoring_trends_last_10 : [];
             const newTrends = [...prevTrends, newPts].slice(-10);
 
             athletesList[idx] = {
@@ -901,25 +901,23 @@ export async function saveTeamOfflineFirst(teamPayload: any): Promise<boolean> {
     updated_at: new Date().toISOString(),
   };
 
-  // 1. Firestore commit
-  try {
-    await setDoc(doc(db, "Teams", teamId), cleanPayload, { merge: true });
-  } catch (err) {
-    console.warn("saveTeamOfflineFirst Firestore note:", err);
-  }
-
-  // 2. Local cache commit
+  // 1. Update local memory & AsyncStorage cache immediately (<5ms)
   try {
     const cached = await AsyncStorage.getItem(OFFLINE_TEAMS_CACHE_KEY);
     const existing: any[] = cached ? JSON.parse(cached) : [];
     const filtered = existing.filter((t) => (t.team_id || t.id) !== teamId);
     filtered.unshift(cleanPayload);
-    await AsyncStorage.setItem(OFFLINE_TEAMS_CACHE_KEY, JSON.stringify(filtered));
     teamsMemoryCache = filtered;
     teamsLastFetched = Date.now();
+    AsyncStorage.setItem(OFFLINE_TEAMS_CACHE_KEY, JSON.stringify(filtered)).catch(() => null);
   } catch (cacheErr) {
     console.warn("saveTeamOfflineFirst cache error:", cacheErr);
   }
+
+  // 2. Non-blocking Firestore client commit (never stall REST API callers)
+  setDoc(doc(db, "Teams", teamId), cleanPayload, { merge: true }).catch((err) => {
+    console.warn("saveTeamOfflineFirst Firestore note:", err);
+  });
 
   return true;
 }
@@ -1191,8 +1189,7 @@ export async function getAthletesOfflineFirst(sportCategory?: string, forceRefre
     const token = await getStoredAuthToken();
     const data = await quickFetchJson(`${API_BASE}/coaches/athletes`, {
       Accept: "application/json",
-      "Cache-Control": "no-cache",
-      Pragma: "no-cache",
+      ...(forceRefresh ? { "Cache-Control": "no-cache", Pragma: "no-cache" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     }, 6000);
 
@@ -1408,10 +1405,10 @@ export async function getMatchesOfflineFirst(forceRefresh: boolean = false): Pro
   // 3. Fast Network Fetch (6.0s timeout)
   try {
     const token = await getStoredAuthToken();
-    const data = await quickFetchJson(`${API_BASE}/matches?fresh=true`, {
+    const matchUrl = forceRefresh ? `${API_BASE}/matches?fresh=true` : `${API_BASE}/matches`;
+    const data = await quickFetchJson(matchUrl, {
       Accept: "application/json",
-      "Cache-Control": "no-cache",
-      Pragma: "no-cache",
+      ...(forceRefresh ? { "Cache-Control": "no-cache", Pragma: "no-cache" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     }, 6000);
 
@@ -1887,7 +1884,6 @@ export async function getTeamsOfflineFirst(forceRefresh: boolean = false): Promi
           // Trigger silent background revalidation so fresh teams are synchronized without blocking
           quickFetchJson(`${API_BASE}/teams?all=true`, {
             Accept: "application/json",
-            "Cache-Control": "no-cache",
           }, 3500)
             .then((freshData) => {
               const freshList = Array.isArray(freshData?.teams) ? freshData.teams : Array.isArray(freshData) ? freshData : [];
@@ -1910,8 +1906,7 @@ export async function getTeamsOfflineFirst(forceRefresh: boolean = false): Promi
     const token = await getStoredAuthToken();
     const data = await quickFetchJson(`${API_BASE}/teams?all=true`, {
       Accept: "application/json",
-      "Cache-Control": "no-cache",
-      Pragma: "no-cache",
+      ...(forceRefresh ? { "Cache-Control": "no-cache", Pragma: "no-cache" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     }, 6000);
 

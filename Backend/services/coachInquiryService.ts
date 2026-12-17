@@ -111,13 +111,25 @@ export async function getPublicCoachProfile(coachId: string): Promise<CoachPubli
   let professionalDocuments = coachData.professional_documents || coachData.uploaded_documents || [];
   let sportType = coachData.sport_type || '';
   let avatarUrl = coachData.avatar_url || coachData.profile_image || null;
+  let coachStatus = coachData.status || '';
+  let coachAccountStatus = coachData.account_status || '';
+  let rejectionReason = coachData.rejection_reason || null;
 
   const lookupIds = [coachData.user_id, rawUid, canonicalCoachId, coachId].filter(Boolean) as string[];
   for (const uid of lookupIds) {
-    if (fullName && firstName && email && institution && regionalAffiliation && nationalLeague && avatarUrl && sportType && credentials.length) break;
+    const hasStatus = Boolean(coachStatus || coachAccountStatus);
+    if (fullName && firstName && email && institution && regionalAffiliation && nationalLeague && avatarUrl && sportType && credentials.length && hasStatus) break;
     const userDoc = await db.collection('Users').doc(uid).get();
     if (userDoc.exists) {
       const u = userDoc.data()!;
+      const uStatusLower = String(u.status || u.account_status || '').toLowerCase();
+      if (uStatusLower === 'rejected' || uStatusLower === 'declined' || !coachStatus) {
+        coachStatus = u.status || coachStatus;
+      }
+      if (uStatusLower === 'rejected' || uStatusLower === 'declined' || !coachAccountStatus) {
+        coachAccountStatus = u.account_status || coachAccountStatus;
+      }
+      rejectionReason = rejectionReason || u.rejection_reason || null;
       firstName = firstName || u.first_name || '';
       lastName = lastName || u.last_name || '';
       fullName = fullName || u.full_name || '';
@@ -223,6 +235,9 @@ export async function getPublicCoachProfile(coachId: string): Promise<CoachPubli
     certifications: credentials,
     credentials: credentials,
     uploaded_documents: uploadedDocuments,
+    status: coachStatus || undefined,
+    account_status: coachAccountStatus || undefined,
+    rejection_reason: rejectionReason,
     metric_logs: totalMatches,
     system_statistics: {
       total_athletes: totalAthletes,

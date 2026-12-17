@@ -2,6 +2,13 @@ import { db } from '../utils/firebaseAdmin';
 import { ServiceError } from '../validators/matchValidator';
 import crypto from 'crypto';
 import PDFDocument from 'pdfkit';
+import {
+  CoachScope,
+  getCoachOwnershipScope,
+  isMatchVisibleToCoach,
+  filterPlayerListForCoach,
+  getCoachTeamsInMatch,
+} from './coachFilterHelper';
 
 export interface OfficialAudit {
   validation_id: string;
@@ -143,105 +150,104 @@ export async function submitAuditRequest(
 }
 
 /**
- * Compile and stream a certified PDF match report containing box scores, coach notes, and official verification stamps.
+ * Compiles a certified PDF match report scoped strictly to ONLY the requesting coach's teams and players.
  */
-export async function generateMatchPdfBuffer(
-  coachId: string,
+export async function compileScopedMatchPdfBuffer(
   matchId: string,
+  matchData: any,
+  scope: CoachScope,
+  officialNameOverride?: string,
+  certificationDateOverride?: string
 ): Promise<Buffer> {
-  const matchDoc = await db.collection('Match_Logs').doc(matchId).get();
-
-  if (!matchDoc.exists) {
-    throw new ServiceError(`Match with ID '${matchId}' not found.`, 404);
-  }
-
-  const matchData = matchDoc.data()!;
-  const teamId = matchData.team_id;
-
-  if (!teamId) {
-    throw new ServiceError('Team ID is missing from the match record.', 400);
-  }
-
-  // Authorization check: Verify coach manages the team
-  const teamDoc = await db.collection('Teams').doc(teamId).get();
-  if (!teamDoc.exists) {
-    throw new ServiceError(`Team with ID '${teamId}' not found.`, 404);
-  }
-
-  const teamData = teamDoc.data()!;
-  const isOwner =
-    teamData.coach_id === coachId ||
-    teamData.coach_id === `coach_${coachId}` ||
-    teamData.coach_id.replace('coach_', '') === coachId;
-
-  if (!isOwner) {
-    throw new ServiceError('Unauthorized. You do not manage the team for this match.', 403);
-  }
-
-  // Certification check (Acceptance Criteria: Requesting an uncertified PDF returns 404)
-  if (!matchData.is_certified) {
-    throw new ServiceError('Official certified validation does not exist for this match yet', 404);
-  }
-
   // Fetch audit and metrics in parallel to minimize latency
   const [auditsSnapshot, metricsSnapshot] = await Promise.all([
     db.collection('Official_Audits')
       .where('match_id', '==', matchId)
-      .where('status', '==', 'Approved')
       .limit(1)
-      .get(),
-    db.collection('Performance_Metrics').where('match_id', '==', matchId).get(),
+      .get()
+      .catch(() => null),
+    db.collection('Performance_Metrics').where('match_id', '==', matchId).get().catch(() => null),
   ]);
 
-  let officialName = 'Official Tournament Referee';
-  let certificationDate = matchData.updated_at || new Date().toISOString();
+  let officialName = officialNameOverride || 'Official Tournament Referee';
+  let certificationDate = certificationDateOverride || matchData.updated_at || new Date().toISOString();
 
-  if (!auditsSnapshot.empty) {
+  if (!officialNameOverride && auditsSnapshot && !auditsSnapshot.empty) {
     const auditData = auditsSnapshot.docs[0].data();
     certificationDate = auditData.certified_at || certificationDate;
     if (auditData.official_id) {
-      const officialUserDoc = await db.collection('Users').doc(auditData.official_id).get();
-      if (officialUserDoc.exists) {
+      const officialUserDoc = await db.collection('Users').doc(auditData.official_id).get().catch(() => null);
+      if (officialUserDoc && officialUserDoc.exists) {
         const oData = officialUserDoc.data()!;
         officialName = `${oData.first_name || ''} ${oData.last_name || ''}`.trim() || officialName;
       }
     }
   }
 
-  // Populate box scores/performance metrics
-  const playerMetrics: any[] = [];
-  if (!metricsSnapshot.empty) {
-    // Resolve all athlete user records in parallel
-    const athleteIds = Array.from(new Set(metricsSnapshot.docs.map((doc) => doc.data().athlete_id)));
+  // Collect raw metrics from Performance_Metrics or fallback to Match_Logs.player_stats
+  const rawMetrics: any[] = [];
+  if (metricsSnapshot && !metricsSnapshot.empty) {
+    const athleteIds = Array.from(new Set(metricsSnapshot.docs.map((doc) => doc.data().athlete_id).filter(Boolean)));
     const athleteDocs = await Promise.all(
       athleteIds.map(async (athId) => {
-        const uid = athId.replace(/^ath_/, '');
-        const uDoc = await db.collection('Users').doc(uid).get();
-        return { athId, data: uDoc.exists ? uDoc.data() : null };
+        const uid = String(athId).replace(/^ath_/, '');
+        const [uDoc, pDoc] = await Promise.all([
+          db.collection('Users').doc(uid).get().catch(() => null),
+          db.collection('Athlete_Profiles').doc(athId).get().catch(() => null),
+        ]);
+        return { athId, user: uDoc?.exists ? uDoc.data() : null, profile: pDoc?.exists ? pDoc.data() : null };
       }),
     );
 
-    const athleteNamesMap = new Map<string, string>();
+    const athleteInfoMap = new Map<string, { name: string; team_name: string }>();
     athleteDocs.forEach((item) => {
-      if (item.data) {
-        athleteNamesMap.set(item.athId, `${item.data.first_name || ''} ${item.data.last_name || ''}`.trim());
-      } else {
-        athleteNamesMap.set(item.athId, 'Unknown Athlete');
-      }
+      const fullName =
+        item.profile?.full_name ||
+        (item.user ? `${item.user.first_name || ''} ${item.user.last_name || ''}`.trim() : '') ||
+        'Athlete';
+      athleteInfoMap.set(item.athId, {
+        name: fullName,
+        team_name: item.profile?.team_name || '',
+      });
     });
 
     metricsSnapshot.docs.forEach((doc) => {
       const data = doc.data();
-      playerMetrics.push({
-        name: athleteNamesMap.get(data.athlete_id) || 'Unknown Athlete',
-        sport_category: data.sport_category || 'N/A',
+      const info = athleteInfoMap.get(data.athlete_id);
+      rawMetrics.push({
+        athlete_id: data.athlete_id,
+        player_name: data.player_name || info?.name || 'Athlete',
+        team_name: data.team_name || info?.team_name || '',
+        sport_category: data.sport_category || matchData.sport_type || 'N/A',
         efficiency: data.calculated_player_efficiency || 0,
         stats: data.sport_stats || {},
       });
     });
+  } else {
+    const fallbackStats = Array.isArray(matchData.player_stats)
+      ? matchData.player_stats
+      : Array.isArray(matchData.playerStats)
+      ? matchData.playerStats
+      : Array.isArray(matchData.scoresheet_data?.player_summary)
+      ? matchData.scoresheet_data.player_summary
+      : [];
+    fallbackStats.forEach((p: any, idx: number) => {
+      rawMetrics.push({
+        athlete_id: p.athlete_id || p.user_id || p.id || `ath_${idx}`,
+        player_name: p.player_name || p.full_name || p.name || 'Athlete',
+        team_name: p.team_name || p.team || '',
+        sport_category: matchData.sport_type || 'N/A',
+        efficiency: p.calculated_efficiency || p.calculated_player_efficiency || p.per || 0,
+        stats: p.sport_stats || p.stats || p,
+      });
+    });
   }
 
-  // --- PDF Kit Generation into Buffer ---
+  // Strictly scope player metrics to ONLY the requesting coach's teams & athletes
+  const scopedMetrics = filterPlayerListForCoach(rawMetrics, scope, matchData);
+  const scopedTeams = getCoachTeamsInMatch(matchData, scope);
+  const coachTeamHeader = scopedTeams.length > 0 ? scopedTeams.join(', ') : (matchData.home_team_name || 'Your Team');
+
   return new Promise<Buffer>((resolve, reject) => {
     try {
       const doc = new PDFDocument({ size: 'A4', margin: 50 });
@@ -256,51 +262,69 @@ export async function generateMatchPdfBuffer(
       doc.moveDown(2);
 
       // Document Title
-      doc.fillColor('#1E3A8A').fontSize(24).text('CERTIFIED MATCH REPORT', { align: 'center', underline: true });
+      doc.fillColor('#1E3A8A').fontSize(22).text('CERTIFIED COACH SCORESHEET', { align: 'center', underline: true });
+      doc.moveDown(0.5);
+      doc.fillColor('#0F766E').fontSize(10).text(`TEAM-SCOPED OFFICIAL EXTRACT: ${coachTeamHeader.toUpperCase()}`, { align: 'center' });
       doc.moveDown(1.5);
 
       // Match Summary Section
       doc.fillColor('#374151').fontSize(14).text('Match Information', { underline: true });
       doc.moveDown(0.5);
 
+      const matchTitle =
+        matchData.customGameTitle ||
+        matchData.matchName ||
+        matchData.match_name ||
+        matchData.game_name ||
+        `${matchData.home_team_name || 'Home'} vs ${matchData.away_team_name || 'Away'}`;
+
       doc.fontSize(10).fillColor('#4B5563');
-      doc.text(`Match ID: ${matchId}`);
+      doc.text(`Match: ${matchTitle} (${matchId})`);
+      doc.text(`Your Team(s): ${coachTeamHeader}`);
       doc.text(`Sport: ${matchData.sport_type || 'N/A'}`);
       doc.text(`Type / Season: ${matchData.match_type || 'N/A'}`);
       doc.text(`Date: ${matchData.match_date ? new Date(matchData.match_date).toLocaleDateString() : 'N/A'}`);
       doc.text(`Location: ${matchData.location || 'N/A'}`);
-      doc.text(`Opponent Team: ${matchData.opponent_team_name || 'N/A'}`);
-      doc.text(`Result: ${matchData.game_result || 'N/A'}`);
       doc.moveDown(1.5);
 
       // Coach Notes Section
-      doc.fontSize(14).fillColor('#1E3A8A').text('Coach Notes', { underline: true });
+      doc.fontSize(14).fillColor('#1E3A8A').text('Official Notes', { underline: true });
       doc.moveDown(0.5);
-      doc.fontSize(10).fillColor('#4B5563').text(matchData.notes || 'No coach notes logged for this match.');
+      doc.fontSize(10).fillColor('#4B5563').text(matchData.notes || 'Official scoresheet extract verified for your roster.');
       doc.moveDown(1.5);
 
-      // Box Scores Table
-      doc.fontSize(14).fillColor('#1E3A8A').text('Player Box Scores & Efficiency (PER)', { underline: true });
+      // Box Scores Table (Coach's Players Only)
+      doc.fontSize(14).fillColor('#1E3A8A').text('Roster Box Scores & Performance', { underline: true });
       doc.moveDown(0.5);
 
-      if (playerMetrics.length === 0) {
-        doc.fontSize(10).fillColor('#4B5563').text('No player statistics registered for this match.');
+      if (scopedMetrics.length === 0) {
+        doc.fontSize(10).fillColor('#4B5563').text('No statistics recorded for your rostered players in this match.');
         doc.moveDown(1.5);
       } else {
-        // Draw Table Header
-        doc.fontSize(10).fillColor('#1E3A8A');
-        doc.text('Player Name', 50, doc.y, { width: 180, continued: true });
-        doc.text('Sport Category', 250, doc.y, { width: 120, continued: true });
-        doc.text('Efficiency Rating (PER)', 400, doc.y, { width: 150 });
+        const sportUpper = String(matchData.sport_type || '').toUpperCase();
+        const isTimed = sportUpper.includes('SWIM') || sportUpper.includes('TRACK') || sportUpper.includes('FIELD') || sportUpper.includes('RUN');
+
+        doc.fontSize(9.5).fillColor('#1E3A8A');
+        doc.text('Player Name', 50, doc.y, { width: 170, continued: true });
+        doc.text('Team', 225, doc.y, { width: 115, continued: true });
+        doc.text(isTimed ? 'Event / Mark' : 'PTS / REB / AST', 345, doc.y, { width: 120, continued: true });
+        doc.text(isTimed ? 'Rank' : 'EFF', 475, doc.y, { width: 70 });
         doc.moveDown(0.3);
         doc.strokeColor('#D1D5DB').lineWidth(1).moveTo(50, doc.y).lineTo(550, doc.y).stroke();
         doc.moveDown(0.5);
 
         doc.fillColor('#4B5563');
-        playerMetrics.forEach((pm) => {
-          doc.text(pm.name, 50, doc.y, { width: 180, continued: true });
-          doc.text(pm.sport_category, 250, doc.y, { width: 120, continued: true });
-          doc.text(String(pm.efficiency), 400, doc.y, { width: 150 });
+        scopedMetrics.forEach((pm) => {
+          const s = pm.stats || {};
+          const statSummary = isTimed
+            ? `${s.event_name || s.event || ''} ${s.formatted_time || s.finish_time || s.time || s.mark_result || '-'}`.trim()
+            : `${s.points ?? s.pts ?? 0} / ${s.rebounds ?? s.reb ?? 0} / ${s.assists ?? s.ast ?? 0}`;
+          const col4 = isTimed ? String(s.rank ?? s.placement_rank ?? s.place ?? '-') : String(pm.efficiency ?? 0);
+
+          doc.text(pm.player_name, 50, doc.y, { width: 170, continued: true });
+          doc.text(pm.team_name || coachTeamHeader, 225, doc.y, { width: 115, continued: true });
+          doc.text(statSummary, 345, doc.y, { width: 120, continued: true });
+          doc.text(col4, 475, doc.y, { width: 70 });
           doc.moveDown(0.5);
         });
         doc.moveDown(1.5);
@@ -313,7 +337,7 @@ export async function generateMatchPdfBuffer(
       doc.fillColor('#059669').fontSize(12).text('OFFICIAL VERIFICATION STAMP', 70, boxTop + 15, { align: 'center' });
       doc.moveDown(0.5);
       doc.fillColor('#0F766E').fontSize(10).text(
-        `This match record and corresponding athlete box scores have been audited and certified as accurate.`,
+        `This scoped report contains only the teams and athletes managed by your coaching staff.`,
         70,
         boxTop + 40,
         { align: 'center', width: 450 }
@@ -330,6 +354,48 @@ export async function generateMatchPdfBuffer(
       reject(err);
     }
   });
+}
+
+/**
+ * Compile and stream a certified PDF match report containing box scores, coach notes, and official verification stamps.
+ */
+export async function generateMatchPdfBuffer(
+  coachId: string,
+  matchId: string,
+): Promise<Buffer> {
+  const matchDoc = await db.collection('Match_Logs').doc(matchId).get();
+
+  if (!matchDoc.exists) {
+    throw new ServiceError(`Match with ID '${matchId}' not found.`, 404);
+  }
+
+  const matchData = matchDoc.data()!;
+  const scope = await getCoachOwnershipScope(coachId);
+
+  if (!isMatchVisibleToCoach(matchData, scope)) {
+    throw new ServiceError('Unauthorized. You do not manage any team or athletes in this match.', 403);
+  }
+
+  // Certification check: allow either match-level certification OR coach-specific fulfilled scoresheetRequest
+  let isCoachRequestFulfilled = false;
+  if (!matchData.is_certified) {
+    const reqSnap = await db.collection('scoresheetRequests')
+      .where('matchId', '==', matchId)
+      .where('coachId', 'in', scope.possibleCoachIds)
+      .limit(1)
+      .get()
+      .catch(() => null);
+    if (reqSnap && !reqSnap.empty) {
+      const reqStatus = String(reqSnap.docs[0].data()?.status || '').toLowerCase();
+      isCoachRequestFulfilled = reqStatus === 'fulfilled' || reqStatus === 'accepted';
+    }
+  }
+
+  if (!matchData.is_certified && !isCoachRequestFulfilled) {
+    throw new ServiceError('Official certified validation does not exist for this match yet', 404);
+  }
+
+  return compileScopedMatchPdfBuffer(matchId, matchData, scope);
 }
 
 export async function generateMatchPdf(

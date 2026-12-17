@@ -208,32 +208,51 @@ export const DiscoveryPlayer: React.FC<{
                           <View style={styles.statCol}><Text style={styles.statLabel}>RPG</Text><Text style={styles.statValue}>{ath.stats?.rpg ?? 0}</Text></View>
                           <View style={styles.statCol}><Text style={styles.statLabel}>AST</Text><Text style={styles.statValue}>{ath.stats?.ast ?? 0}</Text></View>
                           <View style={styles.statCol}><Text style={styles.statLabel}>FG%</Text><Text style={styles.statValue}>{ath.stats?.fg_pct ?? 0}%</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>PER</Text><Text style={styles.statValue}>{ath.calculated_per ?? 25}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>PER</Text><Text style={styles.statValue}>{ath.calculated_per ?? 0}</Text></View>
                         </>
                       );
                     } else if (sc.includes('SWIM')) {
+                      const swim50 = ath.stats?.times_50m_free || ath.stats?.pb_50m_free || ath.averages?.pb_50m_free || 'N/A';
+                      const swim100 = ath.stats?.times_100m || ath.stats?.pb_100m_free || ath.averages?.pb_100m_free || 'N/A';
+                      const swim200 = ath.stats?.times_200m || ath.stats?.pb_200m_free || ath.averages?.pb_200m_free || 'N/A';
+                      const swimMeets = ath.stats?.games_played ?? ath.averages?.games_played ?? 0;
+                      const swimIndexVal = ath.averages?.swim_index_score
+                        ? String(ath.averages.swim_index_score)
+                        : (ath.efficiency_pct > 0 ? `${ath.efficiency_pct}%` : (swimMeets > 0 ? String(swimMeets) : 'N/A'));
+                      const swimIndexLabel = (ath.averages?.swim_index_score || ath.efficiency_pct > 0) ? 'INDEX' : 'MEETS';
                       return (
                         <>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>50M FREE</Text><Text style={styles.statValue}>{ath.stats?.times_50m_free || ath.averages?.pb_50m_free || 'N/A'}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>100M</Text><Text style={styles.statValue}>{ath.stats?.times_100m || ath.averages?.pb_100m_free || 'N/A'}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>200M</Text><Text style={styles.statValue}>{ath.stats?.times_200m || 'N/A'}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>INDEX</Text><Text style={styles.statValue}>{ath.averages?.swim_index_score ? String(ath.averages.swim_index_score) : (ath.efficiency_pct ? `${ath.efficiency_pct}%` : 'N/A')}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>50M FREE</Text><Text style={styles.statValue}>{swim50}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>100M</Text><Text style={styles.statValue}>{swim100}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>200M</Text><Text style={styles.statValue}>{swim200}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>{swimIndexLabel}</Text><Text style={styles.statValue}>{swimIndexVal}</Text></View>
                         </>
                       );
                     } else if (sc.includes('TRACK') || sc.includes('FIELD')) {
+                      const tr100 = ath.stats?.times_100m || ath.stats?.pb_100m || ath.averages?.pb_100m || 'N/A';
+                      const tr200 = ath.stats?.times_200m || ath.stats?.pb_200m || ath.averages?.pb_200m || 'N/A';
+                      const tr400 = ath.stats?.times_400m || ath.stats?.pb_400m || ath.averages?.pb_400m || 'N/A';
+                      const trMeets = ath.stats?.games_played ?? ath.averages?.games_played ?? 0;
+                      const hasWinPct = ath.averages?.win_rate_pct !== undefined || ath.stats?.win_rate_pct !== undefined || ath.efficiency_pct > 0;
+                      const trRightLabel = hasWinPct ? 'WIN %' : 'MEETS';
+                      const trRightVal = ath.averages?.win_rate_pct !== undefined
+                        ? `${ath.averages.win_rate_pct}%`
+                        : (ath.stats?.win_rate_pct !== undefined
+                            ? `${ath.stats.win_rate_pct}%`
+                            : (ath.efficiency_pct > 0 ? `${ath.efficiency_pct}%` : String(trMeets)));
                       return (
                         <>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>100M</Text><Text style={styles.statValue}>{ath.stats?.times_100m || ath.averages?.pb_100m || 'N/A'}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>200M</Text><Text style={styles.statValue}>{ath.stats?.times_200m || ath.averages?.pb_200m || 'N/A'}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>400M</Text><Text style={styles.statValue}>{ath.stats?.times_400m || 'N/A'}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>WIN %</Text><Text style={styles.statValue}>{ath.averages?.win_rate_pct !== undefined ? `${ath.averages.win_rate_pct}%` : (ath.stats?.win_rate_pct !== undefined ? `${ath.stats.win_rate_pct}%` : `${ath.efficiency_pct ?? 75}%`)}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>100M</Text><Text style={styles.statValue}>{tr100}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>200M</Text><Text style={styles.statValue}>{tr200}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>400M</Text><Text style={styles.statValue}>{tr400}</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>{trRightLabel}</Text><Text style={styles.statValue}>{trRightVal}</Text></View>
                         </>
                       );
                     } else if (sc.includes('VOLLEY')) {
-                      const vKills = ath.stats?.kills ?? ath.stats?.spike_kills ?? ath.averages?.kills ?? ath.averages?.spike_kills ?? 0;
-                      const vBlocks = ath.stats?.blocks ?? ath.stats?.block_points ?? ath.averages?.blocks ?? ath.averages?.block_points ?? 0;
-                      const vAces = ath.stats?.aces ?? ath.stats?.service_aces ?? ath.averages?.aces ?? ath.averages?.service_aces ?? 0;
-                      const vDigs = ath.stats?.digs ?? ath.averages?.digs ?? 0;
+                      const vKills = ath.stats?.kills ?? ath.stats?.spike_kills ?? ath.averages?.kills ?? ath.averages?.spike_kills ?? ath.stats?.ppg ?? 0;
+                      const vBlocks = ath.stats?.blocks ?? ath.stats?.block_points ?? ath.averages?.blocks ?? ath.averages?.block_points ?? ath.averages?.bpg ?? 0;
+                      const vAces = ath.stats?.aces ?? ath.stats?.service_aces ?? ath.averages?.aces ?? ath.averages?.service_aces ?? ath.stats?.ast ?? 0;
+                      const vDigs = ath.stats?.digs ?? ath.averages?.digs ?? ath.stats?.rpg ?? 0;
                       return (
                         <>
                           <View style={styles.statCol}><Text style={styles.statLabel}>KILLS</Text><Text style={styles.statValue}>{vKills}</Text></View>
@@ -248,7 +267,7 @@ export const DiscoveryPlayer: React.FC<{
                           <View style={styles.statCol}><Text style={styles.statLabel}>POINTS</Text><Text style={styles.statValue}>{ath.stats?.points_scored ?? 0}</Text></View>
                           <View style={styles.statCol}><Text style={styles.statLabel}>ACES</Text><Text style={styles.statValue}>{ath.stats?.aces ?? 0}</Text></View>
                           <View style={styles.statCol}><Text style={styles.statLabel}>DINKS</Text><Text style={styles.statValue}>{ath.stats?.dinks ?? 0}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>EFF</Text><Text style={styles.statValue}>{ath.efficiency_pct ?? 75}%</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>EFF</Text><Text style={styles.statValue}>{ath.efficiency_pct ?? 0}%</Text></View>
                         </>
                       );
                     } else {
@@ -256,7 +275,7 @@ export const DiscoveryPlayer: React.FC<{
                         <>
                           <View style={styles.statCol}><Text style={styles.statLabel}>GP</Text><Text style={styles.statValue}>{ath.stats?.games_played ?? ath.averages?.games_played ?? 0}</Text></View>
                           <View style={styles.statCol}><Text style={styles.statLabel}>WINS</Text><Text style={styles.statValue}>{ath.stats?.wins ?? ath.averages?.wins ?? 0}</Text></View>
-                          <View style={styles.statCol}><Text style={styles.statLabel}>EFF</Text><Text style={styles.statValue}>{ath.efficiency_pct ?? 75}%</Text></View>
+                          <View style={styles.statCol}><Text style={styles.statLabel}>EFF</Text><Text style={styles.statValue}>{ath.efficiency_pct ?? 0}%</Text></View>
                         </>
                       );
                     }

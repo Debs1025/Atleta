@@ -108,6 +108,8 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
         gender: (account.gender || prev.gender || "MALE").toUpperCase(),
         province: (account.province || prev.province || "CAMARINES SUR").replace(/,\s*PH(ILIPPINES)?$/i, "").trim().toUpperCase(),
         category: (account.category || prev.category || "BASKETBALL").toUpperCase() as any,
+        sports: Array.isArray(account.sports) && account.sports.length > 0 ? account.sports : prev.sports,
+        stats_by_sport: account.stats_by_sport || prev.stats_by_sport,
         avatar_url: account.avatar_url || prev.avatar_url,
         height_cm: account.height_cm !== undefined && account.height_cm !== null ? Number(account.height_cm) : prev.height_cm,
         weight_kg: account.weight_kg !== undefined && account.weight_kg !== null ? Number(account.weight_kg) : prev.weight_kg,
@@ -152,9 +154,9 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
 
       if (homeData || profileRes || statsRes || workloadRes || teamRes) {
         const raw = {
+          ...(statsRes || {}),
           ...(profileRes || {}),
           ...(homeData || {}),
-          ...(statsRes || {}),
           stats: {
             ...(homeData?.stats || {}),
             ...(profileRes?.stats || {}),
@@ -211,13 +213,60 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
 
         const weeklyLogsGrouped = Array.from(groupedByDateMap.values()).slice(0, 7);
 
+        const acwrRaw = Number(
+          rawWorkload.acwr_ratio ??
+          rawWorkload.calculated_acwr ??
+          rawWorkload.acwr ??
+          0
+        );
+        const acute7 = Number(
+          rawWorkload.acute_load_7d ??
+          rawWorkload.current_7day_acute_load ??
+          rawWorkload.acute_load ??
+          rawWorkload.acute_load_7day_avg ??
+          0
+        );
+        const chronic28 = Number(
+          rawWorkload.chronic_load_28d ??
+          rawWorkload.current_28day_chronic_load ??
+          rawWorkload.chronic_load ??
+          rawWorkload.chronic_load_28day_avg ??
+          0
+        );
+        const computedAcwr = acwrRaw > 0
+          ? acwrRaw
+          : (chronic28 > 0 && acute7 > 0 ? Number((acute7 / chronic28).toFixed(2)) : 0);
+
         const workloadAnalyticsObj = {
-          acute_load_7day_avg: rawWorkload.acute_load_7d || rawWorkload.acute_load || rawWorkload.acute_load_7day_avg || 0,
-          chronic_load_28day_avg: rawWorkload.chronic_load_28d || rawWorkload.chronic_load || rawWorkload.chronic_load_28day_avg || 380,
+          ...rawWorkload,
+          acute_load_7day_avg: acute7,
+          chronic_load_28day_avg: chronic28,
+          current_7day_acute_load: acute7,
+          current_28day_chronic_load: chronic28,
+          calculated_acwr: computedAcwr,
+          acwr_ratio: computedAcwr,
+          workout_score: Number(rawWorkload.workout_score ?? rawWorkload.latest_daily_load ?? acute7 ?? 0),
+          fatigue_meter: Number(rawWorkload.fatigue_meter ?? computedAcwr ?? 0),
+          routine_score: Number(rawWorkload.routine_score ?? rawWorkload.monotony ?? 0),
+          body_stress_pts: Number(rawWorkload.body_stress_pts ?? rawWorkload.strain ?? 0),
+          target_7day_effort_pts: Number(rawWorkload.target_7day_effort_pts ?? rawWorkload.weekly_target ?? 0),
+          target_intensity: Number(rawWorkload.target_intensity ?? rawWorkload.target_srpe ?? 0),
           weekly_logs: weeklyLogsGrouped,
         };
 
-        const sportCategory = (raw.sport_category || raw.sport_type || raw.category || raw.sport || "BASKETBALL").toUpperCase();
+        const sportCategory = (
+          profileRes?.sport_type ||
+          profileRes?.category ||
+          homeData?.sport_type ||
+          homeData?.sport_category ||
+          homeData?.category ||
+          raw.sport_type ||
+          raw.category ||
+          raw.sport_category ||
+          raw.sport ||
+          account?.category ||
+          "BASKETBALL"
+        ).toUpperCase();
         const isSwim = sportCategory.includes("SWIM");
         const isTrack = sportCategory.includes("TRACK") || sportCategory.includes("FIELD");
 
@@ -449,6 +498,7 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
           gender: (raw.gender || raw.user?.gender || "").toUpperCase(),
           province: resolvedProvince,
           category: sportCategory as any,
+          sport_type: sportCategory,
           height_cm: Number(phys.height_cm ?? phys.height ?? raw.height_cm ?? raw.height ?? 0),
           weight_kg: Number(phys.weight_kg ?? phys.weight ?? raw.weight_kg ?? raw.weight ?? 0),
           wingspan_cm: Number(phys.wingspan_cm ?? phys.wingspan ?? raw.wingspan_cm ?? raw.wingspan ?? 0),
@@ -540,21 +590,16 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
                 homeRes?.last_5_games_scores,
                 homeRes?.five_game_trend,
                 statsRes?.last_5_games_scores,
-                raw.stats?.last_5_games_scores,
-                raw.scoring_trends_last_10,
-                raw.five_game_trend,
-                stats.last_games,
-                stats.recent_scores,
-                raw.averages?.last_5_games_scores,
+                statsRes?.recent_scores,
               ];
 
               for (const candidate of candidates) {
                 if (Array.isArray(candidate) && candidate.length > 0) {
                   const cleaned = candidate
                     .map(Number)
-                    .filter((s) => typeof s === "number" && !isNaN(s) && s > 0);
+                    .filter((s) => typeof s === "number" && !isNaN(s) && s >= 0);
                   if (cleaned.length > 0) {
-                    return cleaned.slice(-5);
+                    return cleaned.slice(-10);
                   }
                 }
               }
@@ -600,6 +645,24 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
             raw.match_progression ||
             undefined,
           auth_provider: raw.provider || raw.auth_provider || raw.user?.provider || "password",
+          sports: Array.isArray(homeData?.sports) && homeData.sports.length > 0
+            ? homeData.sports
+            : Array.isArray(profileRes?.sports) && profileRes.sports.length > 0
+              ? profileRes.sports
+              : Array.isArray(dData?.sports) && dData.sports.length > 0
+                ? dData.sports
+                : Array.isArray(uData?.sports) && uData.sports.length > 0
+                  ? uData.sports
+                  : Array.isArray(raw.sports) && raw.sports.length > 0
+                    ? raw.sports
+                    : undefined,
+          stats_by_sport:
+            homeData?.stats_by_sport ||
+            profileRes?.stats_by_sport ||
+            dData?.stats_by_sport ||
+            uData?.stats_by_sport ||
+            raw.stats_by_sport ||
+            undefined,
         };
         setProfile(mappedProfile);
       }
@@ -669,6 +732,9 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
         const teamName = n.metadata?.current_institution || n.metadata?.team_name || "Varsity Program";
         const sportName = (n.metadata?.sport_type || "Basketball").toUpperCase();
 
+        const rawTitleLower = String(n.title || "").toLowerCase();
+        const rawMsgLower = String(n.message || n.message_body || "").toLowerCase();
+        const isRosterUpdate = rawTitleLower.includes("roster") || rawMsgLower.includes("active roster") || rawMsgLower.includes("past teams");
         items.push({
           id: notifId,
           type: isRecruitment ? "RECRUITMENT_INQUIRY" : "ACTION_REQUIRED",
@@ -680,7 +746,7 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
           } : undefined,
           title: n.title || (isRecruitment ? `Recruitment Inquiry from Coach ${coachName}` : "Action Required"),
           message_body: n.message || n.message_body || (isRecruitment ? `Coach ${coachName} sent you a recruitment inquiry.` : ""),
-          action_label: isRecruitment ? "View Inquiry" : "Upload Now ->",
+          action_label: isRecruitment ? "View Inquiry" : isRosterUpdate ? "View Past Teams" : "Upload Now",
           inquiry_details: isRecruitment ? {
             inquiry_id: n.metadata?.scout_id || notifId,
             coach_id: n.metadata?.coach_id || n.sender_id || "",
@@ -760,60 +826,29 @@ function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
 
     const athleteUid = updatedProfile.athlete_id || (updatedProfile as any).user_id || account?.uid;
     const cleanId = athleteUid ? String(athleteUid).replace(/^ath_/, "") : "";
-    const canonicalId = athleteUid ? (String(athleteUid).startsWith("ath_") ? athleteUid : `ath_${cleanId}`) : "";
 
-    // Sync via AccountContext
-    updateAccount({
-      first_name: updatedProfile.first_name,
-      last_name: updatedProfile.last_name,
-      birthdate: updatedProfile.birthdate,
-      gender: updatedProfile.gender,
-      province: updatedProfile.province,
-      category: updatedProfile.category,
-      sport_type: updatedProfile.category,
-      height_cm: updatedProfile.height_cm,
-      weight_kg: updatedProfile.weight_kg,
-      wingspan_cm: updatedProfile.wingspan_cm,
-      vertical_cm: updatedProfile.vertical_cm,
-      avatar_url: updatedProfile.avatar_url,
-      eligible_documents: updatedProfile.eligible_documents,
-    }).catch(() => null);
+    // Update AccountContext locally without firing duplicate REST PATCHes or duplicate Firestore writes
+    updateAccount(
+      {
+        first_name: updatedProfile.first_name,
+        last_name: updatedProfile.last_name,
+        birthdate: updatedProfile.birthdate,
+        gender: updatedProfile.gender,
+        province: updatedProfile.province,
+        category: updatedProfile.category,
+        sport_type: updatedProfile.category,
+        height_cm: updatedProfile.height_cm,
+        weight_kg: updatedProfile.weight_kg,
+        wingspan_cm: updatedProfile.wingspan_cm,
+        vertical_cm: updatedProfile.vertical_cm,
+        avatar_url: updatedProfile.avatar_url,
+        eligible_documents: updatedProfile.eligible_documents,
+      },
+      { skipApiSync: true }
+    ).catch(() => null);
 
     if (cleanId) {
-      try {
-        directAthleteDocCache.delete(cleanId);
-        const payload = sanitizeFirestoreData({
-          first_name: updatedProfile.first_name,
-          last_name: updatedProfile.last_name,
-          birthdate: updatedProfile.birthdate,
-          gender: updatedProfile.gender,
-          province: updatedProfile.province,
-          category: updatedProfile.category,
-          height_cm: updatedProfile.height_cm,
-          weight_kg: updatedProfile.weight_kg,
-          wingspan_cm: updatedProfile.wingspan_cm,
-          avatar_url: updatedProfile.avatar_url,
-          eligible_documents: updatedProfile.eligible_documents,
-          updated_at: new Date().toISOString(),
-        });
-        const userPayload = sanitizeFirestoreData({
-          first_name: updatedProfile.first_name,
-          last_name: updatedProfile.last_name,
-          full_name: `${updatedProfile.first_name || ""} ${updatedProfile.last_name || ""}`.trim(),
-          birthdate: updatedProfile.birthdate,
-          gender: updatedProfile.gender,
-          province: updatedProfile.province,
-          sport_type: updatedProfile.category,
-          avatar_url: updatedProfile.avatar_url,
-          profile_image: updatedProfile.avatar_url,
-          updated_at: new Date().toISOString(),
-        });
-        setDoc(doc(db, "Athlete_Profiles", canonicalId), payload, { merge: true }).catch(() => null);
-        setDoc(doc(db, "Athlete_Profiles", cleanId), payload, { merge: true }).catch(() => null);
-        setDoc(doc(db, "Users", cleanId), userPayload, { merge: true }).catch(() => null);
-      } catch (err) {
-        console.warn("AthleteHomePage handleUpdateProfile setDoc error:", err);
-      }
+      directAthleteDocCache.delete(cleanId);
     }
   };
 

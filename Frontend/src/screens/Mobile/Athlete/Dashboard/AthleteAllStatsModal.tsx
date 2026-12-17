@@ -97,33 +97,66 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
     if (typeof avg?.efficiency_rating === "number" && avg.efficiency_rating > 0) {
       return avg.efficiency_rating.toFixed(1);
     }
+    if (typeof rawP?.calculated_player_efficiency === "number" && rawP.calculated_player_efficiency > 0) {
+      return rawP.calculated_player_efficiency.toFixed(1);
+    }
+    if (typeof rawP?.career_per === "number" && rawP.career_per > 0) {
+      return rawP.career_per.toFixed(1);
+    }
+    if (typeof advStats?.general?.consistency_pct === "number" && advStats.general.consistency_pct > 0 && (upperSport.includes("SWIM") || upperSport.includes("TRACK") || upperSport.includes("FIELD"))) {
+      return `${advStats.general.consistency_pct}%`;
+    }
     const pts = Number(avg?.ppg ?? avg?.points_per_game ?? displayStats?.ppg ?? 0);
     const reb = Number(avg?.rpg ?? avg?.rebounds_per_game ?? displayStats?.rpg ?? 0);
     const ast = Number(avg?.apg ?? avg?.assists_per_game ?? displayStats?.apg ?? 0);
     const stl = Number(avg?.spg ?? avg?.steals_per_game ?? displayStats?.spg ?? 0);
     const blk = Number(avg?.bpg ?? avg?.blocks_per_game ?? displayStats?.bpg ?? 0);
     const to = Number(avg?.tpg ?? avg?.turnovers_per_game ?? 0);
-    const fgPct = Number(avg?.fg_percentage ?? avg?.fg_pct ?? displayStats?.fg_pct ?? 50);
+    const fgPct = Number(avg?.fg_percentage ?? avg?.fg_pct ?? displayStats?.fg_pct ?? 0);
     const missedFgFactor = ((100 - fgPct) / 100) * (pts / 2);
     const calculated = pts + reb + ast + stl + blk - to - missedFgFactor;
     return Math.max(0, calculated).toFixed(1);
   };
 
-  // Workload analytics data
-  const workload = profile?.workload_analytics || {
-    target_7day_effort_pts: 450,
-    current_7day_acute_load: 420,
-    current_28day_chronic_load: 390,
-    calculated_acwr: 1.08,
-    workout_score: 88,
-    fatigue_meter: 42,
-    routine_score: 91,
-    body_stress_pts: 24,
-    target_intensity: 8,
-  };
-
-  const acwrVal = Number(workload.calculated_acwr || 1.05);
+  // Workload analytics data — use real stored values without fake hardcoded placeholders
+  const rawWl: any = profile?.workload_analytics || {};
+  const acuteLoad7d = Number(
+    rawWl.current_7day_acute_load ?? rawWl.acute_load_7day_avg ?? rawWl.acute_load_7d ?? rawWl.acute_load ?? 0
+  );
+  const chronicLoad28d = Number(
+    rawWl.current_28day_chronic_load ?? rawWl.chronic_load_28day_avg ?? rawWl.chronic_load_28d ?? rawWl.chronic_load ?? 0
+  );
+  const acwrVal = Number(
+    rawWl.calculated_acwr ?? rawWl.acwr_ratio ?? rawWl.acwr ?? (chronicLoad28d > 0 && acuteLoad7d > 0 ? Number((acuteLoad7d / chronicLoad28d).toFixed(2)) : 0)
+  );
+  const workoutScore = Number(rawWl.workout_score ?? rawWl.latest_daily_load ?? acuteLoad7d ?? 0);
+  const fatigueMeter = Number(rawWl.fatigue_meter ?? acwrVal ?? 0);
+  const routineScore = Number(rawWl.routine_score ?? rawWl.monotony ?? 0);
+  const bodyStressPts = Number(rawWl.body_stress_pts ?? rawWl.strain ?? 0);
+  const targetEffortPts = Number(rawWl.target_7day_effort_pts ?? rawWl.weekly_target ?? 0);
+  const targetIntensity = Number(rawWl.target_intensity ?? rawWl.target_srpe ?? 0);
   const isDangerZone = acwrVal > 1.5;
+
+  // Map match_progression into match entries so EventTimeHistorySection populates all timed meets immediately
+  const resolvedAthId = profile?.athlete_id || rawP?.user_id || rawP?.id || "";
+  const progressionMatches = React.useMemo(() => {
+    const progList: any[] = Array.isArray(profile?.match_progression) ? profile.match_progression : [];
+    return progList
+      .filter((m) => m && (m.raw_value || m.numeric_value))
+      .map((m, i) => ({
+        id: m.id || `prog_${i}`,
+        metric_id: m.id || `prog_${i}`,
+        athlete_id: resolvedAthId,
+        player_name: fullName,
+        meet_name: m.match_name || m.meet_name || (m.opponent && !/^Game\s+\d+$/i.test(m.opponent) ? m.opponent : `${m.eventType || m.event_type || upperSport} Meet`),
+        event_name: m.eventType || m.event_type || "",
+        event: m.eventType || m.event_type || "",
+        finish_time: m.raw_value && m.raw_value !== "-" ? String(m.raw_value) : (m.numeric_value ? `${m.numeric_value}s` : ""),
+        date: m.date || new Date().toISOString(),
+        rank: m.rank || m.place || 1,
+        is_official: true,
+      }));
+  }, [profile?.match_progression, resolvedAthId, fullName, upperSport]);
 
   // Safe helper for scores
   const recentScores: number[] = Array.isArray(layout?.scores) ? layout.scores : [];
@@ -183,21 +216,23 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
             if (isTrack) {
               return (
                 <EventTimeHistorySection
-                  athleteId={profile?.athlete_id || (profile as any)?.user_id || (profile as any)?.id || ""}
+                  athleteId={resolvedAthId}
                   athleteName={fullName}
                   sportCategory="TRACK AND FIELD"
                   profileAverages={displayAverages}
                   profileStats={displayStats}
+                  matches={progressionMatches}
                 />
               );
             } else if (isSwim) {
               return (
                 <EventTimeHistorySection
-                  athleteId={profile?.athlete_id || (profile as any)?.user_id || (profile as any)?.id || ""}
+                  athleteId={resolvedAthId}
                   athleteName={fullName}
                   sportCategory="SWIMMING"
                   profileAverages={displayAverages}
                   profileStats={displayStats}
+                  matches={progressionMatches}
                 />
               );
             }
@@ -366,14 +401,16 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
           {/* ─────────────────────────────────────────────────────────────
               2. SHOOTING / CONVERSION EFFICIENCY & SPLITS
           ───────────────────────────────────────────────────────────── */}
-          <View style={styles.sectionTitleRow}>
-            <View style={styles.sectionTitleLeft}>
-              <View style={styles.cyanAccentBar} />
-              <Text style={styles.sectionTitle}>
-                {layout?.efficiencySectionTitle || "SHOOTING & CONVERSION EFFICIENCY"}
-              </Text>
+          {!upperSport.includes("SWIM") && (
+            <View style={styles.sectionTitleRow}>
+              <View style={styles.sectionTitleLeft}>
+                <View style={styles.cyanAccentBar} />
+                <Text style={styles.sectionTitle}>
+                  {layout?.efficiencySectionTitle || "SHOOTING & CONVERSION EFFICIENCY"}
+                </Text>
+              </View>
             </View>
-          </View>
+          )}
 
           {(() => {
             const isBasket = upperSport.includes("BASKET") || upperSport.includes("HOOPS");
@@ -382,9 +419,9 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
             const isSwim = upperSport.includes("SWIM");
 
             if (isBasket) {
-              const fgPct = Number(displayAverages?.fg_percentage ?? displayStats?.field_goal_percentage ?? displayStats?.fg_pct ?? layout?.efficiency1?.value ?? 48);
-              const threePtPct = Number(displayAverages?.three_pt_percentage ?? displayStats?.three_pt_percentage ?? displayStats?.three_pct ?? 36);
-              const ftPct = Number(displayAverages?.ft_percentage ?? displayStats?.free_throw_percentage ?? displayStats?.ft_pct ?? layout?.efficiency2?.value ?? 78);
+              const fgPct = Number(displayAverages?.fg_percentage ?? displayStats?.field_goal_percentage ?? displayStats?.fg_pct ?? layout?.efficiency1?.value ?? 0);
+              const threePtPct = Number(displayAverages?.three_pt_percentage ?? displayStats?.three_pt_percentage ?? displayStats?.three_pct ?? 0);
+              const ftPct = Number(displayAverages?.ft_percentage ?? displayStats?.free_throw_percentage ?? displayStats?.ft_pct ?? layout?.efficiency2?.value ?? 0);
 
               return (
                 <>
@@ -433,9 +470,9 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
                 </>
               );
             } else if (isVolley) {
-              const spikeAcc = Number(displayAverages?.spike_accuracy ?? displayStats?.spike_accuracy ?? layout?.efficiency1?.value ?? 48);
-              const serveAcc = Number(displayAverages?.serve_accuracy ?? layout?.efficiency2?.value ?? 76);
-              const svcErr = Number(displayAverages?.service_errors ?? displayStats?.service_errors ?? 2);
+              const spikeAcc = Number(displayAverages?.spike_accuracy ?? displayStats?.spike_accuracy ?? layout?.efficiency1?.value ?? 0);
+              const serveAcc = Number(displayAverages?.serve_accuracy ?? layout?.efficiency2?.value ?? 0);
+              const svcErr = Number(displayAverages?.service_errors ?? displayStats?.service_errors ?? 0);
 
               return (
                 <>
@@ -752,15 +789,24 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
                     <Text style={styles.advStatLabel}>COACH RATING TREND</Text>
                     <Ionicons name="star-outline" size={14} color="#FBBF24" />
                   </View>
-                  <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
                     <Text style={[styles.advStatValueHero, { color: "#FBBF24" }]}>
                       {advStats.general.rating_score > 0
                         ? `${advStats.general.rating_score} / 10`
-                        : "8.8 / 10"}
+                        : "N/A"}
                     </Text>
-                    <Text style={{ color: "#10B981", fontSize: 13, fontWeight: "800" }}>
-                      ({advStats.general.coach_rating_trend})
-                    </Text>
+                    {(() => {
+                      const rawTrend = String(advStats.general.coach_rating_trend || "").trim();
+                      const matchTrend = rawTrend.match(/\(([^)]+)\)/);
+                      const cleanBadge = matchTrend
+                        ? matchTrend[1]
+                        : (rawTrend && !rawTrend.includes("/ 10") && rawTrend !== "No Rating" ? rawTrend : "");
+                      return cleanBadge ? (
+                        <Text style={{ color: "#10B981", fontSize: 13, fontWeight: "800" }}>
+                          ({cleanBadge})
+                        </Text>
+                      ) : null;
+                    })()}
                   </View>
                   <Text style={styles.advStatSubtext}>
                     Coach evaluation trend over past match sessions
@@ -784,15 +830,26 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
           </View>
 
           <View style={styles.advancedTile}>
-            <Text style={styles.advancedLabel}>TOTAL MATCH WINS</Text>
+            <Text style={styles.advancedLabel}>
+              {(upperSport.includes("SWIM") || upperSport.includes("TRACK") || upperSport.includes("FIELD"))
+                ? "TOTAL MEETS LOGGED"
+                : "TOTAL MATCH WINS"}
+            </Text>
             <Text style={styles.advancedValue}>
-              {displayAverages?.wins !== undefined && displayAverages?.wins !== null
-                ? String(displayAverages.wins)
-                : displayStats?.wins !== undefined && displayStats?.wins !== null
-                ? String(displayStats.wins)
-                : activePastTeam?.stats_summary?.wins !== undefined
-                ? String(activePastTeam.stats_summary.wins)
-                : "6"}
+              {(upperSport.includes("SWIM") || upperSport.includes("TRACK") || upperSport.includes("FIELD"))
+                ? String(
+                    progressionMatches.length ||
+                    displayAverages?.games_played ||
+                    displayStats?.games_played ||
+                    0
+                  )
+                : (displayAverages?.wins !== undefined && displayAverages?.wins !== null
+                    ? String(displayAverages.wins)
+                    : displayStats?.wins !== undefined && displayStats?.wins !== null
+                    ? String(displayStats.wins)
+                    : activePastTeam?.stats_summary?.wins !== undefined
+                    ? String(activePastTeam.stats_summary.wins)
+                    : "0")}
             </Text>
           </View>
 
@@ -850,13 +907,13 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
               <View style={styles.effortCard}>
                 <Text style={styles.effortLabel}>7-DAY ACUTE LOAD</Text>
                 <Text style={styles.effortValueCyan}>
-                  {workload.current_7day_acute_load || 420} Pts
+                  {acuteLoad7d} Pts
                 </Text>
               </View>
               <View style={styles.effortCard}>
                 <Text style={styles.effortLabel}>28-DAY BASELINE LOAD</Text>
                 <Text style={styles.effortValueWhite}>
-                  {workload.current_28day_chronic_load || 390} Pts
+                  {chronicLoad28d} Pts
                 </Text>
               </View>
             </View>
@@ -866,25 +923,25 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
               <View style={styles.workloadTile}>
                 <Text style={styles.avgLabel}>WORKOUT SCORE</Text>
                 <Text style={styles.avgValueSmall}>
-                  {workload.workout_score || 88} pts
+                  {workoutScore} pts
                 </Text>
               </View>
               <View style={styles.workloadTile}>
                 <Text style={styles.avgLabel}>FATIGUE METER</Text>
                 <Text style={styles.avgValueSmall}>
-                  {workload.fatigue_meter || 42}
+                  {fatigueMeter.toFixed(2)}
                 </Text>
               </View>
               <View style={styles.workloadTile}>
                 <Text style={styles.avgLabel}>ROUTINE SCORE</Text>
                 <Text style={styles.avgValueSmall}>
-                  {workload.routine_score || 91}
+                  {routineScore.toFixed(2)}
                 </Text>
               </View>
               <View style={styles.workloadTile}>
                 <Text style={styles.avgLabel}>BODY STRESS</Text>
                 <Text style={styles.avgValueSmall}>
-                  {workload.body_stress_pts || 24} pts
+                  {Math.round(bodyStressPts)} pts
                 </Text>
               </View>
             </View>
@@ -899,14 +956,14 @@ export const AthleteAllStatsModal: React.FC<AthleteAllStatsModalProps> = ({
                 <View style={styles.targetInfoItem}>
                   <Text style={styles.targetInfoLabel}>TARGET EFFORT</Text>
                   <Text style={styles.targetInfoValue}>
-                    {workload.target_7day_effort_pts || 450} Pts
+                    {targetEffortPts > 0 ? `${targetEffortPts} Pts` : "Not Set"}
                   </Text>
                 </View>
                 <View style={{ width: 1, backgroundColor: "rgba(255, 255, 255, 0.1)" }} />
                 <View style={styles.targetInfoItem}>
                   <Text style={styles.targetInfoLabel}>SESSION INTENSITY</Text>
                   <Text style={styles.targetInfoValue}>
-                    {workload.target_intensity || 8} / 10
+                    {targetIntensity > 0 ? `${targetIntensity} / 10` : "Not Set"}
                   </Text>
                 </View>
               </View>

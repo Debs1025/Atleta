@@ -148,7 +148,7 @@ export function formatCleanWingspan(athlete?: Partial<AthleteDiscoveryItem> | an
     athlete.physical_profile?.wingspan_cm;
 
   if (cmVal && !isNaN(Number(cmVal)) && Number(cmVal) > 0) {
-    return `${Math.round(Number(cmVal))} cm wingspan`;
+    return `${Math.round(Number(cmVal))} cm`;
   }
 
   // 2. Parse raw string (strip any "wing-" or "wingspan-" prefix)
@@ -165,7 +165,7 @@ export function formatCleanWingspan(athlete?: Partial<AthleteDiscoveryItem> | an
   // Already metric? (e.g., "190 cm" or "190 cm wingspan")
   const cmMatch = rawStr.match(/^(\d+(\.\d+)?)\s*cm/i);
   if (cmMatch) {
-    return `${Math.round(parseFloat(cmMatch[1]))} cm wingspan`;
+    return `${Math.round(parseFloat(cmMatch[1]))} cm`;
   }
 
   // Feet & Inches (e.g., 6'5", 6'5)
@@ -176,23 +176,23 @@ export function formatCleanWingspan(athlete?: Partial<AthleteDiscoveryItem> | an
     const totalInches = feet * 12 + inches;
     if (totalInches > 0) {
       const calculatedCm = Math.round(totalInches * 2.54);
-      return `${calculatedCm} cm wingspan`;
+      return `${calculatedCm} cm`;
     }
   }
 
   const pureNum = parseFloat(rawStr.replace(/[^0-9.]/g, ''));
   if (!isNaN(pureNum) && pureNum > 0) {
     if (pureNum >= 100) {
-      return `${Math.round(pureNum)} cm wingspan`;
+      return `${Math.round(pureNum)} cm`;
     }
-    return `${Math.round(pureNum * 2.54)} cm wingspan`;
+    return `${Math.round(pureNum * 2.54)} cm`;
   }
 
   return rawStr;
 }
 
 /**
- * Cleanly formats vertical leap (e.g., "76 cm vert").
+ * Cleanly formats vertical leap (e.g., "76 cm").
  */
 export function formatCleanVertical(athlete?: Partial<AthleteDiscoveryItem> | any): string {
   if (!athlete) return '-';
@@ -206,7 +206,7 @@ export function formatCleanVertical(athlete?: Partial<AthleteDiscoveryItem> | an
     athlete.physical_attributes?.vertical_cm;
 
   if (cmVal && !isNaN(Number(cmVal)) && Number(cmVal) > 0) {
-    return `${Math.round(Number(cmVal))} cm vert`;
+    return `${Math.round(Number(cmVal))} cm`;
   }
 
   // 2. Parse raw string (strip any "vert-" or "vertical-" prefix)
@@ -218,11 +218,12 @@ export function formatCleanVertical(athlete?: Partial<AthleteDiscoveryItem> | an
     ''
   );
 
-  if (!rawStr || rawStr === '-') return '-';
+  if (!rawStr || rawStr === '-' || rawStr === '0' || rawStr === '0"') return '-';
 
   const cmMatch = rawStr.match(/^(\d+(\.\d+)?)\s*cm/i);
   if (cmMatch) {
-    return `${Math.round(parseFloat(cmMatch[1]))} cm vert`;
+    const val = Math.round(parseFloat(cmMatch[1]));
+    return val > 0 ? `${val} cm` : '-';
   }
 
   const inMatch = rawStr.match(/(\d+(\.\d+)?)/);
@@ -230,11 +231,12 @@ export function formatCleanVertical(athlete?: Partial<AthleteDiscoveryItem> | an
     const inches = parseFloat(inMatch[1]);
     if (inches > 0) {
       const calculatedCm = Math.round(inches * 2.54);
-      return `${calculatedCm} cm vert`;
+      return `${calculatedCm} cm`;
     }
+    return '-';
   }
 
-  return rawStr;
+  return '-';
 }
 
 /**

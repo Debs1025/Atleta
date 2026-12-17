@@ -11,6 +11,9 @@ import {
   DEFAULT_ADVANCED_FILTERS,
   matchesAthleteFilters,
   getDefaultMetricForSport,
+  athleteHasSport,
+  resolveAthleteForSport,
+  normalizeSportKey,
 } from './discoveryTypes';
 import { extractVerticalLeapInches } from './playerBadgeEngine';
 import { calculatePlayerRating } from '../Performance/performanceUtils';
@@ -18,7 +21,7 @@ import { requestAuthenticatedJson, clearAuthMicroCache } from '../../Authenticat
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getMatchesOfflineFirst } from '../../../../services/firebaseClient';
 
-const DISCOVERY_CACHE_KEY = 'atleta_discovery_snapshot_cache_v3';
+const DISCOVERY_CACHE_KEY = 'atleta_discovery_snapshot_cache_v6';
 const DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL for discovery dataset (Stale-While-Revalidate)
 
 export interface DiscoveryCacheState {
@@ -111,8 +114,16 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (advancedFilters.minPpg > 0) count++;
     if (advancedFilters.minPer > 0) count++;
     if (advancedFilters.minEff > 0) count++;
+    if (advancedFilters.statThresholds) {
+      for (const val of Object.values(advancedFilters.statThresholds)) {
+        if (String(val || '').trim().length > 0) count++;
+      }
+    }
     if (advancedFilters.heightRange !== 'ALL') count++;
     if (advancedFilters.weightRange !== 'ALL') count++;
+    if ((advancedFilters.minHeightCm || '').trim() || (advancedFilters.maxHeightCm || '').trim()) count++;
+    if ((advancedFilters.minWeightKg || '').trim() || (advancedFilters.maxWeightKg || '').trim()) count++;
+    if ((advancedFilters.minVerticalCm || '').trim()) count++;
     if (advancedFilters.jerseyNumber && advancedFilters.jerseyNumber.trim()) count++;
     const defaultSort = getDefaultMetricForSport(activeSportFilter);
     if (advancedFilters.sortBy && advancedFilters.sortBy !== defaultSort) count++;
@@ -164,7 +175,7 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               parsed.lastSyncTimestamp = newSyncTime;
               parsed.lastFetched = Date.now();
               AsyncStorage.setItem(DISCOVERY_CACHE_KEY, JSON.stringify(parsed)).catch(() => null);
-            } catch (_) {}
+            } catch (_) { }
           }
         }).catch(() => null);
         return;
@@ -219,17 +230,17 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   height_cm: r.height_cm ? Number(r.height_cm) : undefined,
                   weight_kg: r.weight_kg ? Number(r.weight_kg) : undefined,
                   wingspan_cm: r.wingspan_cm ? Number(r.wingspan_cm) : undefined,
-                  vertical_leap_in: r.vertical_leap_in || (r.vertical_jump_in ? `${r.vertical_jump_in}"` : "30\""),
-                  vertical_leap_cm: r.vertical_leap_cm || (r.vertical_jump_cm ? Number(r.vertical_jump_cm) : 76),
+                  vertical_leap_in: r.vertical_leap_in || (r.vertical_jump_in ? `${r.vertical_jump_in}"` : "-"),
+                  vertical_leap_cm: r.vertical_leap_cm || (r.vertical_jump_cm ? Number(r.vertical_jump_cm) : 0),
                 },
                 vertical_leap: extractVerticalLeapInches(r),
                 stats: r.stats || { ppg: 0, rpg: 0, ast: 0, fg_pct: 0 },
-                calculated_per: r.per || 25,
-                efficiency_pct: r.efficiency_pct || 75,
+                calculated_per: Number(r.per || 0),
+                efficiency_pct: Number(r.efficiency_pct || 0),
                 contact_info: {
-                  email: r.email || 'athlete@atleta.ph',
+                  email: r.email || '',
                   facebook: r.facebook || '',
-                  phone: r.contact_number || '+63 900 000 0000',
+                  phone: r.contact_number || '',
                 },
                 jersey_number: r.jersey_number ? String(r.jersey_number) : '',
                 team_id: tId,
@@ -400,7 +411,7 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             a.apg ??
             0
           );
-          const fgPct = Number(
+          const rawFgPct = Number(
             mergedStats.fg_pct ??
             mergedStats.fg_percentage ??
             a.averages?.fg_percentage ??
@@ -408,6 +419,9 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             a.fg_pct ??
             0
           );
+          const fgm = Number(mergedStats.fg_made ?? mergedStats.fgm ?? a.stats?.fg_made ?? a.stats?.fgm ?? 0);
+          const fga = Number(mergedStats.fg_attempted ?? mergedStats.fga ?? a.stats?.fg_attempted ?? a.stats?.fga ?? 0);
+          const fgPct = rawFgPct > 0 ? Math.round(rawFgPct) : (fga > 0 ? Math.round((fgm / fga) * 100) : 0);
           const per = Number(
             a.averages?.per_score ??
             a.stats?.per ??
@@ -425,43 +439,187 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const rawSport = (a.sport_type || a.sport_category || a.category || 'BASKETBALL').toUpperCase().trim();
           const sportCategory: SportCategoryFilter =
             rawSport.includes('SWIM') ? 'SWIMMING' : (rawSport.includes('TRACK') || rawSport.includes('FIELD')) ? 'TRACK AND FIELD' : rawSport;
+          const isVolley = sportCategory.includes('VOLLEY') || sportCategory.includes('VBALL');
+          const isSwim = sportCategory.includes('SWIM');
+          const isTrack = sportCategory.includes('TRACK') || sportCategory.includes('FIELD');
+
+          const bpgVal = Number(a.averages?.bpg ?? a.stats?.bpg ?? mergedStats.bpg ?? 0);
+          const spgVal = Number(a.averages?.spg ?? a.stats?.spg ?? mergedStats.spg ?? 0);
+          const gamesPlayed = Number(a.stats?.games_played ?? a.averages?.games_played ?? 0);
+
+          const times50mFree =
+            a.stats?.times_50m_free ||
+            a.stats?.pb_50m_free ||
+            a.averages?.pb_50m_free ||
+            a.stats?.pb_50m ||
+            a.averages?.pb_50m ||
+            undefined;
+          const times100m = isSwim
+            ? (a.stats?.times_100m || a.stats?.pb_100m_free || a.averages?.pb_100m_free || a.stats?.pb_100m || a.averages?.pb_100m || undefined)
+            : (a.stats?.times_100m || a.stats?.pb_100m || a.averages?.pb_100m || a.stats?.pb_100m_free || a.averages?.pb_100m_free || undefined);
+          const times200m =
+            a.stats?.times_200m ||
+            a.stats?.pb_200m ||
+            a.averages?.pb_200m ||
+            a.stats?.pb_200m_free ||
+            a.averages?.pb_200m_free ||
+            undefined;
+          const times400m =
+            a.stats?.times_400m ||
+            a.stats?.pb_400m ||
+            a.averages?.pb_400m ||
+            a.stats?.pb_400m_free ||
+            a.averages?.pb_400m_free ||
+            undefined;
+
+          const vKills = isVolley
+            ? Number(a.stats?.kills ?? a.stats?.spike_kills ?? a.averages?.kills ?? a.averages?.spike_kills ?? ppg)
+            : (a.stats?.kills ?? a.stats?.spike_kills ?? a.averages?.kills ?? a.averages?.spike_kills);
+          const vBlocks = isVolley
+            ? Number(a.stats?.blocks ?? a.stats?.block_points ?? a.averages?.blocks ?? a.averages?.block_points ?? bpgVal)
+            : (a.stats?.blocks ?? a.stats?.block_points ?? a.averages?.blocks ?? a.averages?.block_points);
+          const vAces = isVolley
+            ? Number(a.stats?.aces ?? a.stats?.service_aces ?? a.averages?.aces ?? a.averages?.service_aces ?? ast)
+            : (a.stats?.service_aces ?? a.averages?.service_aces);
+          const vDigs = isVolley
+            ? Number(a.stats?.digs ?? a.averages?.digs ?? rpg)
+            : (a.stats?.digs ?? a.averages?.digs);
+          const vAssists = isVolley
+            ? Number(a.stats?.assists ?? a.averages?.assists ?? spgVal)
+            : (a.stats?.assists ?? a.averages?.assists);
+
+          const normalizedAverages: Record<string, any> = {
+            ...(a.averages || {}),
+            ppg,
+            rpg,
+            apg: ast,
+            bpg: bpgVal,
+            spg: spgVal,
+            fg_percentage: fgPct,
+            games_played: gamesPlayed,
+            ...(times50mFree ? { pb_50m_free: times50mFree } : {}),
+            ...(isSwim && times100m ? { pb_100m_free: times100m } : {}),
+            ...(isTrack && times100m ? { pb_100m: times100m } : {}),
+            ...(times200m ? { pb_200m: times200m } : {}),
+            ...(times400m ? { pb_400m: times400m } : {}),
+            ...(isVolley
+              ? {
+                kills: vKills,
+                spike_kills: vKills,
+                blocks: vBlocks,
+                block_points: vBlocks,
+                aces: vAces,
+                service_aces: vAces,
+                digs: vDigs,
+                assists: vAssists,
+              }
+              : {}),
+          };
+
+          const normalizedStats: AthleteDiscoveryItem['stats'] = {
+            ...(a.stats || {}),
+            ppg,
+            rpg,
+            ast,
+            fg_pct: fgPct,
+            games_played: gamesPlayed,
+            times_50m_free: times50mFree,
+            times_100m: times100m,
+            times_200m: times200m,
+            times_400m: times400m,
+            pb_50m_free: times50mFree,
+            pb_100m_free: isSwim ? times100m : a.stats?.pb_100m_free,
+            pb_100m: isTrack ? times100m : a.stats?.pb_100m,
+            pb_200m: times200m,
+            pb_400m: times400m,
+            kills: vKills,
+            spike_kills: vKills,
+            blocks: vBlocks,
+            block_points: vBlocks,
+            service_aces: vAces,
+            digs: vDigs,
+            assists: vAssists,
+            aces: isVolley ? vAces : (a.stats?.aces ?? a.averages?.aces),
+            dinks: a.stats?.dinks ?? a.averages?.dinks,
+            points_scored: a.stats?.points_scored ?? a.averages?.points_scored,
+          };
 
           const athRating = calculatePlayerRating({
             ...a,
             sport_category: sportCategory,
-            averages: {
-              ...(a.averages || {}),
-              ppg, rpg, apg: ast, fg_percentage: fgPct, games_played: a.stats?.games_played ?? a.averages?.games_played ?? 0
-            },
-            stats: {
-              ...(a.stats || {}),
-              ppg, rpg, ast, fg_pct: fgPct, games_played: a.stats?.games_played ?? a.averages?.games_played ?? 0
-            }
+            averages: normalizedAverages,
+            stats: normalizedStats,
           }) || calculatePlayerRating(a) || Number(a.rating_score || a.rating || 0);
+
+          // Collect all sports this athlete participates in (supports multi-sport athletes)
+          const collectedSports = new Set<string>([normalizeSportKey(sportCategory)]);
+          const rawSportsList = [
+            ...(Array.isArray(a.sports) ? a.sports : []),
+            ...(Array.isArray(a.secondary_sports) ? a.secondary_sports : []),
+            ...(a.secondary_sport ? [a.secondary_sport] : []),
+            ...(a.stats_by_sport && typeof a.stats_by_sport === 'object' ? Object.keys(a.stats_by_sport) : []),
+          ];
+          rawSportsList.forEach((sp: any) => {
+            const norm = normalizeSportKey(String(sp || ''));
+            if (norm) collectedSports.add(norm);
+          });
+
+          const incomingStatsBySport: Record<string, any> = {
+            ...(a.stats_by_sport && typeof a.stats_by_sport === 'object' ? a.stats_by_sport : {}),
+            [normalizeSportKey(sportCategory)]: {
+              stats: normalizedStats,
+              averages: normalizedAverages,
+              position_tag: a.position || (a.sport_type ? a.sport_type : 'Player'),
+              calculated_per: per,
+              efficiency_pct: eff,
+            },
+          };
 
           // Check if this player is already registered or used again
           const existing = (nameKey && athleteByName.get(nameKey)) || (normalizedId && athleteById.get(normalizedId));
 
           if (existing) {
+            const mergedSports = new Set<string>([
+              ...(existing.sports || [normalizeSportKey(existing.sport_category)]),
+              ...Array.from(collectedSports),
+            ]);
+            existing.sports = Array.from(mergedSports);
+            existing.stats_by_sport = {
+              ...(existing.stats_by_sport || {}),
+              ...incomingStatsBySport,
+            };
             if (athRating > 0) existing.rating_score = athRating;
             // Player is used again: update stats, efficiency, and affiliation
-            if (ppg > 0 || rpg > 0 || ast > 0 || fgPct > 0) {
-              existing.stats = {
-                ...existing.stats,
-                ppg: Math.max(existing.stats.ppg || 0, ppg),
-                rpg: Math.max(existing.stats.rpg || 0, rpg),
-                ast: Math.max(existing.stats.ast || 0, ast),
-                fg_pct: Math.max(existing.stats.fg_pct || 0, fgPct),
-                times_50m_free: a.stats?.times_50m_free || existing.stats.times_50m_free,
-                times_100m: a.stats?.times_100m || existing.stats.times_100m,
-                times_200m: a.stats?.times_200m || existing.stats.times_200m,
-                times_400m: a.stats?.times_400m || existing.stats.times_400m,
-                spike_kills: a.stats?.spike_kills ?? existing.stats.spike_kills,
-                block_points: a.stats?.block_points ?? existing.stats.block_points,
-                service_aces: a.stats?.service_aces ?? existing.stats.service_aces,
-                points_scored: a.stats?.points_scored ?? existing.stats.points_scored,
-              };
-            }
+            existing.stats = {
+              ...existing.stats,
+              ppg: Math.max(existing.stats.ppg || 0, ppg),
+              rpg: Math.max(existing.stats.rpg || 0, rpg),
+              ast: Math.max(existing.stats.ast || 0, ast),
+              fg_pct: Math.max(existing.stats.fg_pct || 0, fgPct),
+              games_played: Math.max(existing.stats.games_played || 0, gamesPlayed),
+              times_50m_free: times50mFree || existing.stats.times_50m_free,
+              times_100m: times100m || existing.stats.times_100m,
+              times_200m: times200m || existing.stats.times_200m,
+              times_400m: times400m || existing.stats.times_400m,
+              pb_50m_free: times50mFree || existing.stats.pb_50m_free,
+              pb_100m_free: (isSwim ? times100m : a.stats?.pb_100m_free) || existing.stats.pb_100m_free,
+              pb_100m: (isTrack ? times100m : a.stats?.pb_100m) || existing.stats.pb_100m,
+              pb_200m: times200m || existing.stats.pb_200m,
+              pb_400m: times400m || existing.stats.pb_400m,
+              kills: vKills ?? existing.stats.kills,
+              spike_kills: vKills ?? existing.stats.spike_kills,
+              blocks: vBlocks ?? existing.stats.blocks,
+              block_points: vBlocks ?? existing.stats.block_points,
+              service_aces: vAces ?? existing.stats.service_aces,
+              aces: (isVolley ? vAces : (a.stats?.aces ?? a.averages?.aces)) ?? existing.stats.aces,
+              digs: vDigs ?? existing.stats.digs,
+              assists: vAssists ?? existing.stats.assists,
+              points_scored: a.stats?.points_scored ?? existing.stats.points_scored,
+            };
+            existing.averages = {
+              ...(existing.averages || {}),
+              ...normalizedAverages,
+            };
             if (per > 0) existing.calculated_per = Math.max(existing.calculated_per, per);
             if (eff > 0) existing.efficiency_pct = Math.max(existing.efficiency_pct, eff);
 
@@ -501,6 +659,14 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
           const positionTag = a.position || (a.sport_type ? a.sport_type : 'Player');
 
+          const cmToFtIn = (cm: number): string => {
+            const totalIn = Math.round(cm / 2.54);
+            return `${Math.floor(totalIn / 12)}'${totalIn % 12}"`;
+          };
+          const resolvedEff = eff > 0
+            ? eff
+            : ((isSwim || isTrack) && athRating > 0 ? athRating : eff);
+
           const newAthleteItem: AthleteDiscoveryItem = {
             athlete_id: rawId,
             full_name: fullName,
@@ -508,38 +674,26 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             recruitment_status: hasCoach ? (a.recruitment_status || 'Rostered') : (a.recruitment_status || 'Available'),
             position_tag: positionTag,
             sport_category: sportCategory,
+            sports: Array.from(collectedSports),
+            stats_by_sport: incomingStatsBySport,
             rating_score: athRating,
             biometrics: {
-              height_ft: a.biometrics?.height_ft || (heightCm ? `${Math.floor(heightCm / 30.48)}'${Math.round((heightCm % 30.48) / 2.54)}"` : '-'),
+              height_ft: a.biometrics?.height_ft || (heightCm ? cmToFtIn(Number(heightCm)) : '-'),
               weight_lbs: a.biometrics?.weight_lbs || (weightKg ? `${Math.round(weightKg * 2.20462)} lbs` : '-'),
-              wingspan_ft: a.biometrics?.wingspan_ft || (wingspanCm ? `${Math.floor(wingspanCm / 30.48)}'${Math.round((wingspanCm % 30.48) / 2.54)}"` : '-'),
+              wingspan_ft: a.biometrics?.wingspan_ft || (wingspanCm ? cmToFtIn(Number(wingspanCm)) : '-'),
               height_cm: heightCm ? Number(heightCm) : undefined,
               weight_kg: weightKg ? Number(weightKg) : undefined,
               wingspan_cm: wingspanCm ? Number(wingspanCm) : undefined,
-              vertical_leap_in: a.biometrics?.vertical_leap_in || `${verticalInches}"`,
-              vertical_leap_cm: verticalCm || Math.round(verticalInches * 2.54),
+              vertical_leap_in: a.biometrics?.vertical_leap_in || (verticalInches > 0 ? `${verticalInches}"` : '-'),
+              vertical_leap_cm: verticalCm || (verticalInches > 0 ? Math.round(verticalInches * 2.54) : 0),
             },
             vertical_leap: verticalInches,
             vertical_leap_in: verticalInches,
-            vertical_leap_cm: verticalCm || Math.round(verticalInches * 2.54),
-            stats: {
-              ppg,
-              rpg,
-              ast,
-              fg_pct: fgPct,
-              times_50m_free: a.stats?.times_50m_free,
-              times_100m: a.stats?.times_100m,
-              times_200m: a.stats?.times_200m,
-              times_400m: a.stats?.times_400m,
-              spike_kills: a.stats?.spike_kills ?? a.averages?.spike_kills,
-              block_points: a.stats?.block_points ?? a.averages?.block_points,
-              service_aces: a.stats?.service_aces ?? a.averages?.service_aces,
-              aces: a.stats?.aces ?? a.averages?.aces,
-              dinks: a.stats?.dinks ?? a.averages?.dinks,
-              points_scored: a.stats?.points_scored ?? a.averages?.points_scored,
-            },
+            vertical_leap_cm: verticalCm || (verticalInches > 0 ? Math.round(verticalInches * 2.54) : 0),
+            stats: normalizedStats,
+            averages: normalizedAverages,
             calculated_per: per,
-            efficiency_pct: eff,
+            efficiency_pct: resolvedEff,
             avatar_url: a.avatar_url || a.profile_image || a.profile_picture || a.photo_url || a.avatar || '',
             contact_info: {
               email: a.email || a.contact_email || 'N/A',
@@ -721,16 +875,24 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const homeScoreMatch = (m.notes || '').match(/\((\d+)\s*-\s*(\d+)\)/);
           const hScore = m.home_score !== undefined ? Number(m.home_score) : (homeScoreMatch ? parseInt(homeScoreMatch[1], 10) : 0);
           const aScore = m.away_score !== undefined ? Number(m.away_score) : (homeScoreMatch ? parseInt(homeScoreMatch[2], 10) : 0);
+          const sportUpper = String(m.sport_type || 'BASKETBALL').toUpperCase();
+          const isIndividualSport = sportUpper.includes('SWIM') || sportUpper.includes('TRACK') || sportUpper.includes('FIELD');
           const team1 = m.home_team_name || m.home_team || 'Team A';
-          const team2 = m.away_team_name || m.away_team || m.opponent_team_name || 'Team B';
+          const rawTeam2 = (m.away_team_name || m.away_team || m.opponent_team_name || '').trim();
+          const hasValidTeam2 = Boolean(rawTeam2 && rawTeam2.toLowerCase() !== 'opponent' && rawTeam2.toLowerCase() !== 'team b');
+          const team2 = hasValidTeam2 ? rawTeam2 : (isIndividualSport ? '' : 'Opponent');
           const rawD = m.match_date || m.date_time || m.created_at;
           const d = rawD ? new Date(rawD) : null;
           const dateStr = d && !isNaN(d.getTime()) ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : String(rawD || 'Recent');
+          const eventSub = m.event_name || m.event || m.discipline || (isIndividualSport ? 'Official Meet Results' : '');
+          const matchHeadline = isIndividualSport || !hasValidTeam2
+            ? `${team1}${eventSub && !team1.toLowerCase().includes(String(eventSub).toLowerCase()) ? ` • ${eventSub}` : ''}`
+            : `${team1} vs ${team2}`;
 
           const matchItem: DiscoveryMatchItem = {
             match_id: m.match_id || m.id || `match_${Date.now()}`,
-            sport_category: (m.sport_type || 'BASKETBALL').toUpperCase() as SportCategoryFilter,
-            headline: `${team1} vs ${team2}`,
+            sport_category: (sportUpper.includes('SWIM') ? 'SWIMMING' : (sportUpper.includes('TRACK') || sportUpper.includes('FIELD')) ? 'TRACK AND FIELD' : sportUpper) as SportCategoryFilter,
+            headline: matchHeadline,
             time_venue: `${dateStr} • ${m.location || 'Sports Arena'}`,
             team1_name: team1,
             team2_name: team2,
@@ -738,16 +900,30 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             team2_score: aScore,
             status: m.game_result ? `FINAL (${m.game_result})` : 'FINAL',
             player_stats: Array.isArray(m.player_stats)
-              ? m.player_stats.map((ps: any) => ({
-                player: ps.name || ps.player_name || ps.full_name || 'Player',
-                role_team: `${ps.position || 'Player'} • ${team1}`,
-                pts: Number(ps.pts || 0),
-                reb: Number(ps.reb || 0),
-                ast: Number(ps.ast || 0),
-                fg_pct: Number(ps.fg_pct ? parseInt(String(ps.fg_pct), 10) : 0),
-              }))
+              ? m.player_stats.map((ps: any) => {
+                const rawTime = ps.final_time || ps.time || ps.swim_time || ps.sprint_time || ps.score_display || ps.result || ps.mark || '';
+                const evtText = String(ps.event || ps.event_name || m.game_name || m.event_name || '').toLowerCase();
+                return {
+                  player: ps.name || ps.player_name || ps.full_name || 'Player',
+                  role_team: `${ps.event || ps.position || 'Athlete'} • ${team1}`,
+                  pts: Number(ps.pts || 0),
+                  reb: Number(ps.reb || 0),
+                  ast: Number(ps.ast || 0),
+                  fg_pct: Number(ps.fg_pct ? parseInt(String(ps.fg_pct), 10) : 0),
+                  kills: Number(ps.kills ?? ps.spike_kills ?? 0),
+                  blocks: Number(ps.blocks ?? ps.block_points ?? 0),
+                  aces: Number(ps.aces ?? ps.service_aces ?? 0),
+                  digs: Number(ps.digs ?? 0),
+                  time_50m: ps.time_50m || ps.pb_50m_free || (evtText.includes('50m') && rawTime ? String(rawTime) : undefined),
+                  time_100m: ps.time_100m || ps.pb_100m_free || ps.pb_100m || (evtText.includes('100m') && rawTime ? String(rawTime) : undefined),
+                  time_200m: ps.time_200m || ps.pb_200m || (evtText.includes('200m') && rawTime ? String(rawTime) : undefined),
+                  time_400m: ps.time_400m || ps.pb_400m || (evtText.includes('400m') && rawTime ? String(rawTime) : undefined),
+                  final_time: rawTime ? String(rawTime) : undefined,
+                  rank: ps.rank ?? ps.placement ?? undefined,
+                };
+              })
               : [],
-            dynamics_data: [hScore, aScore],
+            dynamics_data: isIndividualSport ? [] : (hScore > 0 || aScore > 0 ? [hScore, aScore] : []),
           };
 
           return {
@@ -833,7 +1009,7 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               lastSyncTimestamp: cached.lastSyncTimestamp || 0,
             };
           }
-        } catch (_) {}
+        } catch (_) { }
       })
       .catch(() => null);
 
@@ -894,6 +1070,7 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   // Advanced & Search filtering for discovery prospect feed
+  // Advanced & Search filtering for discovery prospect feed (supports multi-sport athletes)
   const filteredAthletes = useMemo(() => {
     return athletes.filter((athlete) => {
       if (athlete.sport_category !== activeSportFilter) {
@@ -901,11 +1078,15 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       return matchesAthleteFilters(athlete, advancedFilters, searchQuery);
     });
+    return athletes
+      .filter((athlete) => athleteHasSport(athlete, activeSportFilter))
+      .map((athlete) => resolveAthleteForSport(athlete, activeSportFilter))
+      .filter((athlete) => matchesAthleteFilters(athlete, advancedFilters, searchQuery));
   }, [athletes, activeSportFilter, searchQuery, advancedFilters]);
 
   const filteredTeams = useMemo(() => {
     return teams.filter((t) => {
-      if (t.sport_category !== activeSportFilter) return false;
+      if (activeSportFilter !== 'ALL' && t.sport_category !== activeSportFilter) return false;
       const q = searchQuery.trim().toLowerCase();
       if (!q) return true;
 
@@ -925,7 +1106,7 @@ export const DiscoveryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       .map((evt) => ({
         ...evt,
         matches: evt.matches.filter((m) => {
-          if (m.sport_category !== activeSportFilter) return false;
+          if (activeSportFilter !== 'ALL' && m.sport_category !== activeSportFilter) return false;
           const q = searchQuery.trim().toLowerCase();
           if (!q) return true;
 

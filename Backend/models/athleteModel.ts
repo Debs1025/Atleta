@@ -106,6 +106,8 @@ export interface AthleteFullProfile {
   province?: string;
   eligible_documents?: any[];
   sport_type: string;
+  sports?: string[];
+  stats_by_sport?: Record<string, any>;
   physical_attributes: PhysicalAttributes;
   height_cm?: number | null;
   weight_kg?: number | null;
@@ -165,6 +167,11 @@ export interface PastTeamStatsSummary {
   best_time?: string | number;
   top_sprint_time?: string | number;
   events_participated?: number;
+  podiums?: number;
+  total_kills?: number;
+  total_digs?: number;
+  total_blocks_logged?: number;
+  total_aces?: number;
 }
 
 export interface BasketballAdvancedStats {
@@ -202,6 +209,8 @@ export interface PastTeamAffiliation {
   team_id: string;
   team_name: string;
   sport_type: string;
+  sports?: string[];
+  stats_by_sport?: Record<string, any>;
   division?: string;
   logo_url?: string;
   coach_name?: string;

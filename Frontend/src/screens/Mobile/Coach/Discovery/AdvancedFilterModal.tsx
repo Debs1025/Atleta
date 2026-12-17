@@ -20,6 +20,9 @@ import {
   SPORT_METRICS,
   RankingSortMetric,
   getDefaultMetricForSport,
+  getStatFiltersForSport,
+  athleteHasSport,
+  resolveAthleteForSport,
 } from './discoveryTypes';
 
 interface AdvancedFilterModalProps {
@@ -94,45 +97,11 @@ const POSITION_OPTIONS: Record<SportCategoryFilter, { label: string; value: stri
   ],
 };
 
-const PPG_OPTIONS = [
-  { label: 'Any', value: 0 },
-  { label: '10+ PPG', value: 10 },
-  { label: '15+ PPG', value: 15 },
-  { label: '20+ PPG', value: 20 },
-  { label: '25+ PPG', value: 25 },
-];
-
-const PER_OPTIONS = [
-  { label: 'Any', value: 0 },
-  { label: '15+ PER', value: 15 },
-  { label: '20+ PER', value: 20 },
-  { label: '25+ PER', value: 25 },
-  { label: '30+ PER', value: 30 },
-];
-
-const EFF_OPTIONS = [
-  { label: 'Any', value: 0 },
-  { label: '60%+', value: 60 },
-  { label: '75%+', value: 75 },
-  { label: '85%+', value: 85 },
-  { label: '90%+', value: 90 },
-];
-
-const HEIGHT_OPTIONS = [
-  { label: 'Any Height', value: 'ALL' },
-  { label: '< 5\'9"', value: '<5\'9' },
-  { label: '5\'9" - 6\'1"', value: '5\'9-6\'1' },
-  { label: '6\'2" - 6\'5"', value: '6\'2-6\'5' },
-  { label: '6\'6"+', value: '6\'6+' },
-];
-
-const WEIGHT_OPTIONS = [
-  { label: 'Any Weight', value: 'ALL' },
-  { label: '< 150 lbs', value: '<150' },
-  { label: '150 - 180 lbs', value: '150-180' },
-  { label: '180 - 210 lbs', value: '180-210' },
-  { label: '210+ lbs', value: '210+' },
-];
+const sanitizeDecimalInput = (text: string) => {
+  const cleaned = text.replace(/[^0-9.]/g, '');
+  const parts = cleaned.split('.');
+  return parts.length > 2 ? `${parts[0]}.${parts.slice(1).join('')}` : cleaned;
+};
 
 export const AdvancedFilterModal: React.FC<AdvancedFilterModalProps> = ({
   visible,
@@ -157,10 +126,10 @@ export const AdvancedFilterModal: React.FC<AdvancedFilterModalProps> = ({
   }, [visible, advancedFilters]);
 
   const matchingCount = useMemo(() => {
-    return athletes.filter((athlete) => {
-      if (athlete.sport_category !== activeSportFilter) return false;
-      return matchesAthleteFilters(athlete, draftFilters, searchQuery);
-    }).length;
+    return athletes
+      .filter((athlete) => athleteHasSport(athlete, activeSportFilter))
+      .map((athlete) => resolveAthleteForSport(athlete, activeSportFilter))
+      .filter((athlete) => matchesAthleteFilters(athlete, draftFilters, searchQuery)).length;
   }, [athletes, activeSportFilter, draftFilters, searchQuery]);
 
   const handleApply = () => {
@@ -172,30 +141,33 @@ export const AdvancedFilterModal: React.FC<AdvancedFilterModalProps> = ({
     const resetFilters: AdvancedAthleteFilters = {
       ...DEFAULT_ADVANCED_FILTERS,
       jerseyNumber: '',
+      statThresholds: {},
+      minHeightCm: '',
+      maxHeightCm: '',
+      minWeightKg: '',
+      maxWeightKg: '',
+      minVerticalCm: '',
       sortBy: getDefaultMetricForSport(activeSportFilter),
     };
     setDraftFilters(resetFilters);
     setAdvancedFilters(resetFilters);
   };
 
-  const availableJerseyNumbers = useMemo(() => {
-    const normSport = (activeSportFilter || '').toUpperCase().trim();
-    const set = new Set<string>();
-    athletes
-      .filter((a) => (a.sport_category || '').toUpperCase().trim() === normSport)
-      .forEach((a) => {
-        if (a.jersey_number !== undefined && a.jersey_number !== null) {
-          const clean = String(a.jersey_number).replace(/^#/, '').trim();
-          if (clean) set.add(clean);
-        }
-      });
-    return Array.from(set).sort((a, b) => {
-      const numA = parseInt(a, 10);
-      const numB = parseInt(b, 10);
-      if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-      return a.localeCompare(b);
-    });
-  }, [activeSportFilter, athletes]);
+  const sportStatFilters = useMemo(
+    () => getStatFiltersForSport(activeSportFilter),
+    [activeSportFilter]
+  );
+
+  const updateStatThreshold = (key: string, value: string) => {
+    const cleaned = sanitizeDecimalInput(value);
+    setDraftFilters((prev) => ({
+      ...prev,
+      statThresholds: {
+        ...(prev.statThresholds || {}),
+        [key]: cleaned,
+      },
+    }));
+  };
 
   const positions = useMemo(() => {
     const normSport = (activeSportFilter || '').toUpperCase().trim();
@@ -346,192 +318,150 @@ export const AdvancedFilterModal: React.FC<AdvancedFilterModalProps> = ({
                   </TouchableOpacity>
                 ) : null}
               </View>
-
-              {availableJerseyNumbers.length > 0 && (
-                <View style={{ marginTop: 4 }}>
-                  <Text style={modalStyles.subSectionLabel}>Quick Select</Text>
-                  <View style={[modalStyles.chipsWrap, { marginTop: 6 }]}>
-                    <TouchableOpacity
-                      style={[
-                        modalStyles.chip,
-                        !draftFilters.jerseyNumber && modalStyles.chipActive,
-                      ]}
-                      onPress={() => setDraftFilters((prev) => ({ ...prev, jerseyNumber: '' }))}
-                      activeOpacity={0.75}
-                    >
-                      <Text
-                        style={[
-                          modalStyles.chipText,
-                          !draftFilters.jerseyNumber && modalStyles.chipTextActive,
-                        ]}
-                      >
-                        All
-                      </Text>
-                    </TouchableOpacity>
-                    {availableJerseyNumbers.map((num) => {
-                      const isSelected =
-                        (draftFilters.jerseyNumber || '').trim().toLowerCase() === num.toLowerCase();
-                      return (
-                        <TouchableOpacity
-                          key={num}
-                          style={[modalStyles.chip, isSelected && modalStyles.chipActive]}
-                          onPress={() =>
-                            setDraftFilters((prev) => ({
-                              ...prev,
-                              jerseyNumber: isSelected ? '' : num,
-                            }))
-                          }
-                          activeOpacity={0.75}
-                        >
-                          <Text
-                            style={[
-                              modalStyles.chipText,
-                              isSelected && modalStyles.chipTextActive,
-                            ]}
-                          >
-                            #{num}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-                </View>
-              )}
             </View>
 
-            {/* 3. Key Stats Thresholds */}
+            {/* 3. Sport-Specific Stat Thresholds (Numeric Inputs) */}
             <View style={modalStyles.filterSection}>
-              <Text style={modalStyles.sectionLabel}>KEY STAT THRESHOLDS</Text>
-
-              {activeSportFilter === 'BASKETBALL' && (
-                <View style={modalStyles.subSection}>
-                  <Text style={modalStyles.subSectionLabel}>Minimum Points Per Game (PPG)</Text>
-                  <View style={modalStyles.chipsWrap}>
-                    {PPG_OPTIONS.map((opt) => {
-                      const isSelected = draftFilters.minPpg === opt.value;
-                      return (
-                        <TouchableOpacity
-                          key={opt.value}
-                          style={[modalStyles.chip, isSelected && modalStyles.chipActive]}
-                          onPress={() => setDraftFilters((prev) => ({
-                            ...prev,
-                            minPpg: prev.minPpg === opt.value ? 0 : opt.value,
-                            sortBy: prev.minPpg === opt.value ? (prev.sortBy === 'PPG' ? 'PER' : prev.sortBy) : 'PPG',
-                          }))}
-                          activeOpacity={0.75}
-                        >
-                          <Text style={[modalStyles.chipText, isSelected && modalStyles.chipTextActive]}>
-                            {opt.label}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-                </View>
-              )}
-
-              {activeSportFilter === 'BASKETBALL' && (
-                <View style={modalStyles.subSection}>
-                  <Text style={modalStyles.subSectionLabel}>Minimum PER Score</Text>
-                  <View style={modalStyles.chipsWrap}>
-                    {PER_OPTIONS.map((opt) => {
-                      const isSelected = draftFilters.minPer === opt.value;
-                      return (
-                        <TouchableOpacity
-                          key={opt.value}
-                          style={[modalStyles.chip, isSelected && modalStyles.chipActive]}
-                          onPress={() => setDraftFilters((prev) => ({
-                            ...prev,
-                            minPer: prev.minPer === opt.value ? 0 : opt.value,
-                            sortBy: prev.minPer === opt.value ? (prev.sortBy === 'PER' ? 'PER' : prev.sortBy) : 'PER',
-                          }))}
-                          activeOpacity={0.75}
-                        >
-                          <Text style={[modalStyles.chipText, isSelected && modalStyles.chipTextActive]}>
-                            {opt.label}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-                </View>
-              )}
-
-              <View style={modalStyles.subSection}>
-                <Text style={modalStyles.subSectionLabel}>Minimum Efficiency Rate</Text>
-                <View style={modalStyles.chipsWrap}>
-                  {EFF_OPTIONS.map((opt) => {
-                    const isSelected = draftFilters.minEff === opt.value;
-                    return (
-                      <TouchableOpacity
-                        key={opt.value}
-                        style={[modalStyles.chip, isSelected && modalStyles.chipActive]}
-                        onPress={() => setDraftFilters((prev) => ({
-                          ...prev,
-                          minEff: prev.minEff === opt.value ? 0 : opt.value,
-                          sortBy: prev.minEff === opt.value ? (prev.sortBy === 'EFF' ? 'PER' : prev.sortBy) : 'EFF',
-                        }))}
-                        activeOpacity={0.75}
-                      >
-                        <Text style={[modalStyles.chipText, isSelected && modalStyles.chipTextActive]}>
-                          {opt.label}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
+              <Text style={modalStyles.sectionLabel}>
+                {activeSportFilter.toUpperCase()} STAT THRESHOLDS
+              </Text>
+              <View style={modalStyles.statGrid}>
+                {sportStatFilters.map((statDef) => {
+                  const val = draftFilters.statThresholds?.[statDef.key] || '';
+                  return (
+                    <View key={statDef.key} style={modalStyles.statInputCard}>
+                      <Text style={modalStyles.subSectionLabel} numberOfLines={1}>
+                        {statDef.label}
+                      </Text>
+                      <View style={modalStyles.numericInputRow}>
+                        <TextInput
+                          style={modalStyles.numericInput}
+                          placeholder={statDef.placeholder}
+                          placeholderTextColor="#64748B"
+                          value={val}
+                          onChangeText={(text) => updateStatThreshold(statDef.key, text)}
+                          keyboardType="decimal-pad"
+                          returnKeyType="done"
+                          maxLength={6}
+                        />
+                        {val ? (
+                          <TouchableOpacity
+                            onPress={() => updateStatThreshold(statDef.key, '')}
+                            style={{ padding: 2, marginRight: 4 }}
+                          >
+                            <Ionicons name="close-circle" size={16} color="#94A3B8" />
+                          </TouchableOpacity>
+                        ) : null}
+                        <Text style={modalStyles.unitBadge}>{statDef.unit}</Text>
+                      </View>
+                    </View>
+                  );
+                })}
               </View>
             </View>
 
-            {/* 3. Physical Traits */}
+            {/* 4. Physical Traits (Numeric Inputs) */}
             <View style={modalStyles.filterSection}>
               <Text style={modalStyles.sectionLabel}>PHYSICAL TRAITS</Text>
 
               <View style={modalStyles.subSection}>
-                <Text style={modalStyles.subSectionLabel}>Height Range</Text>
-                <View style={modalStyles.chipsWrap}>
-                  {HEIGHT_OPTIONS.map((opt) => {
-                    const isSelected = draftFilters.heightRange === opt.value;
-                    return (
-                      <TouchableOpacity
-                        key={opt.value}
-                        style={[modalStyles.chip, isSelected && modalStyles.chipActive]}
-                        onPress={() => setDraftFilters((prev) => ({
-                          ...prev,
-                          heightRange: prev.heightRange === opt.value ? 'ALL' : opt.value,
-                        }))}
-                        activeOpacity={0.75}
-                      >
-                        <Text style={[modalStyles.chipText, isSelected && modalStyles.chipTextActive]}>
-                          {opt.label}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
+                <Text style={modalStyles.subSectionLabel}>Height (cm)</Text>
+                <View style={modalStyles.rangeRow}>
+                  <View style={modalStyles.numericInputRowFlex}>
+                    <TextInput
+                      style={modalStyles.numericInput}
+                      placeholder="Min (e.g. 175)"
+                      placeholderTextColor="#64748B"
+                      value={draftFilters.minHeightCm || ''}
+                      onChangeText={(t) =>
+                        setDraftFilters((prev) => ({ ...prev, minHeightCm: sanitizeDecimalInput(t), heightRange: 'ALL' }))
+                      }
+                      keyboardType="decimal-pad"
+                      returnKeyType="done"
+                      maxLength={5}
+                    />
+                    <Text style={modalStyles.unitBadge}>cm</Text>
+                  </View>
+                  <Text style={modalStyles.rangeSeparator}>to</Text>
+                  <View style={modalStyles.numericInputRowFlex}>
+                    <TextInput
+                      style={modalStyles.numericInput}
+                      placeholder="Max (e.g. 205)"
+                      placeholderTextColor="#64748B"
+                      value={draftFilters.maxHeightCm || ''}
+                      onChangeText={(t) =>
+                        setDraftFilters((prev) => ({ ...prev, maxHeightCm: sanitizeDecimalInput(t), heightRange: 'ALL' }))
+                      }
+                      keyboardType="decimal-pad"
+                      returnKeyType="done"
+                      maxLength={5}
+                    />
+                    <Text style={modalStyles.unitBadge}>cm</Text>
+                  </View>
                 </View>
               </View>
 
               <View style={modalStyles.subSection}>
-                <Text style={modalStyles.subSectionLabel}>Weight Range</Text>
-                <View style={modalStyles.chipsWrap}>
-                  {WEIGHT_OPTIONS.map((opt) => {
-                    const isSelected = draftFilters.weightRange === opt.value;
-                    return (
-                      <TouchableOpacity
-                        key={opt.value}
-                        style={[modalStyles.chip, isSelected && modalStyles.chipActive]}
-                        onPress={() => setDraftFilters((prev) => ({
-                          ...prev,
-                          weightRange: prev.weightRange === opt.value ? 'ALL' : opt.value,
-                        }))}
-                        activeOpacity={0.75}
-                      >
-                        <Text style={[modalStyles.chipText, isSelected && modalStyles.chipTextActive]}>
-                          {opt.label}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
+                <Text style={modalStyles.subSectionLabel}>Weight (kg)</Text>
+                <View style={modalStyles.rangeRow}>
+                  <View style={modalStyles.numericInputRowFlex}>
+                    <TextInput
+                      style={modalStyles.numericInput}
+                      placeholder="Min (e.g. 65)"
+                      placeholderTextColor="#64748B"
+                      value={draftFilters.minWeightKg || ''}
+                      onChangeText={(t) =>
+                        setDraftFilters((prev) => ({ ...prev, minWeightKg: sanitizeDecimalInput(t), weightRange: 'ALL' }))
+                      }
+                      keyboardType="decimal-pad"
+                      returnKeyType="done"
+                      maxLength={5}
+                    />
+                    <Text style={modalStyles.unitBadge}>kg</Text>
+                  </View>
+                  <Text style={modalStyles.rangeSeparator}>to</Text>
+                  <View style={modalStyles.numericInputRowFlex}>
+                    <TextInput
+                      style={modalStyles.numericInput}
+                      placeholder="Max (e.g. 100)"
+                      placeholderTextColor="#64748B"
+                      value={draftFilters.maxWeightKg || ''}
+                      onChangeText={(t) =>
+                        setDraftFilters((prev) => ({ ...prev, maxWeightKg: sanitizeDecimalInput(t), weightRange: 'ALL' }))
+                      }
+                      keyboardType="decimal-pad"
+                      returnKeyType="done"
+                      maxLength={5}
+                    />
+                    <Text style={modalStyles.unitBadge}>kg</Text>
+                  </View>
+                </View>
+              </View>
+
+              <View style={modalStyles.subSection}>
+                <Text style={modalStyles.subSectionLabel}>Min Vertical Leap (cm)</Text>
+                <View style={modalStyles.numericInputRow}>
+                  <TextInput
+                    style={modalStyles.numericInput}
+                    placeholder="e.g. 65"
+                    placeholderTextColor="#64748B"
+                    value={draftFilters.minVerticalCm || ''}
+                    onChangeText={(t) =>
+                      setDraftFilters((prev) => ({ ...prev, minVerticalCm: sanitizeDecimalInput(t) }))
+                    }
+                    keyboardType="decimal-pad"
+                    returnKeyType="done"
+                    maxLength={5}
+                  />
+                  {draftFilters.minVerticalCm ? (
+                    <TouchableOpacity
+                      onPress={() => setDraftFilters((prev) => ({ ...prev, minVerticalCm: '' }))}
+                      style={{ padding: 2, marginRight: 4 }}
+                    >
+                      <Ionicons name="close-circle" size={16} color="#94A3B8" />
+                    </TouchableOpacity>
+                  ) : null}
+                  <Text style={modalStyles.unitBadge}>cm</Text>
                 </View>
               </View>
             </View>
@@ -719,6 +649,59 @@ const modalStyles = StyleSheet.create({
   },
   jerseyInputClear: {
     padding: 4,
+  },
+  statGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  statInputCard: {
+    width: '48%',
+    gap: 6,
+  },
+  numericInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1E293B',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingHorizontal: 10,
+    height: 42,
+  },
+  numericInputRowFlex: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1E293B',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingHorizontal: 10,
+    height: 42,
+  },
+  numericInput: {
+    flex: 1,
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+    paddingVertical: 0,
+  },
+  unitBadge: {
+    color: '#38BDF8',
+    fontSize: 11,
+    fontWeight: '800',
+    marginLeft: 6,
+  },
+  rangeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  rangeSeparator: {
+    color: '#64748B',
+    fontSize: 12,
+    fontWeight: '700',
   },
 });
 

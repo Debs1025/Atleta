@@ -14,107 +14,154 @@ import {
 import { validateSubmitMatch, ServiceError } from '../validators/matchValidator';
 import { MatchSubmissionPayload } from '../models/matchModel';
 import { deleteMatchService } from '../services/validationService';
+import {
+  getCoachOwnershipScope,
+  isMatchVisibleToCoach,
+  filterMatchForCoach,
+  filterPlayerListForCoach,
+  getCoachTeamsInMatch,
+  doesTeamNameMatch,
+} from '../services/coachFilterHelper';
+
+async function resolveCoachCaller(req: AuthRequest): Promise<{ coachId?: string; isCoach: boolean }> {
+  let uid = req.user?.uid || (typeof req.query.coach_id === 'string' ? req.query.coach_id : undefined);
+  let role = (req.user as any)?.role;
+
+  if (!uid || !role) {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const tokenStr = authHeader.split(' ')[1];
+        const decoded: any = jwt.decode(tokenStr);
+        if (decoded) {
+          uid = uid || decoded.uid || decoded.user_id || decoded.coach_id || decoded.sub;
+          role = role || decoded.role;
+        }
+      } catch (_) {}
+    }
+  }
+
+  if (!uid) return { coachId: undefined, isCoach: false };
+
+  const roleLower = String(role || '').toLowerCase();
+  if (roleLower.includes('official') || roleLower.includes('admin') || roleLower === 'athlete') {
+    return { coachId: uid, isCoach: false };
+  }
+  if (roleLower === 'coach') {
+    return { coachId: uid, isCoach: true };
+  }
+
+  // Fallback: check if a Coach_Profiles document exists for this uid
+  const cleanUid = String(uid).replace(/^coach_/, '');
+  const [p1, p2] = await Promise.all([
+    db.collection('Coach_Profiles').doc(cleanUid).get().catch(() => null),
+    db.collection('Coach_Profiles').doc(`coach_${cleanUid}`).get().catch(() => null),
+  ]);
+  const isCoachProfile = Boolean((p1 && p1.exists) || (p2 && p2.exists));
+  return { coachId: uid, isCoach: isCoachProfile || Boolean(req.query.coach_id) };
+}
+
+async function scopeMatchDetailForCoach(detail: any, coachId: string): Promise<any> {
+  if (!detail || !coachId) return detail;
+  const scope = await getCoachOwnershipScope(coachId);
+  const matchContext = detail.match || detail;
+  const scoped = { ...detail };
+
+  if (Array.isArray(scoped.player_metrics)) {
+    scoped.player_metrics = filterPlayerListForCoach(scoped.player_metrics, scope, matchContext);
+  }
+  if (Array.isArray(scoped.player_stats)) {
+    scoped.player_stats = filterPlayerListForCoach(scoped.player_stats, scope, matchContext);
+  }
+  if (scoped.match) {
+    scoped.match = filterMatchForCoach(scoped.match, scope);
+  }
+  if (scoped.sport_specific_details && typeof scoped.sport_specific_details === 'object') {
+    const ssd = { ...scoped.sport_specific_details };
+    if (Array.isArray(ssd.box_score)) {
+      ssd.box_score = filterPlayerListForCoach(ssd.box_score, scope, matchContext);
+    }
+    if (Array.isArray(ssd.leaderboard)) {
+      ssd.leaderboard = filterPlayerListForCoach(ssd.leaderboard, scope, matchContext);
+    }
+    if (Array.isArray(ssd.race_results)) {
+      ssd.race_results = filterPlayerListForCoach(ssd.race_results, scope, matchContext);
+    }
+    scoped.sport_specific_details = ssd;
+  }
+  if (Array.isArray(scoped.participating_teams)) {
+    const ownTeams = scoped.participating_teams.filter((t: any) => doesTeamNameMatch(String(t), scope.teamNames));
+    scoped.participating_teams = ownTeams.length > 0 ? ownTeams : getCoachTeamsInMatch(matchContext, scope);
+  }
+  scoped.coach_scoped_teams = getCoachTeamsInMatch(matchContext, scope);
+  return scoped;
+}
 
 export async function getAllMatchesHandler(req: AuthRequest, res: Response): Promise<void> {
   try {
-    let coachId = req.user?.uid || (typeof req.query.coach_id === 'string' ? req.query.coach_id : undefined);
-    if (!coachId) {
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        try {
-          const tokenStr = authHeader.split(' ')[1];
-          const decoded: any = jwt.decode(tokenStr);
-          if (decoded && (decoded.uid || decoded.user_id || decoded.coach_id || decoded.sub)) {
-            coachId = decoded.uid || decoded.user_id || decoded.coach_id || decoded.sub;
-          }
-        } catch (_) {}
-      }
-    }
+    const { coachId, isCoach } = await resolveCoachCaller(req);
     const showAll = req.query.all === 'true';
+    const forceCoachScope = req.query.scope === 'coach';
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 
-    // Check fast server cache for all matches (bypass if client requests fresh)
+    // Check fast server cache for all matches (only bypass when explicitly requested via ?fresh=true)
     const cacheKey = `all_matches_raw`;
-    const noCacheRequested = req.headers['cache-control']?.includes('no-cache') || req.headers.pragma?.includes('no-cache') || req.query.fresh === 'true';
+    const noCacheRequested = req.query.fresh === 'true';
     let allMatches = !noCacheRequested ? serverCache.get<any[]>(cacheKey) : null;
 
     if (!allMatches) {
       const snap = await db.collection('Match_Logs').get();
-      allMatches = snap.docs.map((doc) => ({
-        id: doc.id,
-        match_id: doc.id,
-        ...doc.data(),
-      }));
-      serverCache.set(cacheKey, allMatches, 5, ['matches']);
+      allMatches = snap.docs.map((doc) => {
+        const d = doc.data();
+        const canonicalScoresheetUrl = d.scoresheet_url || d.scoresheetUrl || '';
+        const hasCanonicalPlayerStats = Array.isArray(d.player_stats) && d.player_stats.length > 0;
+        return {
+          id: doc.id,
+          match_id: doc.id,
+          ...d,
+          // Omit giant raw OCR blobs and duplicate legacy camelCase copies of arrays/data-URLs
+          scoresheet_url: canonicalScoresheetUrl || undefined,
+          scoresheetUrl: undefined,
+          playerStats: hasCanonicalPlayerStats ? undefined : d.playerStats,
+          scoresheet_data: undefined,
+          parsed_tables: undefined,
+          ocr_extracted_data_url: typeof d.ocr_extracted_data_url === 'string' && d.ocr_extracted_data_url.startsWith('data:') ? undefined : d.ocr_extracted_data_url,
+        };
+      });
+      serverCache.set(cacheKey, allMatches, 60, ['matches']);
     }
 
     let matches = allMatches;
-    if (coachId && !showAll) {
-      const possibleCoachIds = [coachId, `coach_${coachId}`, coachId.replace('coach_', '')];
-      // Find teams managed by this coach
-      const teamsCacheKey = `coach_teams_${coachId}`;
-      let coachTeamInfo = serverCache.get<{ ids: Set<string>; names: Set<string> }>(teamsCacheKey);
-      if (!coachTeamInfo) {
-        const teamsSnap = await db.collection('Teams').where('coach_id', 'in', possibleCoachIds).get();
-        const ids = new Set(teamsSnap.docs.map((d) => d.id));
-        const names = new Set(teamsSnap.docs.map((d) => String(d.data().team_name || '').toLowerCase().trim()).filter(Boolean));
-        coachTeamInfo = { ids, names };
-        serverCache.set(teamsCacheKey, coachTeamInfo, 60, ['teams']);
-      }
-      const coachTeamIds = coachTeamInfo.ids;
-      const coachTeamNames = coachTeamInfo.names;
+    if (coachId && (!showAll || forceCoachScope) && (isCoach || forceCoachScope || typeof req.query.coach_id === 'string')) {
+      const scope = await getCoachOwnershipScope(coachId);
 
-      // Find athletes managed by this coach
-      const athletesCacheKey = `coach_athletes_${coachId}`;
-      let coachAthleteIds = serverCache.get<Set<string>>(athletesCacheKey);
-      if (!coachAthleteIds) {
-        const athSnap = await db.collection('Athlete_Profiles').where('coach_id', 'in', possibleCoachIds).get().catch(() => null);
-        const aIds = new Set<string>();
-        if (athSnap) {
-          athSnap.docs.forEach((d) => {
-            aIds.add(d.id.toLowerCase());
-            aIds.add(d.id.replace(/^ath_/, '').toLowerCase());
-          });
-        }
-        coachAthleteIds = aIds;
-        serverCache.set(athletesCacheKey, coachAthleteIds, 60, ['athletes']);
+      // Fetch per-coach scoresheetRequests in cache (or live if expired) so each coach gets their own status & scoresheet URL
+      const coachReqCacheKey = `coach_scoresheet_reqs_${coachId}`;
+      const coachReqsRaw = !noCacheRequested
+        ? await serverCache.getOrSet(
+            coachReqCacheKey,
+            async () => {
+              const reqSnap = await db.collection('scoresheetRequests')
+                .where('coachId', 'in', scope.possibleCoachIds)
+                .get()
+                .catch(() => null);
+              if (!reqSnap || reqSnap.empty) return [];
+              return reqSnap.docs.map((d) => d.data());
+            },
+            30,
+            ['matches', `coach_${coachId}`]
+          )
+        : (await db.collection('scoresheetRequests').where('coachId', 'in', scope.possibleCoachIds).get().catch(() => null))?.docs.map((d) => d.data()) || [];
+
+      const coachReqByMatchId = new Map<string, any>();
+      for (const r of coachReqsRaw) {
+        if (r?.matchId) coachReqByMatchId.set(String(r.matchId), r);
       }
 
-      const coachMatches = allMatches.filter((m: any) => {
-        // Official matches (created by Tournament Officials) are always visible to all coaches
-        // so they can request scoresheets for any official game
-        if (m.is_official === true || m.match_type === 'Official Match') return true;
-        // Coach's own manually-logged or OCR-logged matches
-        if (possibleCoachIds.includes(m.logged_by_coach_id)) return true;
-        if (possibleCoachIds.includes(m.coach_id)) return true;
-        if (possibleCoachIds.includes(m.created_by)) return true;
-        if (possibleCoachIds.includes(m.requested_by_coach_id)) return true;
-        // Assigned coaches array (OCR submissions often populate this)
-        if (Array.isArray(m.assigned_coaches) && m.assigned_coaches.some((c: string) => possibleCoachIds.includes(c))) return true;
-        if (Array.isArray(m.coaching_staff) && m.coaching_staff.some((c: string) => possibleCoachIds.includes(c))) return true;
-        // Team-based association (by ID or team name)
-        if (m.team_id && coachTeamIds.has(m.team_id)) return true;
-        if (m.home_team_id && coachTeamIds.has(m.home_team_id)) return true;
-        if (m.away_team_id && coachTeamIds.has(m.away_team_id)) return true;
-        const hName = String(m.home_team_name || m.home_team || '').toLowerCase().trim();
-        const aName = String(m.away_team_name || m.away_team || m.opponent_team_name || '').toLowerCase().trim();
-        if (hName && coachTeamNames.has(hName)) return true;
-        if (aName && coachTeamNames.has(aName)) return true;
-
-        // Athlete-based association: match if any athlete from coach's roster participated
-        const mAthletes = [
-          ...(Array.isArray(m.roster_athletes) ? m.roster_athletes : []),
-          ...(Array.isArray(m.rosterAthletes) ? m.rosterAthletes : []),
-          ...(Array.isArray(m.athlete_ids) ? m.athlete_ids : []),
-          ...(Array.isArray(m.player_stats) ? m.player_stats.map((p: any) => p.athlete_id) : []),
-        ].map((id: any) => String(id || '').toLowerCase());
-        if (mAthletes.some((id: string) => coachAthleteIds?.has(id) || coachAthleteIds?.has(id.replace(/^ath_/, '')))) return true;
-
-        return false;
-      });
-
-      matches = coachMatches;
+      matches = allMatches
+        .filter((m: any) => isMatchVisibleToCoach(m, scope))
+        .map((m: any) => filterMatchForCoach(m, scope, coachReqByMatchId.get(m.match_id || m.id)));
     }
 
     res.status(200).json({ matches: matches || [] });
@@ -246,6 +293,37 @@ export async function submitMatch(req: AuthRequest, res: Response): Promise<void
 
     const resolvedMatchName = String(raw.matchName || raw.match_name || raw.game_name || raw.gameName || '').trim() || 'Match Game';
 
+    const { isCoach } = await resolveCoachCaller(req);
+    let scopedPlayerStatsList = playerStatsList;
+    let scopedRosterAthletesList = rosterAthletesList;
+    let scopedAwayRosterAthletesList = awayRosterAthletesList;
+    let scopedRawPlayerMetrics = Array.isArray(raw.player_metrics) ? raw.player_metrics : undefined;
+    let scopedRawRaceResults = Array.isArray(raw.race_results) ? raw.race_results : undefined;
+    let scopedRawLeaderboard = Array.isArray(raw.leaderboard_entries) ? raw.leaderboard_entries : undefined;
+
+    if (isCoach) {
+      const coachScope = await getCoachOwnershipScope(canonicalCoachId);
+      const strictFilter = (list: any[]) =>
+        coachScope.coachAthletes.length > 0
+          ? filterPlayerListForCoach(list, coachScope, raw)
+          : [];
+      const filterIds = (ids: any[]) =>
+        ids.filter((rawId: any) => {
+          const id = typeof rawId === 'object' ? (rawId?.athlete_id || rawId?.user_id || rawId?.id) : rawId;
+          if (!id) return false;
+          const s = String(id).trim().toLowerCase();
+          const clean = s.replace(/^ath_/, '');
+          return coachScope.athleteIds.has(s) || (clean && (coachScope.athleteIds.has(clean) || coachScope.athleteIds.has(`ath_${clean}`)));
+        });
+
+      scopedPlayerStatsList = strictFilter(playerStatsList);
+      scopedRosterAthletesList = filterIds(rosterAthletesList);
+      scopedAwayRosterAthletesList = filterIds(awayRosterAthletesList);
+      if (scopedRawPlayerMetrics) scopedRawPlayerMetrics = strictFilter(scopedRawPlayerMetrics);
+      if (scopedRawRaceResults) scopedRawRaceResults = strictFilter(scopedRawRaceResults);
+      if (scopedRawLeaderboard) scopedRawLeaderboard = strictFilter(scopedRawLeaderboard);
+    }
+
     const payload: MatchSubmissionPayload = {
       ...raw,
       coach_id: canonicalCoachId,
@@ -271,12 +349,15 @@ export async function submitMatch(req: AuthRequest, res: Response): Promise<void
       home_score: raw.home_score !== undefined ? Number(raw.home_score) : undefined,
       away_score: raw.away_score !== undefined ? Number(raw.away_score) : undefined,
       notes: raw.notes || '',
-      player_stats: playerStatsList,
-      playerStats: playerStatsList,
-      roster_athletes: rosterAthletesList,
-      rosterAthletes: rosterAthletesList,
-      away_roster_athletes: awayRosterAthletesList,
-      awayRosterAthletes: awayRosterAthletesList,
+      player_stats: scopedPlayerStatsList,
+      playerStats: scopedPlayerStatsList,
+      ...(scopedRawPlayerMetrics ? { player_metrics: scopedRawPlayerMetrics } : {}),
+      ...(scopedRawRaceResults ? { race_results: scopedRawRaceResults } : {}),
+      ...(scopedRawLeaderboard ? { leaderboard_entries: scopedRawLeaderboard } : {}),
+      roster_athletes: scopedRosterAthletesList,
+      rosterAthletes: scopedRosterAthletesList,
+      away_roster_athletes: scopedAwayRosterAthletesList,
+      awayRosterAthletes: scopedAwayRosterAthletesList,
       scoresheet_url: scoresheetUrlVal,
       scoresheetUrl: scoresheetUrlVal,
     };
@@ -575,20 +656,38 @@ async function validateCoachScoresheetPermissions(
     });
   }
 
-  const hasScouted = allResultPlayers.some((p: any) => {
-    const pId = String(p.athlete_id || '').toLowerCase().trim();
-    const pName = String(p.player_name || p.name || '').trim();
+  const isKnownCoachPlayer = (p: any): boolean => {
+    const pId = String(p?.athlete_id || p?.user_id || '').toLowerCase().trim();
+    const pName = String(p?.player_name || p?.name || '').trim();
     if (pId && knownPlayerIds.some(kId => pId === kId || pId.includes(kId) || kId.includes(pId))) return true;
     if (pName && knownPlayerNames.some(kName => doesPlayerMatch(pName, kName))) return true;
     return false;
-  });
+  };
 
-  if (knownPlayerNames.length > 0 && !hasScouted) {
+  const hasScouted = allResultPlayers.some(isKnownCoachPlayer);
+
+  if ((knownPlayerNames.length > 0 || knownPlayerIds.length > 0) && !hasScouted) {
     return {
       valid: false,
       error: 'NO_SCOUTED_PLAYERS',
       message: 'No Scouted Players Found: None of the athletes on this scoresheet are scouted or coached by you. Please upload a scoresheet that includes your scouted or team players.',
     };
+  }
+
+  // Strictly record only the coach's own rostered/managed players across all sports
+  if (knownPlayerNames.length > 0 || knownPlayerIds.length > 0) {
+    if (Array.isArray(result?.player_summary)) {
+      const filtered = result.player_summary.filter(isKnownCoachPlayer);
+      if (filtered.length > 0) result.player_summary = filtered;
+    }
+    if (Array.isArray(result?.matches)) {
+      result.matches.forEach((m: any) => {
+        if (Array.isArray(m?.player_summary)) {
+          const filtered = m.player_summary.filter(isKnownCoachPlayer);
+          if (filtered.length > 0) m.player_summary = filtered;
+        }
+      });
+    }
   }
 
   return { valid: true };
@@ -713,7 +812,12 @@ export async function getBoxscore(req: AuthRequest, res: Response): Promise<void
       serverCache.set(cacheKey, boxscore, 60, ['matches', `match_${matchId}`]);
     }
 
-    res.status(200).json(boxscore);
+    const { coachId, isCoach } = await resolveCoachCaller(req);
+    const payload = (isCoach && coachId)
+      ? await scopeMatchDetailForCoach(boxscore, coachId)
+      : boxscore;
+
+    res.status(200).json(payload);
   } catch (error: any) {
     if (error instanceof ServiceError) {
       res.status(error.statusCode).json({ error: error.message });
@@ -742,7 +846,12 @@ export async function getMatchDetailsHandler(req: AuthRequest, res: Response): P
       serverCache.set(cacheKey, details, 60, ['matches', `match_${matchId}`]);
     }
 
-    res.status(200).json(details);
+    const { coachId, isCoach } = await resolveCoachCaller(req);
+    const payload = (isCoach && coachId)
+      ? await scopeMatchDetailForCoach(details, coachId)
+      : details;
+
+    res.status(200).json(payload);
   } catch (error: any) {
     if (error instanceof ServiceError) {
       res.status(error.statusCode).json({ error: error.message });

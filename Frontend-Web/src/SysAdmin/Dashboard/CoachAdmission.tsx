@@ -127,6 +127,10 @@ export const CoachAdmission: React.FC<CoachAdmissionProps> = ({
             { label: 'UID REFERENCE', value: formatCoachId(currentCoach.coach_id) },
             { label: 'COACH NAME', value: currentCoach.full_name || 'Coach Applicant' },
             {
+              label: 'COACH LICENSE NUMBER',
+              value: currentCoach.certification_license_num || currentCoach.coach_license_number || 'Not Provided',
+            },
+            {
               label: 'INSTITUTIONAL AFFILIATION',
               value: currentCoach.institutional_affiliation || currentCoach.current_institution || 'Independent / Unassigned',
             },
@@ -173,8 +177,8 @@ export const CoachAdmission: React.FC<CoachAdmissionProps> = ({
               <span>
                 PROFESSIONAL LICENSE VALIDATED
                 {(!currentCoach.professional_documents || currentCoach.professional_documents.length === 0) && (
-                  <span style={{ fontSize: '11px', color: '#64748B', fontWeight: 500, marginLeft: '6px' }}>
-                    (Optional — None submitted upon sign-up)
+                  <span style={{ fontSize: '11px', color: '#DC2626', fontWeight: 600, marginLeft: '6px' }}>
+                    (Required — No license document submitted)
                   </span>
                 )}
               </span>
@@ -196,8 +200,14 @@ export const CoachAdmission: React.FC<CoachAdmissionProps> = ({
           {currentCoach.professional_documents && currentCoach.professional_documents.length > 0 ? (
             <div style={styles.docList}>
               {currentCoach.professional_documents.map((doc, idx) => {
-                const docName = typeof doc === 'string' ? doc.split('/').pop() || `CERT_${idx + 1}.PDF` : `CERT_${idx + 1}.PDF`;
-                const isUrl = typeof doc === 'string' && (doc.startsWith('http://') || doc.startsWith('https://'));
+                const rawUrl = typeof doc === 'string' ? doc : (doc?.url || '');
+                const docName =
+                  typeof doc === 'string'
+                    ? (doc.startsWith('data:') ? `COACH_LICENSE_${idx + 1}` : (doc.split('/').pop() || `CERT_${idx + 1}.PDF`))
+                    : (doc?.name || `CERT_${idx + 1}.PDF`);
+                const isViewableUrl = Boolean(
+                  rawUrl && (rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('data:'))
+                );
 
                 return (
                   <div key={idx} style={styles.docCard}>
@@ -208,15 +218,21 @@ export const CoachAdmission: React.FC<CoachAdmissionProps> = ({
                         <div style={styles.docName}>{docName}</div>
                       </div>
                     </div>
-                    {isUrl ? (
-                      <a href={doc} target="_blank" rel="noopener noreferrer" style={styles.docViewBtn}>
+                    {isViewableUrl ? (
+                      <a
+                        href={rawUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={rawUrl.startsWith('data:') ? docName : undefined}
+                        style={styles.docViewBtn}
+                      >
                         <span>VIEW FILE</span>
                         <ExternalLink style={{ width: 12, height: 12 }} />
                       </a>
                     ) : (
                       <span style={{ ...styles.docViewBtn, cursor: 'default' }}>
                         <ShieldCheck style={{ width: 13, height: 13, color: '#16A34A' }} />
-                        <span>VALIDATED</span>
+                        <span>SUBMITTED</span>
                       </span>
                     )}
                   </div>

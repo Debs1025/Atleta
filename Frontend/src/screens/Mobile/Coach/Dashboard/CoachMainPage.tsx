@@ -18,7 +18,17 @@ import styles from "./styles/CoachMainPage";
 import { StatusBar } from "expo-status-bar";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { requestAuthenticatedJson, getStoredAuthToken, API_BASE, clearAuthMicroCache } from "../../Authentication/authShared";
+import {
+  requestAuthenticatedJson,
+  requestMultipart,
+  getStoredAuthToken,
+  API_BASE,
+  clearAuthMicroCache,
+  MAX_DOCUMENT_BYTES,
+  Button,
+  type StoredUpload,
+} from "../../Authentication/authShared";
+import * as DocumentPicker from "expo-document-picker";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { downloadScoresheetToDevice, shareScoresheetFile } from "../../../../services/scoresheetFileHelper";
 
@@ -288,49 +298,102 @@ export function CoachMainPage({ onLogout }: CoachMainPageProps) {
   const [isDownloadingScoresheet, setIsDownloadingScoresheet] = useState(false);
 
   // Accreditation Gate State
-  const [accountStatus, setAccountStatus] = useState<string>("Active");
-  const [rejectionReason, setRejectionReason] = useState<string>("");
-  const [reapplyDocUrl, setReapplyDocUrl] = useState<string>("");
-  const [reapplyDocList, setReapplyDocList] = useState<string[]>([]);
+  const [accountStatus, setAccountStatus] = useState<string>(
+    String(account?.status || account?.account_status || (coach as any)?.status || (coach as any)?.account_status || "Active")
+  );
+  const [rejectionReason, setRejectionReason] = useState<string>(
+    String(account?.rejection_reason || (coach as any)?.rejection_reason || "")
+  );
+
+  useEffect(() => {
+    const accStatus = String(account?.status || account?.account_status || "").toLowerCase();
+    if (accStatus === "rejected" || accStatus === "declined") {
+      setAccountStatus("rejected");
+      if (account?.rejection_reason) {
+        setRejectionReason(String(account.rejection_reason));
+      }
+    }
+  }, [account?.status, account?.account_status, account?.rejection_reason]);
+  const [reapplyFiles, setReapplyFiles] = useState<StoredUpload[]>([]);
   const [reapplyNotes, setReapplyNotes] = useState<string>("");
   const [isReapplying, setIsReapplying] = useState<boolean>(false);
   const [reapplyFeedback, setReapplyFeedback] = useState<string | null>(null);
 
-  const handleResubmitCredentials = async () => {
-    const docs = [...reapplyDocList];
-    if (reapplyDocUrl.trim() && !docs.includes(reapplyDocUrl.trim())) {
-      docs.push(reapplyDocUrl.trim());
+  const handlePickReapplyDocument = async () => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: "*/*",
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+
+      if (result.canceled || !result.assets?.length) return;
+
+      const asset = result.assets[0];
+      if (typeof asset.size === "number" && asset.size > MAX_DOCUMENT_BYTES) {
+        Alert.alert("File Too Large", "Document must be smaller than 25MB.");
+        return;
+      }
+
+      const isPdf = asset.name?.toLowerCase().endsWith(".pdf") || asset.mimeType?.includes("pdf");
+      const nextDocument: StoredUpload = {
+        name: asset.name ?? (isPdf ? "document.pdf" : "credential-document.png"),
+        uri: asset.uri,
+        mimeType: asset.mimeType ?? (isPdf ? "application/pdf" : "image/jpeg"),
+        size: asset.size ?? undefined,
+      };
+
+      setReapplyFiles((prev) => {
+        if (prev.some((f) => f.uri === nextDocument.uri || f.name === nextDocument.name)) {
+          return prev;
+        }
+        return [...prev, nextDocument];
+      });
+    } catch (err: any) {
+      Alert.alert("Picker Error", err?.message || "Unable to open document picker.");
     }
-    if (docs.length === 0) {
-      Alert.alert("Documents Required", "Please provide at least one replacement credential document.");
+  };
+
+  const handleResubmitCredentials = async () => {
+    if (reapplyFiles.length === 0) {
+      Alert.alert("Documents Required", "Please upload at least one credential or certification document.");
       return;
     }
     try {
       setIsReapplying(true);
       setReapplyFeedback(null);
-      const token = await getStoredAuthToken();
-      const res = await fetch(`${API_BASE}/coaches/resubmit-credentials`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          coach_id: coach.coach_id || coachProfile.coach_id,
-          user_id: coach.user_id || coachProfile.user_id,
-          email: coach.email || coachProfile.email,
-          documents: docs,
-          professional_documents: docs,
-          notes: reapplyNotes.trim(),
-        }),
+
+      const coachIdVal = coach.coach_id || coachProfile.coach_id || account?.coach_id || "";
+      const userIdVal = coach.user_id || coachProfile.user_id || account?.user_id || currentUser?.cleanUid || "";
+      const emailVal = coach.email || coachProfile.email || account?.email || currentUser?.email || "";
+
+      const formData = new FormData();
+      if (coachIdVal) formData.append("coach_id", String(coachIdVal));
+      if (userIdVal) formData.append("user_id", String(userIdVal));
+      if (emailVal) formData.append("email", String(emailVal));
+      if (reapplyNotes.trim()) formData.append("notes", reapplyNotes.trim());
+      formData.append(
+        "professional_documents",
+        JSON.stringify(reapplyFiles.map((f) => f.name || "credential-document"))
+      );
+      reapplyFiles.forEach((file) => {
+        formData.append("professional_documents", {
+          uri: file.uri,
+          name: file.name || "credential-document.pdf",
+          type: file.mimeType || "application/pdf",
+        } as any);
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Resubmission failed");
-      }
+
+      await requestMultipart("/coaches/resubmit-credentials", formData);
+
+      setReapplyFiles([]);
+      setReapplyNotes("");
       setAccountStatus("Pending");
       setReapplyFeedback("Replacement credentials submitted successfully. Your account is now pending admin review.");
-      Alert.alert("Credentials Submitted", "Your updated accreditation documents have been submitted to the administrator for review.");
+      Alert.alert(
+        "Credentials Submitted",
+        "Your updated accreditation documents have been submitted to the administrator for review."
+      );
     } catch (err: any) {
       Alert.alert("Submission Error", err?.message || "Failed to submit replacement credentials.");
     } finally {
@@ -610,8 +673,13 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
     const wingspanCm = Number(phys.wingspan_cm ?? a.wingspan_cm ?? 0);
     const verticalCm = Number(phys.vertical_cm ?? a.vertical_cm ?? 0);
 
+    const cmToFtIn = (cm: number): string => {
+      const totalIn = Math.round(cm / 2.54);
+      return `${Math.floor(totalIn / 12)}'${totalIn % 12}"`;
+    };
+
     const heightFt = heightCm > 0
-      ? `${Math.floor(heightCm / 30.48)}'${Math.round((heightCm % 30.48) / 2.54)}"`
+      ? cmToFtIn(heightCm)
       : (a.biometrics?.height_ft && a.biometrics.height_ft !== "6'0\"" ? a.biometrics.height_ft : "-");
 
     const weightLbs = weightKg > 0
@@ -619,7 +687,7 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
       : (a.biometrics?.weight_lbs && a.biometrics.weight_lbs !== "175 lbs" ? a.biometrics.weight_lbs : "-");
 
     const wingspanFt = wingspanCm > 0
-      ? `${Math.floor(wingspanCm / 30.48)}'${Math.round((wingspanCm % 30.48) / 2.54)}"`
+      ? cmToFtIn(wingspanCm)
       : (a.biometrics?.wingspan_ft && a.biometrics.wingspan_ft !== "6'2\"" ? a.biometrics.wingspan_ft : "-");
 
     const verticalIn = verticalCm > 0
@@ -1694,10 +1762,22 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
             updatedProfileSnapshot = updatedProfileState;
             setCoachProfile(updatedProfileState);
 
-            const currentAccStatus = String(effectiveProfile?.account_status || effectiveProfile?.status || "Active");
+            const accStatusLower = String(account?.status || account?.account_status || "").toLowerCase();
+            const coachInitialStatus = String((coach as any)?.status || (coach as any)?.account_status || "").toLowerCase();
+            const fetchedStatus = String(effectiveProfile?.status || effectiveProfile?.account_status || "");
+            const fetchedStatusLower = fetchedStatus.toLowerCase();
+            const isRejectedAny =
+              accStatusLower === "rejected" ||
+              accStatusLower === "declined" ||
+              coachInitialStatus === "rejected" ||
+              coachInitialStatus === "declined" ||
+              fetchedStatusLower === "rejected" ||
+              fetchedStatusLower === "declined";
+            const currentAccStatus = isRejectedAny ? "rejected" : (fetchedStatus || "Active");
             setAccountStatus(currentAccStatus);
-            if (effectiveProfile?.rejection_reason) {
-              setRejectionReason(effectiveProfile.rejection_reason);
+            const reasonVal = account?.rejection_reason || effectiveProfile?.rejection_reason || (coach as any)?.rejection_reason;
+            if (reasonVal) {
+              setRejectionReason(String(reasonVal));
             }
           }
 
@@ -3176,97 +3256,184 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
     }
   }, []);
 
-  if (accountStatus.toLowerCase() === "rejected" || accountStatus.toLowerCase() === "declined") {
+  if (accountStatus.toLowerCase() === "pending" && reapplyFeedback) {
     return (
-      <View style={[styles.container, { backgroundColor: "#0B132B", justifyContent: "center", alignItems: "center", padding: 24 }]}>
+      <View style={[styles.container, { backgroundColor: "#080F21", justifyContent: "center", alignItems: "center", padding: 24 }]}>
         <StatusBar style="light" />
-        <View style={{ backgroundColor: "#FFFFFF", borderRadius: 8, padding: 24, width: "100%", maxWidth: 420 }}>
+        <View style={{ backgroundColor: "#0F172A", borderWidth: 1, borderColor: "#1E293B", borderRadius: 16, padding: 24, width: "100%", maxWidth: 420 }}>
           <View style={{ alignItems: "center", marginBottom: 16 }}>
-            <Ionicons name="alert-circle" size={48} color="#DC2626" />
-            <Text style={{ fontSize: 16, fontWeight: "900", color: "#0B132B", marginTop: 8, textAlign: "center" }}>
-              ACCREDITATION APPLICATION DECLINED
+            <Ionicons name="time-outline" size={48} color="#00C8FF" />
+            <Text style={{ fontSize: 17, fontWeight: "900", color: "#FFFFFF", marginTop: 10, textAlign: "center" }}>
+              CREDENTIALS SUBMITTED
             </Text>
           </View>
-
-          <View style={{ backgroundColor: "#FEF2F2", borderWidth: 1, borderColor: "#FCA5A5", borderRadius: 4, padding: 12, marginBottom: 16 }}>
-            <Text style={{ fontSize: 12, fontWeight: "800", color: "#DC2626", marginBottom: 4 }}>
-              REASON FOR DECLINE:
-            </Text>
-            <Text style={{ fontSize: 13, color: "#7F1D1D" }}>
-              {rejectionReason || "Verification credentials provided were invalid or unconfirmed."}
+          <View style={{ backgroundColor: "rgba(16, 185, 129, 0.12)", borderWidth: 1, borderColor: "#10B981", borderRadius: 10, padding: 12, marginBottom: 18 }}>
+            <Text style={{ fontSize: 13, color: "#6EE7B7", lineHeight: 19, textAlign: "center", fontWeight: "600" }}>
+              {reapplyFeedback}
             </Text>
           </View>
-
-          <Text style={{ fontSize: 12, color: "#64748B", marginBottom: 16, lineHeight: 18 }}>
-            Your coach profile and user account record are preserved. Dashboard access is restricted until valid credentials are submitted and verified by the system administrator.
-          </Text>
-
-          {reapplyFeedback && (
-            <View style={{ backgroundColor: "#F0FDF4", borderWidth: 1, borderColor: "#86EFAC", borderRadius: 4, padding: 10, marginBottom: 12 }}>
-              <Text style={{ fontSize: 12, fontWeight: "700", color: "#166534" }}>{reapplyFeedback}</Text>
-            </View>
-          )}
-
-          <View style={{ marginBottom: 12 }}>
-            <Text style={{ fontSize: 11, fontWeight: "800", color: "#0B132B", marginBottom: 6 }}>
-              CREDENTIAL / CERTIFICATE LINK:
-            </Text>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <TextInput
-                value={reapplyDocUrl}
-                onChangeText={setReapplyDocUrl}
-                placeholder="https://... or certificate ID"
-                style={{ flex: 1, borderWidth: 1, borderColor: "#CBD5E1", borderRadius: 4, paddingHorizontal: 10, paddingVertical: 8, fontSize: 12 }}
-                autoCapitalize="none"
-              />
-              <TouchableOpacity
-                onPress={() => {
-                  if (reapplyDocUrl.trim()) {
-                    setReapplyDocList((prev) => [...prev, reapplyDocUrl.trim()]);
-                    setReapplyDocUrl("");
-                  }
-                }}
-                style={{ backgroundColor: "#0B132B", paddingHorizontal: 12, justifyContent: "center", borderRadius: 4 }}
-              >
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "800" }}>ADD</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          {reapplyDocList.length > 0 && (
-            <View style={{ marginBottom: 12 }}>
-              {reapplyDocList.map((d, i) => (
-                <View key={i} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 4 }}>
-                  <Text style={{ fontSize: 12, color: "#0B132B", flex: 1 }} numberOfLines={1}>{d}</Text>
-                  <TouchableOpacity onPress={() => setReapplyDocList((prev) => prev.filter((_, idx) => idx !== i))}>
-                    <Text style={{ color: "#DC2626", fontSize: 12, fontWeight: "700", marginLeft: 8 }}>Remove</Text>
-                  </TouchableOpacity>
-                </View>
-              ))}
-            </View>
-          )}
-
-          <TouchableOpacity
-            onPress={handleResubmitCredentials}
-            disabled={isReapplying}
-            style={{ backgroundColor: "#0B132B", borderRadius: 4, paddingVertical: 12, alignItems: "center", marginTop: 8 }}
-          >
-            {isReapplying ? (
-              <ActivityIndicator color="#FFFFFF" size="small" />
-            ) : (
-              <Text style={{ color: "#FFFFFF", fontWeight: "900", fontSize: 13, letterSpacing: 0.5 }}>
-                RESUBMIT CREDENTIALS FOR APPROVAL
-              </Text>
-            )}
-          </TouchableOpacity>
-
           <TouchableOpacity
             onPress={onLogout}
-            style={{ marginTop: 14, alignItems: "center" }}
+            style={{ backgroundColor: "#00C8FF", borderRadius: 10, paddingVertical: 13, alignItems: "center" }}
           >
-            <Text style={{ color: "#64748B", fontSize: 12, fontWeight: "700" }}>Log Out</Text>
+            <Text style={{ color: "#080F21", fontWeight: "900", fontSize: 13, letterSpacing: 0.5 }}>
+              BACK TO LOGIN
+            </Text>
           </TouchableOpacity>
         </View>
+      </View>
+    );
+  }
+
+  if (accountStatus.toLowerCase() === "rejected" || accountStatus.toLowerCase() === "declined") {
+    return (
+      <View style={[styles.container, { backgroundColor: "#080F21" }]}>
+        <StatusBar style="light" />
+        <ScrollView
+          contentContainerStyle={{ flexGrow: 1, justifyContent: "center", alignItems: "center", padding: 24, paddingTop: headerTopPadding + 12 }}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={{ backgroundColor: "#0F172A", borderWidth: 1, borderColor: "#1E293B", borderRadius: 16, padding: 22, width: "100%", maxWidth: 440 }}>
+            <View style={{ alignItems: "center", marginBottom: 16 }}>
+              <Ionicons name="alert-circle" size={48} color="#EF4444" />
+              <Text style={{ fontSize: 17, fontWeight: "900", color: "#FFFFFF", marginTop: 8, textAlign: "center", letterSpacing: 0.4 }}>
+                ACCREDITATION APPLICATION DECLINED
+              </Text>
+            </View>
+
+            <View style={{ backgroundColor: "rgba(239, 68, 68, 0.12)", borderWidth: 1, borderColor: "rgba(239, 68, 68, 0.4)", borderRadius: 10, padding: 12, marginBottom: 14 }}>
+              <Text style={{ fontSize: 11, fontWeight: "800", color: "#FCA5A5", marginBottom: 4, letterSpacing: 0.6 }}>
+                REASON FOR DECLINE
+              </Text>
+              <Text style={{ fontSize: 13, color: "#FEE2E2", lineHeight: 18 }}>
+                {rejectionReason || "Verification credentials provided were invalid or unconfirmed."}
+              </Text>
+            </View>
+
+            <Text style={{ fontSize: 12.5, color: "#94A3B8", marginBottom: 18, lineHeight: 18 }}>
+              Your coach profile is preserved. Upload updated credentials below to resubmit your application for System Administrator review.
+            </Text>
+
+            <View style={{ backgroundColor: "#0B132B", borderWidth: 1, borderColor: "#1E293B", borderRadius: 12, padding: 14, marginBottom: 16 }}>
+              <Text style={{ color: "#E2E8F0", fontSize: 14, fontWeight: "700", marginBottom: 10 }}>
+                Credentials & Documents
+              </Text>
+              <Button
+                label={reapplyFiles.length > 0 ? "Upload Another File" : "Choose File"}
+                variant="secondary"
+                onPress={handlePickReapplyDocument}
+              />
+              <Text style={{ color: "#64748B", fontSize: 12, marginTop: 8 }}>
+                {reapplyFiles.length > 0
+                  ? `${reapplyFiles.length} document${reapplyFiles.length > 1 ? "s" : ""} attached (Max 25MB each).`
+                  : "Professional license, certification, image, or PDF. Max 25MB."}
+              </Text>
+
+              {reapplyFiles.length > 0 && (
+                <View style={{ marginTop: 12, gap: 8 }}>
+                  {reapplyFiles.map((file, idx) => (
+                    <View
+                      key={`${file.name}_${idx}`}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        backgroundColor: "#0F172A",
+                        borderWidth: 1,
+                        borderColor: "#1E293B",
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", flex: 1, marginRight: 8, gap: 8 }}>
+                        <Ionicons
+                          name={file.mimeType?.includes("pdf") ? "document-text-outline" : "image-outline"}
+                          size={18}
+                          color="#00C8FF"
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 12.5, fontWeight: "700", color: "#FFFFFF" }} numberOfLines={1}>
+                            {file.name}
+                          </Text>
+                          {typeof file.size === "number" && (
+                            <Text style={{ fontSize: 11, color: "#64748B" }}>
+                              {(file.size / (1024 * 1024) >= 1
+                                ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
+                                : `${Math.max(1, Math.round(file.size / 1024))} KB`)}
+                            </Text>
+                          )}
+                        </View>
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => setReapplyFiles((prev) => prev.filter((_, i) => i !== idx))}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Text style={{ color: "#F87171", fontSize: 12, fontWeight: "700" }}>Remove</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </View>
+              )}
+            </View>
+
+            <View style={{ marginBottom: 16 }}>
+              <Text style={{ fontSize: 12, fontWeight: "700", color: "#CBD5E1", marginBottom: 6 }}>
+                Additional Notes (Optional)
+              </Text>
+              <TextInput
+                value={reapplyNotes}
+                onChangeText={setReapplyNotes}
+                placeholder="Add context about your updated documents..."
+                placeholderTextColor="#64748B"
+                multiline
+                style={{
+                  backgroundColor: "#0B132B",
+                  borderWidth: 1,
+                  borderColor: "#1E293B",
+                  borderRadius: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  color: "#FFFFFF",
+                  fontSize: 13,
+                  minHeight: 72,
+                  textAlignVertical: "top",
+                }}
+              />
+            </View>
+
+            <TouchableOpacity
+              onPress={handleResubmitCredentials}
+              disabled={isReapplying}
+              style={{
+                backgroundColor: reapplyFiles.length > 0 ? "#00C8FF" : "#1E293B",
+                borderRadius: 10,
+                paddingVertical: 13,
+                alignItems: "center",
+              }}
+            >
+              {isReapplying ? (
+                <ActivityIndicator color="#080F21" size="small" />
+              ) : (
+                <Text
+                  style={{
+                    color: reapplyFiles.length > 0 ? "#080F21" : "#64748B",
+                    fontWeight: "900",
+                    fontSize: 13,
+                    letterSpacing: 0.5,
+                  }}
+                >
+                  RESUBMIT CREDENTIALS FOR APPROVAL
+                </Text>
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity onPress={onLogout} style={{ marginTop: 16, alignItems: "center" }}>
+              <Text style={{ color: "#94A3B8", fontSize: 13, fontWeight: "700" }}>Log Out</Text>
+            </TouchableOpacity>
+          </View>
+        </ScrollView>
       </View>
     );
   }
@@ -4542,7 +4709,18 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
                         
                         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 2 }}>
                           <Text style={{ color: "#64748B", fontSize: 11 }}>
-                            {notif.relative_time || notif.created_at || "Recent"}
+                            {(() => {
+                              if (notif.relative_time) return notif.relative_time;
+                              if (notif.created_at) {
+                                const d = new Date(notif.created_at);
+                                if (!isNaN(d.getTime())) {
+                                  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) +
+                                    " • " +
+                                    d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+                                }
+                              }
+                              return "Recent";
+                            })()}
                           </Text>
                           {isAccepted && (
                             <View style={{ backgroundColor: "rgba(52, 211, 153, 0.15)", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: "#34D399" }}>

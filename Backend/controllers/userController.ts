@@ -63,15 +63,20 @@ export async function registerUser(req: AuthRequest, res: Response): Promise<voi
 export async function registerCoach(req: AuthRequest, res: Response): Promise<void> {
   try {
     const data = req.body as Record<string, unknown>;
-    const file = (req as any).file as Express.Multer.File | undefined;
+    const rawFiles = (req as any).files;
+    const files: Express.Multer.File[] = Array.isArray(rawFiles)
+      ? rawFiles
+      : (req as any).file
+        ? [(req as any).file]
+        : [];
 
-    const errors = validateRegisterCoach(data, !!file);
+    const errors = validateRegisterCoach(data, files.length > 0);
     if (errors.length > 0) {
       res.status(400).json({ errors });
       return;
     }
 
-    const result = await registerCoachService(data, file);
+    const result = await registerCoachService(data, files);
     res.status(201).json({
       message: 'Coach registered successfully with certification documents.',
       ...result,
@@ -218,7 +223,13 @@ export async function socialLogin(req: Request, res: Response): Promise<void> {
     });
   } catch (error: any) {
     console.error('socialLogin error:', error);
-    res.status(401).json({
+    const statusCode =
+      error instanceof ServiceError
+        ? error.statusCode
+        : (typeof error?.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 500)
+        ? error.statusCode
+        : 401;
+    res.status(statusCode).json({
       error: error?.message || 'Social authentication failed.',
       code: error?.code,
     });

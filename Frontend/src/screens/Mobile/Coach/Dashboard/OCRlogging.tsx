@@ -734,25 +734,34 @@ export function OCRlogging({
                     };
                 });
 
-                // Filter athletes: for swimming and track & field, only get times and places of coach's players, discard other athletes
+                // Filter athletes across ALL sports: only keep players belonging to the coach's roster, discard opponents/unrostered athletes
                 let finalAthleteOverview = athleteOverview;
-                if (isIndividualSport) {
+                if (coachRosterList.length > 0 || coachTeamNames.size > 0) {
                     const coachAthletesOnly = athleteOverview.filter((a) => {
-                        const aTeam = (a.team_name || "").trim().toUpperCase();
+                        const aId = String((a as any).athlete_id || (a as any).user_id || "").toLowerCase().trim();
                         const aName = (a.player_name || "").trim().toLowerCase();
-                        const isTeam = coachTeamNames.has(aTeam);
                         const isRoster = coachRosterList.some((r: any) => {
+                            const rId = String(r.athlete_id || r.user_id || "").toLowerCase().trim();
+                            if (aId && rId && (aId === rId || aId.replace(/^ath_/, "") === rId.replace(/^ath_/, ""))) {
+                                return true;
+                            }
                             const rName = String(r.full_name || `${r.first_name || ""} ${r.last_name || ""}`).trim().toLowerCase();
-                            return aName && (rName === aName || rName.includes(aName) || aName.includes(rName));
+                            return Boolean(aName && rName && (rName === aName || rName.includes(aName) || aName.includes(rName)));
                         });
-                        return isTeam || isRoster;
+                        if (coachRosterList.length > 0) {
+                            return isRoster;
+                        }
+                        const aTeam = (a.team_name || "").trim().toUpperCase();
+                        return coachTeamNames.has(aTeam);
                     });
 
                     if (coachAthletesOnly.length > 0) {
-                        finalAthleteOverview = coachAthletesOnly.map((a) => ({
-                            ...a,
-                            team_name: coachTeamName || homeTeamName,
-                        }));
+                        finalAthleteOverview = isIndividualSport
+                            ? coachAthletesOnly.map((a) => ({
+                                ...a,
+                                team_name: coachTeamName || homeTeamName,
+                            }))
+                            : coachAthletesOnly;
                     }
                 }
 
