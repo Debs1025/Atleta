@@ -1816,24 +1816,44 @@ export const getAthleteStatsAndMatchesForOfficial = async (
 
 export const fulfillScoresheetRequest = async (
   requestId: string,
-  file: File,
-  matchId?: string
+  file?: File,
+  matchId?: string,
+  autoGenerateScopedPdf: boolean = false
 ): Promise<{ request: any; scoresheetUrl: string }> => {
   const token = getStoredToken();
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('scoresheet', file);
-  if (matchId) formData.append('matchId', matchId);
-
   const cleanReqId = requestId.replace(/^notif_/, '');
-  const res = await authFetch(`${BASE_URL}/scoresheets/requests/${cleanReqId}/fulfill`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: formData,
-  });
+
+  let res: Response;
+  if (file) {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('scoresheet', file);
+    if (matchId) formData.append('matchId', matchId);
+    formData.append('scopedOnly', 'true');
+
+    res = await authFetch(`${BASE_URL}/scoresheets/requests/${cleanReqId}/fulfill`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: formData,
+    });
+  } else {
+    res = await authFetch(`${BASE_URL}/scoresheets/requests/${cleanReqId}/fulfill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        matchId,
+        autoGenerateScopedPdf: autoGenerateScopedPdf || true,
+        scopedOnly: true,
+      }),
+    });
+  }
 
   const data = await handleResponse<{ request: any; scoresheetUrl: string }>(res);
   storeReadNotificationId(requestId);

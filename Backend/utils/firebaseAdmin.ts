@@ -1,5 +1,5 @@
 import { initializeApp, getApps, cert, App } from 'firebase-admin/app';
-import { getFirestore, Firestore } from 'firebase-admin/firestore';
+import { getFirestore, Firestore, Timestamp } from 'firebase-admin/firestore';
 import { getAuth, Auth } from 'firebase-admin/auth';
 import path from 'path';
 import fs from 'fs';
@@ -100,6 +100,9 @@ export const authV1: Auth = getAuth(mainApp);
 // 4. Export Firestore db (exclusively connected to atleta-v1)
 // -------------------------------------------------------------
 export const db: Firestore = getFirestore(mainApp);
+try {
+  db.settings({ ignoreUndefinedProperties: true });
+} catch (_) {}
 
 // Specific named instances all point to atleta-v1 for 100% consistency
 export const dbV1: Firestore = getFirestore(mainApp); // Primary Main Store (atleta-v1)
@@ -107,4 +110,5 @@ export const dbV2: Firestore = getFirestore(mainApp); // atleta-v1
 export const dbBackup: Firestore = getFirestore(mainApp); // atleta-v1
 export const v1App: App = mainApp;
 export const v2App: App = mainApp;
+export { Timestamp };
 

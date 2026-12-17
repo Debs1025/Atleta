@@ -27,10 +27,12 @@ import {
   DatePickerModal,
 } from "./AthleteProfileModals";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useAccount } from "../../../../context/AccountContext";
 import { requestAuthenticatedJson, requestMultipart, getStoredAuthToken } from "../../Authentication/authShared";
 import { getSportsOfflineFirst, db, storage } from "../../../../services/firebaseClient";
 import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
 import { doc, setDoc, getDoc } from "firebase/firestore";
+import { buildPastTeamCardModel, isPastTeamSameSport } from "../../../../utils/pastTeamStats";
 
 export interface DailySessionLog {
   date: string; // "YYYY-MM-DD"
@@ -178,18 +180,48 @@ export function AthleteProfilePage({
   onRefresh,
   isRefreshing,
 }: AthleteProfilePageProps) {
+  const { account, updateAccount } = useAccount();
+
   // Edit Mode state
   const [isEditing, setIsEditing] = useState(false);
 
   // Profile form local state
-  const initialFullName = `${profile.first_name || ""} ${profile.last_name || ""}`.trim() || profile.full_name || "";
+  const resolvedInitialFirst = profile.first_name || account?.first_name || "";
+  const resolvedInitialLast = profile.last_name || account?.last_name || "";
+  const initialFullName = `${resolvedInitialFirst} ${resolvedInitialLast}`.trim() || profile.full_name || account?.full_name || "";
   const [fullName, setFullName] = useState(initialFullName);
-  const [firstName, setFirstName] = useState(profile.first_name);
-  const [lastName, setLastName] = useState(profile.last_name);
-  const [birthdate, setBirthdate] = useState(profile.birthdate);
-  const [gender, setGender] = useState(profile.gender || "");
-  const [province, setProvince] = useState((profile.province || "").replace(/,\s*PH(ILIPPINES)?$/i, "").trim());
-  const [category, setCategory] = useState<AthleteProfile["category"]>(profile.category);
+  const [firstName, setFirstName] = useState(resolvedInitialFirst);
+  const [lastName, setLastName] = useState(resolvedInitialLast);
+  const [birthdate, setBirthdate] = useState(profile.birthdate || account?.birthdate || "");
+  const [gender, setGender] = useState(profile.gender || account?.gender || "");
+  const [province, setProvince] = useState((profile.province || account?.province || "").replace(/,\s*PH(ILIPPINES)?$/i, "").trim());
+  const [category, setCategory] = useState<AthleteProfile["category"]>(profile.category || (account?.category as any) || "BASKETBALL");
+  const [selectedSports, setSelectedSports] = useState<string[]>(() => {
+    const initial = Array.isArray(profile.sports) && profile.sports.length > 0
+      ? profile.sports
+      : Array.isArray(account?.sports) && account.sports.length > 0
+        ? account.sports
+        : [profile.category || (account?.category as any) || "BASKETBALL"];
+    return Array.from(new Set(initial.map((s) => String(s || "").toUpperCase().trim()).filter(Boolean)));
+  });
+
+  const toggleAdditionalSport = (sportName: string) => {
+    const norm = String(sportName || "").toUpperCase().trim();
+    if (!norm) return;
+    if (!isEditing) setIsEditing(true);
+    setSelectedSports((prev) => {
+      const primaryNorm = String(category || "").toUpperCase().trim();
+      const exists = prev.some((s) => s.toUpperCase().trim() === norm);
+      if (exists) {
+        // Keep primary sport always selected
+        if (norm === primaryNorm || prev.length <= 1) return prev;
+        return prev.filter((s) => s.toUpperCase().trim() !== norm);
+      }
+      return Array.from(new Set([...prev, norm]));
+    });
+  };
+  const [contactNumber, setContactNumber] = useState(profile.contact_number || (profile as any).phone || account?.contact_number || account?.phoneNumber || "");
+  const [contactNumberError, setContactNumberError] = useState("");
   const activeTeamId = (profile as any)?.team_id || (profile as any)?.current_affiliation?.team_id || (profile as any)?.teamId || null;
   const [hasActiveTeam, setHasActiveTeam] = useState<boolean>(Boolean(activeTeamId));
 
@@ -259,23 +291,37 @@ export function AthleteProfilePage({
 
   React.useEffect(() => {
     if (isEditing) return;
-    setFirstName(profile.first_name);
-    setLastName(profile.last_name);
-    setBirthdate(profile.birthdate);
-    setGender(profile.gender || "");
-    setProvince((profile.province || "").replace(/,\s*PH(ILIPPINES)?$/i, "").trim());
-    if (profile.category) setCategory(profile.category);
-    setHeightCm(profile.height_cm);
-    setWeightKg(profile.weight_kg);
-    setWingspanCm(profile.wingspan_cm);
-    setAvatarUri(profile.avatar_url || (profile as any).avatar_uri);
+    const effFirst = profile.first_name || account?.first_name || "";
+    const effLast = profile.last_name || account?.last_name || "";
+    const effBirthdate = profile.birthdate || account?.birthdate || "";
+    const effGender = profile.gender || account?.gender || "";
+    const effProvince = (profile.province || account?.province || "").replace(/,\s*PH(ILIPPINES)?$/i, "").trim();
+    const effCategory = profile.category || (account?.category as any) || "BASKETBALL";
+    const effContact = profile.contact_number || (profile as any).phone || account?.contact_number || account?.phoneNumber || "";
+    const effHeight = profile.height_cm ?? account?.height_cm ?? 0;
+    const effWeight = profile.weight_kg ?? account?.weight_kg ?? 0;
+    const effWingspan = profile.wingspan_cm ?? account?.wingspan_cm ?? 0;
+    const effAvatar = profile.avatar_url || (profile as any).avatar_uri || account?.avatar_url || "";
 
-    const norm = normalizeDocuments(profile.eligible_documents || (profile as any).documents);
+    setFirstName(effFirst);
+    setLastName(effLast);
+    setBirthdate(effBirthdate);
+    setGender(effGender);
+    setProvince(effProvince);
+    if (effCategory) setCategory(effCategory);
+    setContactNumber(effContact);
+    setContactNumberError("");
+    setHeightCm(effHeight);
+    setWeightKg(effWeight);
+    setWingspanCm(effWingspan);
+    setAvatarUri(effAvatar);
+
+    const norm = normalizeDocuments(profile.eligible_documents || (profile as any).documents || account?.eligible_documents);
     const hasUploadedInProfile = norm.some((d) => d.status === "UPLOADED" || d.fileUri);
     if (hasUploadedInProfile) {
       setDocuments(norm);
     } else {
-      const athleteUid = profile.athlete_id || (profile as any).user_id || (profile as any).id;
+      const athleteUid = profile.athlete_id || (profile as any).user_id || (profile as any).id || account?.uid;
       const cleanId = athleteUid ? String(athleteUid).replace(/^ath_/, "") : "";
       AsyncStorage.getItem(`atleta_offline_eligible_docs_${cleanId}`)
         .then((cachedStr) => {
@@ -290,12 +336,35 @@ export function AthleteProfilePage({
         })
         .catch(() => setDocuments(norm));
     }
-  }, [profile, isEditing]);
+  }, [profile, isEditing, account]);
 
   // UI state
   const [showCategoryPicker, setShowCategoryPicker] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [docsDrawerOpen, setDocsDrawerOpen] = useState(false);
+  const [pastTeamsDrawerOpen, setPastTeamsDrawerOpen] = useState(true);
+  const [pastTeamsList, setPastTeamsList] = useState<any[]>(
+    Array.isArray(profile.past_teams) ? profile.past_teams : []
+  );
+
+  React.useEffect(() => {
+    if (Array.isArray(profile.past_teams)) {
+      setPastTeamsList(profile.past_teams);
+    }
+  }, [profile.past_teams]);
+
+  React.useEffect(() => {
+    // Zero-quota optimization: reuse profile.past_teams from parent if available, only fetch if empty or user explicitly pulled to refresh
+    if (isRefreshing || !Array.isArray(profile.past_teams) || profile.past_teams.length === 0) {
+      requestAuthenticatedJson("/athletes/past-teams")
+        .then((res: any) => {
+          if (res && Array.isArray(res.past_teams)) {
+            setPastTeamsList(res.past_teams);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isRefreshing]);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState(false);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
 
@@ -305,6 +374,8 @@ export function AthleteProfilePage({
   const [newDocAsset, setNewDocAsset] = useState<{ name: string; uri: string } | null>(null);
   const [addDocError, setAddDocError] = useState("");
   const [uploadingDocId, setUploadingDocId] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [isSavingNewDoc, setIsSavingNewDoc] = useState<boolean>(false);
 
   // Password change
   const [passwordDrawerOpen, setPasswordDrawerOpen] = useState(false);
@@ -650,33 +721,37 @@ export function AthleteProfilePage({
     } catch (_) {}
   };
 
-  // Helper to reliably convert file URI to uploadable Blob or Uint8Array
-  const convertUriToBlobOrBytes = async (uri: string): Promise<Blob | Uint8Array> => {
+  // Client-side image compression to reduce payload sizes and ensure instant uploads
+  const compressImageIfNeeded = async (
+    uri: string,
+    mimeType?: string
+  ): Promise<{ uri: string; mime: string }> => {
+    const isPdf = uri.toLowerCase().endsWith(".pdf") || mimeType?.includes("pdf");
+    if (isPdf) {
+      return { uri, mime: "application/pdf" };
+    }
+
+    try {
+      // Compress with hardware acceleration to max width 1200px at 0.72 quality (~150KB-250KB clean payload)
+      const manip = await ImageManipulator.manipulateAsync(
+        uri,
+        [{ resize: { width: 1200 } }],
+        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
+      );
+      return { uri: manip.uri, mime: "image/jpeg" };
+    } catch (e) {
+      console.warn("Client compression fallback:", e);
+      return { uri, mime: mimeType || "image/jpeg" };
+    }
+  };
+
+  // Helper to reliably convert file URI to uploadable Blob without blocking UI thread
+  const convertUriToBlobOrBytes = async (uri: string): Promise<Blob> => {
     try {
       const res = await fetch(uri);
       const blob = await res.blob();
       if (blob && (blob.size > 0 || (blob as any)._data)) {
         return blob;
-      }
-    } catch (_) {}
-
-    try {
-      const b64 = await FileSystem.readAsStringAsync(uri, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      if (b64) {
-        const binaryStr = (globalThis as any).atob
-          ? (globalThis as any).atob(b64)
-          : (globalThis as any).Buffer
-          ? (globalThis as any).Buffer.from(b64, "base64").toString("binary")
-          : "";
-        if (binaryStr) {
-          const bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
-          }
-          return bytes;
-        }
       }
     } catch (_) {}
 
@@ -695,6 +770,7 @@ export function AthleteProfilePage({
   const handlePickDocument = async (docId: string) => {
     try {
       setUploadingDocId(docId);
+      setUploadProgress(15);
       const result = await DocumentPicker.getDocumentAsync({
         type: ["application/pdf", "image/*", "*/*"],
         copyToCacheDirectory: true,
@@ -703,7 +779,13 @@ export function AthleteProfilePage({
       if (!result.canceled && result.assets && result.assets.length > 0) {
         const asset = result.assets[0];
         const isPdf = asset.name?.toLowerCase().endsWith(".pdf") || asset.mimeType?.includes("pdf");
-        const mime = asset.mimeType || (isPdf ? "application/pdf" : "image/jpeg");
+        const rawMime = asset.mimeType || (isPdf ? "application/pdf" : "image/jpeg");
+
+        // Compress image on client-side before upload to reduce payload sizes drastically
+        setUploadProgress(30);
+        const compressed = await compressImageIfNeeded(asset.uri, rawMime);
+        const uploadUri = compressed.uri;
+        const uploadMime = compressed.mime;
 
         let docType = "psa_birth_certificate";
         const targetDoc = documents.find((d) => d.id === docId);
@@ -721,20 +803,40 @@ export function AthleteProfilePage({
           }
         }
 
-        let persistentUri = asset.uri;
+        let persistentUri = uploadUri;
         try {
           const athleteUid = profile.athlete_id || (profile as any).user_id || "athlete";
           const cleanId = String(athleteUid).replace(/^ath_/, "");
-          const fileData = await convertUriToBlobOrBytes(asset.uri);
-          const fileExt = asset.name?.split(".").pop() || (isPdf ? "pdf" : "jpg");
+          const fileData = await convertUriToBlobOrBytes(uploadUri);
+          const fileExt = isPdf ? "pdf" : "jpg";
           const safeName = (asset.name || `${docType}.${fileExt}`).replace(/[^a-zA-Z0-9._-]/g, "_");
           const storagePath = `documents/${cleanId}/${Date.now()}_${safeName}`;
           const storageRef = ref(storage, storagePath);
-          await uploadBytesResumable(storageRef, fileData as any, { contentType: mime });
-          const dlUrl = await getDownloadURL(storageRef);
+
+          // Accurate progress tracking on client-side upload pipeline
+          const uploadTask = uploadBytesResumable(storageRef, fileData as any, { contentType: uploadMime });
+          uploadTask.on(
+            "state_changed",
+            (snapshot) => {
+              if (snapshot.totalBytes > 0) {
+                const pct = 30 + Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 60);
+                setUploadProgress(Math.min(pct, 95));
+              }
+            },
+            (err) => console.warn("Storage upload progress note:", err)
+          );
+
+          // Enforce 15s timeout guard so upload promise resolves quickly without hanging indefinitely
+          const timeoutPromise = new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("Storage upload timed out")), 15000)
+          );
+
+          await Promise.race([uploadTask, timeoutPromise]);
+          const dlUrl = await getDownloadURL(storageRef).catch(() => null);
           if (dlUrl) persistentUri = dlUrl;
+          setUploadProgress(100);
         } catch (storageErr) {
-          console.warn("Storage upload notice:", storageErr);
+          console.warn("Storage upload notice (falling back to local/cached URI):", storageErr);
         }
 
         const updatedDocs = (documents || []).map((doc) =>
@@ -756,16 +858,17 @@ export function AthleteProfilePage({
         onUpdateProfile({ ...profile, eligible_documents: updatedDocs });
         await syncDocumentsToStorage(updatedDocs);
 
-        if (asset.uri) {
+        // Upload lightweight compressed payload to backend asynchronously
+        if (uploadUri) {
           const formData = new FormData();
           formData.append("document", {
-            uri: asset.uri,
-            name: asset.name || (isPdf ? "document.pdf" : "document.jpg"),
-            type: mime,
+            uri: uploadUri,
+            name: asset.name ? (isPdf ? asset.name : asset.name.replace(/\.[^.]+$/, ".jpg")) : (isPdf ? "document.pdf" : "document.jpg"),
+            type: uploadMime,
           } as any);
           formData.append("doc_type", docType);
           formData.append("document_type", docType.toUpperCase());
-          await requestMultipart("/athletes/documents", formData).catch(() => null);
+          requestMultipart("/athletes/documents", formData).catch(() => null);
         }
 
         Alert.alert(
@@ -778,6 +881,7 @@ export function AthleteProfilePage({
       Alert.alert("Upload Error", "Could not complete document upload. Please try again.");
     } finally {
       setUploadingDocId(null);
+      setUploadProgress(0);
     }
   };
 
@@ -818,71 +922,111 @@ export function AthleteProfilePage({
       return;
     }
 
-    const isPdf = newDocAsset?.name?.toLowerCase().endsWith(".pdf");
-    const mime = isPdf ? "application/pdf" : "image/jpeg";
+    try {
+      setIsSavingNewDoc(true);
+      setUploadProgress(15);
 
-    let persistentUri = newDocAsset?.uri;
-    if (newDocAsset?.uri) {
-      try {
-        const athleteUid = profile.athlete_id || (profile as any).user_id || "athlete";
-        const cleanId = String(athleteUid).replace(/^ath_/, "");
-        const fileData = await convertUriToBlobOrBytes(newDocAsset.uri);
-        const fileExt = newDocAsset.name?.split(".").pop() || (isPdf ? "pdf" : "jpg");
-        const cleanType = newDocTitle.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
-        const safeName = (newDocAsset.name || `${cleanType}.${fileExt}`).replace(/[^a-zA-Z0-9._-]/g, "_");
-        const storagePath = `documents/${cleanId}/${Date.now()}_${safeName}`;
-        const storageRef = ref(storage, storagePath);
-        await uploadBytesResumable(storageRef, fileData as any, { contentType: mime });
-        const dlUrl = await getDownloadURL(storageRef);
-        if (dlUrl) persistentUri = dlUrl;
-      } catch (storageErr) {
-        console.warn("Modal storage upload notice:", storageErr);
+      const isPdf = newDocAsset?.name?.toLowerCase().endsWith(".pdf");
+      const rawMime = isPdf ? "application/pdf" : "image/jpeg";
+
+      let persistentUri = newDocAsset?.uri;
+      let uploadUri = newDocAsset?.uri;
+      let uploadMime = rawMime;
+
+      if (newDocAsset?.uri) {
+        setUploadProgress(30);
+        // Client-side image compression
+        const compressed = await compressImageIfNeeded(newDocAsset.uri, rawMime);
+        uploadUri = compressed.uri;
+        uploadMime = compressed.mime;
+
+        try {
+          const athleteUid = profile.athlete_id || (profile as any).user_id || "athlete";
+          const cleanId = String(athleteUid).replace(/^ath_/, "");
+          const fileData = await convertUriToBlobOrBytes(uploadUri);
+          const fileExt = isPdf ? "pdf" : "jpg";
+          const cleanType = newDocTitle.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+          const safeName = (newDocAsset.name || `${cleanType}.${fileExt}`).replace(/[^a-zA-Z0-9._-]/g, "_");
+          const storagePath = `documents/${cleanId}/${Date.now()}_${safeName}`;
+          const storageRef = ref(storage, storagePath);
+
+          // Upload with progress tracking
+          const uploadTask = uploadBytesResumable(storageRef, fileData as any, { contentType: uploadMime });
+          uploadTask.on(
+            "state_changed",
+            (snapshot) => {
+              if (snapshot.totalBytes > 0) {
+                const pct = 30 + Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 60);
+                setUploadProgress(Math.min(pct, 95));
+              }
+            },
+            (err) => console.warn("Modal storage upload progress note:", err)
+          );
+
+          // 15s timeout guard
+          const timeoutPromise = new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("Storage upload timed out")), 15000)
+          );
+
+          await Promise.race([uploadTask, timeoutPromise]);
+          const dlUrl = await getDownloadURL(storageRef).catch(() => null);
+          if (dlUrl) persistentUri = dlUrl;
+          setUploadProgress(100);
+        } catch (storageErr) {
+          console.warn("Modal storage upload notice:", storageErr);
+        }
       }
+
+      const newDoc: EligibleDocument = {
+        id: `doc_${Date.now()}`,
+        title: newDocTitle.trim(),
+        category: "OTHER",
+        fileName: newDocAsset?.name,
+        fileUri: persistentUri,
+        status: newDocAsset ? "UPLOADED" : "PENDING",
+        uploadedAt: newDocAsset
+          ? new Date().toLocaleDateString("en-US", {
+            month: "short",
+            day: "numeric",
+            year: "numeric",
+          }).toUpperCase()
+          : undefined,
+      };
+
+      const updated = [...documents, newDoc];
+      setDocuments(updated);
+      onUpdateProfile({ ...profile, eligible_documents: updated });
+      await syncDocumentsToStorage(updated);
+
+      if (uploadUri) {
+        const formData = new FormData();
+        formData.append("document", {
+          uri: uploadUri,
+          name: newDocAsset?.name ? (isPdf ? newDocAsset.name : newDocAsset.name.replace(/\.[^.]+$/, ".jpg")) : (isPdf ? "document.pdf" : "document.jpg"),
+          type: uploadMime,
+        } as any);
+        const cleanType = newDocTitle.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+        formData.append("doc_type", cleanType);
+        formData.append("document_type", cleanType.toUpperCase());
+        requestMultipart("/athletes/documents", formData).catch(() => null);
+      }
+
+      setNewDocTitle("");
+      setNewDocAsset(null);
+      setAddDocError("");
+      setShowAddDocModal(false);
+
+      Alert.alert(
+        "Document Added",
+        `"${newDoc.title}" has been successfully added to your eligible documents list.`
+      );
+    } catch (err: any) {
+      console.warn("handleSaveNewDocument error:", err);
+      Alert.alert("Upload Notice", "Document saved to profile. Background sync in progress.");
+    } finally {
+      setIsSavingNewDoc(false);
+      setUploadProgress(0);
     }
-
-    const newDoc: EligibleDocument = {
-      id: `doc_${Date.now()}`,
-      title: newDocTitle.trim(),
-      category: "OTHER",
-      fileName: newDocAsset?.name,
-      fileUri: persistentUri,
-      status: newDocAsset ? "UPLOADED" : "PENDING",
-      uploadedAt: newDocAsset
-        ? new Date().toLocaleDateString("en-US", {
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-        }).toUpperCase()
-        : undefined,
-    };
-
-    const updated = [...documents, newDoc];
-    setDocuments(updated);
-    onUpdateProfile({ ...profile, eligible_documents: updated });
-    await syncDocumentsToStorage(updated);
-
-    if (newDocAsset?.uri) {
-      const formData = new FormData();
-      formData.append("document", {
-        uri: newDocAsset.uri,
-        name: newDocAsset.name || (isPdf ? "document.pdf" : "document.jpg"),
-        type: mime,
-      } as any);
-      const cleanType = newDocTitle.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
-      formData.append("doc_type", cleanType);
-      formData.append("document_type", cleanType.toUpperCase());
-      requestMultipart("/athletes/documents", formData).catch(() => null);
-    }
-
-    setNewDocTitle("");
-    setNewDocAsset(null);
-    setAddDocError("");
-    setShowAddDocModal(false);
-
-    Alert.alert(
-      "Document Added",
-      `"${newDoc.title}" has been successfully added to your eligible documents list.`
-    );
   };
 
   const openCalendar = () => {
@@ -977,6 +1121,21 @@ export function AthleteProfilePage({
 
     const safeBirthdate = (birthdate || profile.birthdate || "").trim();
 
+    const rawContact = (contactNumber || "").trim();
+    let cleanedContact = "";
+    if (rawContact) {
+      cleanedContact = rawContact.replace(/[\s\-_()]/g, "");
+      if (cleanedContact.startsWith("+63")) cleanedContact = "0" + cleanedContact.slice(3);
+      else if (cleanedContact.startsWith("63") && cleanedContact.length === 12) cleanedContact = "0" + cleanedContact.slice(2);
+      else if (cleanedContact.length === 10 && cleanedContact.startsWith("9")) cleanedContact = "0" + cleanedContact;
+
+      if (!/^09\d{9}$/.test(cleanedContact)) {
+        setContactNumberError("Contact number must be 11 digits starting with 09 (e.g. 09123456789).");
+        Alert.alert("Invalid Contact Number", "Contact number must be 11 digits starting with 09 (e.g. 09123456789).");
+        return;
+      }
+    }
+
     const updated: AthleteProfile = {
       ...profile,
       first_name: resolvedFirst,
@@ -986,6 +1145,9 @@ export function AthleteProfilePage({
       gender: gender,
       province: province,
       category: category,
+      sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
+      contact_number: cleanedContact,
+      phone: cleanedContact,
       height_cm: safeHeight,
       weight_kg: safeWeight,
       wingspan_cm: safeWingspan,
@@ -996,8 +1158,8 @@ export function AthleteProfilePage({
     setIsSavingProfile(true);
 
     try {
-      // 1. Synchronize to Firestore Athlete_Profiles & Users document
-      let athleteUid = profile.athlete_id || (profile as any).user_id;
+      // 1. Resolve UID with all fallbacks
+      let athleteUid = profile.athlete_id || (profile as any).user_id || account?.uid;
       if (!athleteUid) {
         try {
           const token = await getStoredAuthToken();
@@ -1012,9 +1174,47 @@ export function AthleteProfilePage({
         } catch (_) {}
       }
 
-      if (athleteUid) {
-        const cleanId = String(athleteUid).replace(/^ath_/, "");
-        const canonicalId = String(athleteUid).startsWith("ath_") ? athleteUid : `ath_${cleanId}`;
+      const cleanId = String(athleteUid || account?.cleanUid || "").replace(/^ath_/, "");
+      const canonicalId = cleanId ? `ath_${cleanId}` : "";
+
+      // 2. Immediate optimistic state update & close edit mode
+      try {
+        onUpdateProfile(updated);
+      } catch (parentErr) {
+        console.warn("onUpdateProfile notice:", parentErr);
+      }
+      setIsEditing(false);
+      setContactNumberError("");
+      setSaveSuccessMsg(true);
+      setTimeout(() => setSaveSuccessMsg(false), 2500);
+
+      // 3. Persist local AccountContext state + cache without launching duplicate PATCH calls
+      updateAccount(
+        {
+          first_name: resolvedFirst,
+          last_name: resolvedLast,
+          full_name: resolvedFullName,
+          contact_number: cleanedContact || undefined,
+          phoneNumber: cleanedContact || undefined,
+          height_cm: safeHeight,
+          weight_kg: safeWeight,
+          wingspan_cm: safeWingspan,
+          category: category,
+          sport_type: category,
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
+          gender: gender,
+          province: province,
+          birthdate: safeBirthdate,
+          avatar_url: avatarUri,
+          eligible_documents: documents,
+        },
+        { skipApiSync: true }
+      ).catch((accErr) => {
+        console.warn("updateAccount notice:", accErr);
+      });
+
+      // 4. Fire client Firestore sync non-blocking alongside single authoritative REST PATCH
+      if (cleanId) {
         const firestorePayload = sanitizeForFirestore({
           first_name: resolvedFirst,
           last_name: resolvedLast,
@@ -1023,7 +1223,12 @@ export function AthleteProfilePage({
           gender: gender || "",
           province: province || "",
           category: category || "BASKETBALL",
+          sport_type: category || "BASKETBALL",
+          sports_type: category || "BASKETBALL",
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
           position: category || "BASKETBALL",
+          contact_number: cleanedContact || null,
+          phoneNumber: cleanedContact || null,
           height_cm: safeHeight,
           weight_kg: safeWeight,
           wingspan_cm: safeWingspan,
@@ -1037,56 +1242,62 @@ export function AthleteProfilePage({
           first_name: resolvedFirst,
           last_name: resolvedLast,
           full_name: resolvedFullName,
+          category: category || "BASKETBALL",
+          sport_type: category || "BASKETBALL",
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
+          contact_number: cleanedContact || null,
+          phoneNumber: cleanedContact || null,
           avatar_url: avatarUri || "",
           profile_image: avatarUri || "",
           updated_at: new Date().toISOString(),
         });
 
-        try {
-          await Promise.all([
-            setDoc(doc(db, "Athlete_Profiles", canonicalId), firestorePayload, { merge: true }).catch(() => null),
-            setDoc(doc(db, "Athlete_Profiles", cleanId), firestorePayload, { merge: true }).catch(() => null),
-            setDoc(doc(db, "Users", cleanId), userPayload, { merge: true }).catch(() => null),
-          ]);
-        } catch (fErr) {
-          console.warn("AthleteProfilePage handleSave Firestore notice:", fErr);
+        Promise.all([
+          setDoc(doc(db, "Athlete_Profiles", canonicalId), firestorePayload, { merge: true }).catch(() => null),
+          setDoc(doc(db, "Athlete_Profiles", cleanId), firestorePayload, { merge: true }).catch(() => null),
+          setDoc(doc(db, "Users", cleanId), userPayload, { merge: true }).catch(() => null),
+        ]).catch(() => null);
+      }
+
+      // 5. Persist to AsyncStorage non-blocking
+      AsyncStorage.setItem("atleta_offline_athlete_profile_cache", JSON.stringify(updated)).catch(() => null);
+
+      // 6. Single authoritative backend REST API PATCH
+      try {
+        await requestAuthenticatedJson("/athletes/profile", "PATCH", {
+          first_name: resolvedFirst,
+          last_name: resolvedLast,
+          full_name: resolvedFullName,
+          contact_number: cleanedContact || undefined,
+          phoneNumber: cleanedContact || undefined,
+          height_cm: safeHeight,
+          weight_kg: safeWeight,
+          wingspan_cm: safeWingspan,
+          position: category,
+          sport_type: category,
+          sports_type: category,
+          sports: Array.from(new Set([String(category || "BASKETBALL").toUpperCase().trim(), ...selectedSports].filter(Boolean))),
+          category: category,
+          gender: gender,
+          province: province,
+          birthdate: safeBirthdate,
+          avatar_url: avatarUri,
+          eligible_documents: documents,
+        });
+      } catch (apiErr: any) {
+        const errMsg = String(apiErr?.message || "").toLowerCase();
+        if (errMsg.includes("phone number") || errMsg.includes("already registered")) {
+          setContactNumberError("This phone number is already registered to another account.");
+          Alert.alert("Invalid Phone Number", "This phone number is already registered to another account.");
+          return;
         }
       }
 
-      // 2. Persist to AsyncStorage immediately
-      await AsyncStorage.setItem("atleta_offline_athlete_profile_cache", JSON.stringify(updated)).catch(() => null);
-
-      // 3. Update active parent state and toggle editing mode
-      try {
-        onUpdateProfile(updated);
-      } catch (parentErr) {
-        console.warn("onUpdateProfile notice:", parentErr);
-      }
-      setIsEditing(false);
-      setSaveSuccessMsg(true);
-      setTimeout(() => setSaveSuccessMsg(false), 2500);
-
-      // 4. Background sync to backend REST API
-      requestAuthenticatedJson("/athletes/profile", "PATCH", {
-        first_name: resolvedFirst,
-        last_name: resolvedLast,
-        full_name: resolvedFullName,
-        height_cm: safeHeight,
-        weight_kg: safeWeight,
-        wingspan_cm: safeWingspan,
-        position: category,
-        sport_type: category,
-        gender: gender,
-        province: province,
-        birthdate: safeBirthdate,
-        avatar_url: avatarUri,
-        eligible_documents: documents,
-      }).catch(() => null);
-
       Alert.alert("Profile Updated", "Your athlete credentials and profile details have been saved successfully.");
-    } catch (saveErr) {
+    } catch (saveErr: any) {
       console.warn("Athlete profile save error:", saveErr);
-      Alert.alert("Save Error", "Failed to save profile changes. Please try again.");
+      const errMsg = saveErr?.message || String(saveErr || "Failed to save profile changes. Please try again.");
+      Alert.alert("Save Error", errMsg);
     } finally {
       setIsSavingProfile(false);
     }
@@ -1101,6 +1312,8 @@ export function AthleteProfilePage({
     setGender(profile.gender || "");
     setProvince(profile.province || "");
     setCategory(profile.category);
+    setContactNumber(profile.contact_number || (profile as any).phone || "");
+    setContactNumberError("");
     setHeightCm(profile.height_cm);
     setWeightKg(profile.weight_kg);
     setWingspanCm(profile.wingspan_cm);
@@ -1292,6 +1505,42 @@ export function AthleteProfilePage({
           </View>
         </View>
 
+        {/* Multi-Sport Selection */}
+        <View style={[styles.fieldGroup, { marginTop: -4, marginBottom: 14 }]}>
+          <Text style={styles.fieldLabel}>ALL SPORTS PLAYED (MULTI-SPORT)</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
+            {dynamicCategories.map((spOption: string) => {
+              const normOpt = String(spOption || "").toUpperCase().trim();
+              const isPrimary = normOpt === String(category || "").toUpperCase().trim();
+              const isSelected = isPrimary || selectedSports.some((s) => s.toUpperCase().trim() === normOpt);
+              return (
+                <Pressable
+                  key={spOption}
+                  onPress={() => toggleAdditionalSport(spOption)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
+                    borderRadius: 18,
+                    borderWidth: 1,
+                    borderColor: isSelected ? "#00C8FF" : "rgba(255,255,255,0.12)",
+                    backgroundColor: isSelected ? "rgba(0,200,255,0.16)" : "#0B162C",
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: isSelected ? "#00C8FF" : "#94A3B8",
+                      fontSize: 12,
+                      fontWeight: isSelected ? "700" : "500",
+                    }}
+                  >
+                    {spOption}{isPrimary ? " ★" : ""}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
         {/* Gender & Province Row */}
         <View style={[styles.rowTwoFields, { marginTop: -8 }]}>
           {/* Field 1: Gender */}
@@ -1341,6 +1590,39 @@ export function AthleteProfilePage({
               )}
             </View>
           </View>
+        </View>
+
+        {/* Contact Number Field */}
+        <View style={[styles.fieldGroup, { marginTop: -4 }]}>
+          <Text style={styles.fieldLabel}>CONTACT NUMBER</Text>
+          <View
+            style={[
+              styles.inputWrapper,
+              isEditing && styles.inputWrapperEditable,
+              contactNumberError ? { borderColor: "#EF4444" } : null,
+            ]}
+          >
+            <TextInput
+              style={styles.textInput}
+              value={contactNumber}
+              editable={isEditing}
+              onChangeText={(text) => {
+                setContactNumber(text);
+                if (contactNumberError) setContactNumberError("");
+              }}
+              placeholder="09XXXXXXXXX"
+              placeholderTextColor="#64748B"
+              keyboardType="phone-pad"
+            />
+            {isEditing && (
+              <Ionicons name="pencil-sharp" size={14} color="#38BDF8" />
+            )}
+          </View>
+          {contactNumberError ? (
+            <Text style={{ color: "#EF4444", fontSize: 12, marginTop: 4 }}>
+              {contactNumberError}
+            </Text>
+          ) : null}
         </View>
 
         {/* Physical Stats Section Header */}
@@ -1693,27 +1975,159 @@ export function AthleteProfilePage({
           <Text style={styles.fieldLabel}>CURRENT AFFILIATION</Text>
           <View style={styles.affiliationCard}>
             <View style={styles.affiliationLeft}>
-              <View style={styles.shieldIconWrapper}>
-                <Ionicons name="shield-outline" size={22} color="#38BDF8" />
+              <View style={[styles.shieldIconWrapper, (!hasActiveTeam || !profile.current_affiliation?.team_id || profile.current_affiliation?.team_name?.toLowerCase().includes("unassigned")) && { backgroundColor: "rgba(100, 116, 139, 0.15)" }]}>
+                <Ionicons
+                  name="shield-outline"
+                  size={22}
+                  color={hasActiveTeam && profile.current_affiliation?.team_id && !profile.current_affiliation?.team_name?.toLowerCase().includes("unassigned") ? "#38BDF8" : "#64748B"}
+                />
               </View>
               <View style={styles.affiliationTextGroup}>
                 <Text style={styles.teamNameText}>
-                  {profile.current_affiliation.team_name}
+                  {hasActiveTeam && profile.current_affiliation?.team_id && !profile.current_affiliation?.team_name?.toLowerCase().includes("unassigned")
+                    ? profile.current_affiliation.team_name
+                    : "No Team Assigned"}
                 </Text>
                 <Text style={styles.sportTagText}>
-                  {profile.current_affiliation.sport_type} TEAM
+                  {hasActiveTeam && profile.current_affiliation?.team_id && !profile.current_affiliation?.team_name?.toLowerCase().includes("unassigned")
+                    ? `${profile.current_affiliation.sport_type || profile.category || "ATHLETIC"} TEAM`
+                    : `FREE AGENT • ${profile.category || "ATHLETE"}`}
                 </Text>
               </View>
             </View>
 
-            {profile.current_affiliation.is_verified && (
+            {hasActiveTeam && profile.current_affiliation?.team_id && !profile.current_affiliation?.team_name?.toLowerCase().includes("unassigned") && profile.current_affiliation.is_verified && (
               <View style={styles.verifiedBadge}>
                 <Ionicons name="checkmark-circle" size={22} color="#38BDF8" />
               </View>
             )}
           </View>
-
         </View>
+
+        {/* Past Teams History Section (same sport only) */}
+        {(() => {
+          const sameSportPastTeams = pastTeamsList.filter((pt) =>
+            isPastTeamSameSport(pt, category || profile.category || profile.sport_type)
+          );
+          return (
+        <View style={styles.drawerContainer}>
+          <Pressable
+            style={styles.drawerHeader}
+            onPress={() => setPastTeamsDrawerOpen(!pastTeamsDrawerOpen)}
+          >
+            <View style={styles.drawerTitleRow}>
+              <Ionicons name="time-outline" size={16} color="#EF4444" />
+              <Text style={styles.drawerTitleText}>
+                Past Teams History ({sameSportPastTeams.length} Team{sameSportPastTeams.length === 1 ? "" : "s"})
+              </Text>
+            </View>
+            <Ionicons
+              name={pastTeamsDrawerOpen ? "chevron-up" : "chevron-down"}
+              size={18}
+              color="#EF4444"
+            />
+          </Pressable>
+
+          {pastTeamsDrawerOpen && (
+            <View style={styles.drawerContent}>
+              <Text style={{ color: "#94A3B8", fontSize: 11, marginBottom: 12 }}>
+                Historical record of your stats, averages, and accomplishments from teams you were terminated or released from.
+              </Text>
+
+              {sameSportPastTeams.length === 0 ? (
+                <View
+                  style={{
+                    alignItems: "center",
+                    paddingVertical: 20,
+                    paddingHorizontal: 16,
+                    backgroundColor: "#161B26",
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: "#1E293B",
+                  }}
+                >
+                  <Ionicons name="time-outline" size={32} color="#64748B" style={{ marginBottom: 8 }} />
+                  <Text style={{ color: "#F8FAFC", fontSize: 13, fontWeight: "700", marginBottom: 4 }}>
+                    No Past Teams Recorded
+                  </Text>
+                  <Text style={{ color: "#94A3B8", fontSize: 11, textAlign: "center", lineHeight: 16 }}>
+                    When you are transferred, released, or terminated from an athletic team roster, your complete historical game stats, tenure, and records with that team will be preserved here.
+                  </Text>
+                </View>
+              ) : (
+                sameSportPastTeams.map((pastTeam, idx) => {
+                  const isSuspended = String(pastTeam.status || "").toLowerCase() === "suspended";
+                  const badgeColor = isSuspended ? "#F59E0B" : "#EF4444";
+                  const { coachDisplay, tiles } = buildPastTeamCardModel(
+                    pastTeam,
+                    profile.category,
+                    profile.match_progression || []
+                  );
+                  return (
+                  <View
+                    key={pastTeam.team_id || idx}
+                    style={{
+                      backgroundColor: "#161B26",
+                      borderRadius: 14,
+                      padding: 14,
+                      borderWidth: 1,
+                      borderColor: badgeColor,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" }}>
+                      <View style={{ flex: 1 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 2 }}>
+                          <View style={{ backgroundColor: badgeColor, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                            <Text style={{ color: "#FFFFFF", fontSize: 9, fontWeight: "900" }}>
+                              {pastTeam.status ? String(pastTeam.status).toUpperCase() : "SUSPENDED"}
+                            </Text>
+                          </View>
+                          <Text style={{ color: "#94A3B8", fontSize: 11, fontWeight: "700" }}>
+                            {pastTeam.sport_type || profile.category || "ATHLETIC"}
+                          </Text>
+                        </View>
+                        <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "900" }}>
+                          {pastTeam.team_name}
+                        </Text>
+                        <Text style={{ color: "#94A3B8", fontSize: 11, marginTop: 2 }}>
+                          {coachDisplay} • #{pastTeam.jersey_number ?? "--"} • {pastTeam.position || "Player"}
+                        </Text>
+                        <Text style={{ color: "#64748B", fontSize: 10, marginTop: 2 }}>
+                          Tenure: {pastTeam.joined_at ? new Date(pastTeam.joined_at).toLocaleDateString() : "N/A"} - {pastTeam.terminated_at ? new Date(pastTeam.terminated_at).toLocaleDateString() : "N/A"}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {/* Sport-Specific Stats Grid */}
+                    <View style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      backgroundColor: "#0D1321",
+                      borderRadius: 10,
+                      padding: 10,
+                      marginTop: 10,
+                      borderWidth: 1,
+                      borderColor: "#1E293B",
+                    }}>
+                      {tiles.map((tile) => (
+                        <View key={tile.label} style={{ alignItems: "center" }}>
+                          <Text style={{ color: "#64748B", fontSize: 9, fontWeight: "800" }}>{tile.label}</Text>
+                          <Text style={{ color: tile.color, fontSize: 13, fontWeight: "900", marginTop: 2 }}>
+                            {tile.value}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
+                );
+              })
+              )}
+            </View>
+          )}
+        </View>
+          );
+        })()}
 
         {/* Upload Eligible Documents */}
         <View style={styles.drawerContainer}>
@@ -1852,28 +2266,39 @@ export function AthleteProfilePage({
 
                         {/* Upload / Replace Action Button */}
                         <Pressable
-                          style={styles.uploadDocActionButton}
+                          style={[
+                            styles.uploadDocActionButton,
+                            uploadingDocId === doc.id && { backgroundColor: "#0284C7", borderColor: "#38BDF8" }
+                          ]}
                           disabled={uploadingDocId === doc.id}
                           onPress={() => handlePickDocument(doc.id)}
                         >
                           {uploadingDocId === doc.id ? (
-                            <ActivityIndicator size="small" color="#38BDF8" />
+                            <ActivityIndicator size="small" color="#FFFFFF" style={{ marginRight: 4 }} />
                           ) : (
                             <Ionicons
                               name={doc.fileName ? "refresh-outline" : "cloud-upload-outline"}
                               size={14}
                               color="#38BDF8"
+                              style={{ marginRight: 4 }}
                             />
                           )}
-                          <Text style={styles.uploadDocActionButtonText}>
+                          <Text style={[styles.uploadDocActionButtonText, uploadingDocId === doc.id && { color: "#FFFFFF", fontWeight: "700" }]}>
                             {uploadingDocId === doc.id
-                              ? "Uploading..."
+                              ? `${uploadProgress}%`
                               : doc.fileName
                                 ? "Replace"
                                 : "Upload"}
                           </Text>
                         </Pressable>
                       </View>
+
+                      {/* Accurate Progress Bar */}
+                      {uploadingDocId === doc.id && (
+                        <View style={{ height: 3, backgroundColor: "#0F172A", borderRadius: 2, marginTop: 8, overflow: "hidden" }}>
+                          <View style={{ width: `${Math.max(uploadProgress, 10)}%`, height: "100%", backgroundColor: "#38BDF8" }} />
+                        </View>
+                      )}
                     </View>
                   ))
                 )}
@@ -2113,6 +2538,8 @@ export function AthleteProfilePage({
         setAddDocError={setAddDocError}
         onPickDocument={handlePickModalDocument}
         onSaveDocument={handleSaveNewDocument}
+        isSaving={isSavingNewDoc}
+        uploadProgress={uploadProgress}
       />
 
       {/* Category Selection Modal */}

@@ -41,13 +41,22 @@ export function validateRegisterCoach(data: Record<string, unknown>, hasFile: bo
     errors.push({ field: 'password', message: 'Password must be at least 6 characters.' });
   }
 
-  // contact_number (Optional, 11 characters)
-  let contactNumber = typeof data.contact_number === 'string' ? data.contact_number.replace(/[\s\-_()]/g, '') : '';
+  // contact_number (Optional, 11 digits starting with 09)
+  const rawContact = typeof data.contact_number === 'string'
+    ? data.contact_number
+    : typeof data.phoneNumber === 'string'
+    ? data.phoneNumber
+    : typeof data.phone_number === 'string'
+    ? data.phone_number
+    : '';
+  let contactNumber = rawContact ? rawContact.replace(/[\s\-_()]/g, '') : '';
   if (contactNumber.startsWith('+63')) contactNumber = '0' + contactNumber.slice(3);
   else if (contactNumber.startsWith('63') && contactNumber.length === 12) contactNumber = '0' + contactNumber.slice(2);
+  else if (contactNumber.length === 10 && contactNumber.startsWith('9')) contactNumber = '0' + contactNumber;
   data.contact_number = contactNumber;
-  if (contactNumber && contactNumber.length !== 11) {
-    errors.push({ field: 'contact_number', message: 'Contact number must be exactly 11 characters.' });
+  data.phoneNumber = contactNumber;
+  if (contactNumber && (!/^09\d{9}$/.test(contactNumber))) {
+    errors.push({ field: 'contact_number', message: 'Contact number must be 11 digits starting with 09 (e.g. 09123456789).' });
   }
 
   // current_institution (Required for Coach)
@@ -56,21 +65,67 @@ export function validateRegisterCoach(data: Record<string, unknown>, hasFile: bo
     errors.push({ field: 'current_institution', message: 'Current institution is required.' });
   }
 
+  // certification_license_num / coach_license_number (Required, Max 100)
+  const licenseNum = typeof data.certification_license_num === 'string'
+    ? data.certification_license_num.trim()
+    : typeof data.coach_license_number === 'string'
+    ? data.coach_license_number.trim()
+    : typeof data.license_number === 'string'
+    ? data.license_number.trim()
+    : '';
+  if (!licenseNum) {
+    errors.push({ field: 'certification_license_num', message: 'Coach license number is required.' });
+  } else if (licenseNum.length > 100) {
+    errors.push({ field: 'certification_license_num', message: 'Coach license number must not exceed 100 characters.' });
+  }
+
   // regional_affiliation (Optional / string max 255)
   const regionalAffiliation = typeof data.regional_affiliation === 'string' ? data.regional_affiliation.trim() : '';
   if (regionalAffiliation.length > 255) {
     errors.push({ field: 'regional_affiliation', message: 'Regional affiliation must not exceed 255 characters.' });
   }
 
-  // professional_documents (Optional: document links or uploaded files)
+  // national_sports_league (Optional / string max 255)
+  const nationalSportsLeague = typeof data.national_sports_league === 'string' ? data.national_sports_league.trim() : '';
+  if (nationalSportsLeague.length > 255) {
+    errors.push({ field: 'national_sports_league', message: 'National sports league must not exceed 255 characters.' });
+  }
+
+  // professional_documents (Required: uploaded coach license file or document reference)
   const docs = data.professional_documents;
+  let hasValidDocs = hasFile;
   if (docs !== undefined && docs !== null) {
-    if (typeof docs !== 'string' && !Array.isArray(docs)) {
+    if (Array.isArray(docs)) {
+      hasValidDocs = hasValidDocs || docs.some((d) => {
+        if (typeof d === 'string') return d.trim().length > 0;
+        if (d && typeof d === 'object') return Boolean((d as any).name || (d as any).url || (d as any).uri);
+        return false;
+      });
+    } else if (typeof docs === 'string') {
+      const trimmed = docs.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed) && parsed.length > 0) hasValidDocs = true;
+        } catch {
+          if (trimmed.length > 0) hasValidDocs = true;
+        }
+      } else if (trimmed.length > 0) {
+        hasValidDocs = true;
+      }
+    } else {
       errors.push({
         field: 'professional_documents',
-        message: 'Professional documents must be a string or an array of document paths.',
+        message: 'Professional documents must be a string or an array of document references.',
       });
     }
+  }
+
+  if (!hasValidDocs) {
+    errors.push({
+      field: 'professional_documents',
+      message: 'Coach license or certification document is required before signing up.',
+    });
   }
 
   return errors;

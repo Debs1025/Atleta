@@ -52,10 +52,10 @@ export const styles = StyleSheet.create({
     marginBottom: 8,
   },
   matchResultCard: {
-    backgroundColor: '#0F172A',
+    backgroundColor: '#111C35',
     borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: '#00C8FF',
+    borderWidth: 1,
+    borderColor: '#1E293B',
     padding: 20,
     alignItems: 'center',
     marginBottom: 16,

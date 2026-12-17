@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Platform, ScrollView, Text, View } from "react-native";
+import { Alert, Platform, ScrollView, Text, View, TouchableOpacity } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import styles from "./styles/LoginScreen";
 import { useForm } from "react-hook-form";
@@ -17,18 +17,31 @@ import {
   extractAuthRole,
   extractAuthToken,
   loginSchema,
+  AUTH_ROLE_KEY,
+  AUTH_TOKEN_KEY,
+  AUTH_REFRESH_TOKEN_KEY,
   requestJson,
   storeAuthRole,
   storeAuthToken,
+  storeAuthRefreshToken,
+  extractAuthRefreshToken,
   clearAuthMicroCache,
   API_BASE,
   type AuthRole,
   type BannerTone,
   type LoginValues
 } from "./authShared";
+import * as SecureStore from "expo-secure-store";
 import { db, clearFirebaseClientCaches } from "../../../services/firebaseClient";
+import { CacheManager } from "../../../utils/cacheManager";
 import { doc, getDoc, collection, query, where, getDocs } from "firebase/firestore";
 import { InAppGoogleAuthModal } from "./InAppGoogleAuthModal";
+import {
+  isCoachAccountApproved,
+  verifyCoachApprovalRealtime,
+  invalidateStaleAuthCaches,
+  forceRefreshTokenIfAvailable,
+} from "./coachVerification";
 let NativeGoogleSignin: any = null;
 try {
   NativeGoogleSignin = require("@react-native-google-signin/google-signin")?.GoogleSignin;
@@ -68,7 +81,7 @@ export type SocialSignupPayload = {
 type LoginScreenProps = {
   onGoSignup: (socialData?: SocialSignupPayload) => void;
   onGoReset: () => void;
-  onAuthenticated?: (role: AuthRole) => void;
+  onAuthenticated?: (role: AuthRole, user?: any) => void | Promise<void>;
 };
 
 export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScreenProps) {
@@ -195,20 +208,67 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
       const tokenRole = tokenPayload?.role ? String(tokenPayload.role).toLowerCase() : "";
       const role = (tokenRole === "coach" || tokenRole === "athlete" ? tokenRole : extractAuthRole(result, extractedEmail)) as AuthRole;
 
+      // Purge stale cached user records/local storage states during login
+      await invalidateStaleAuthCaches();
+
+      // STRICT OAUTH ADMIN APPROVAL GATE:
+      // Inspect the user's status via a fresh real-time read from Firestore directly from the server
+      const resolvedUid = result?.user?.user_id || result?.user?.uid || tokenPayload?.uid;
+      const cleanUid = resolvedUid ? String(resolvedUid).replace(/^coach_/, "") : "";
+
+      let isCoach = role === "coach";
+
+      if (isCoach && cleanUid) {
+        const realtimeCheck = await verifyCoachApprovalRealtime(cleanUid);
+        const resultApproved = isCoachAccountApproved(result?.user);
+        const tokenApproved = isCoachAccountApproved(tokenPayload);
+        const coachIsApproved = realtimeCheck.isApproved || resultApproved || tokenApproved;
+
+        const isDeclined =
+          realtimeCheck.status === "rejected" ||
+          realtimeCheck.status === "declined" ||
+          String(result?.user?.status || "").toLowerCase() === "rejected" ||
+          String(result?.user?.status || "").toLowerCase() === "declined";
+
+        if (!coachIsApproved && !isDeclined) {
+          await SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null);
+          await SecureStore.deleteItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null);
+          await SecureStore.deleteItemAsync(AUTH_ROLE_KEY).catch(() => null);
+          await invalidateStaleAuthCaches();
+          if (NativeGoogleSignin && typeof NativeGoogleSignin.signOut === "function") {
+            await NativeGoogleSignin.signOut().catch(() => null);
+          }
+
+          const pendingMsg = "Your account is currently pending System Admin verification.";
+          setFeedback({ tone: "error", message: pendingMsg });
+          Alert.alert("Pending Verification", pendingMsg);
+          setLoading(false);
+          return;
+        }
+
+        // Force token refresh if Firebase Auth client user is active to pull updated claims
+        await forceRefreshTokenIfAvailable();
+      }
+
       clearAuthMicroCache();
       clearFirebaseClientCaches();
+      await CacheManager.clearAll().catch(() => null);
       try {
         const allKeys = await AsyncStorage.getAllKeys();
-        const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_"));
+        const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_") || k.startsWith("@atleta:"));
         if (atletaKeys.length > 0) {
           await AsyncStorage.multiRemove(atletaKeys);
         }
       } catch (_) {}
 
+      const refreshToken = extractAuthRefreshToken(result);
       if (token) await storeAuthToken(token);
+      if (refreshToken) await storeAuthRefreshToken(refreshToken);
       await storeAuthRole(role);
 
-      onAuthenticated?.(role);
+      if (onAuthenticated) {
+        await onAuthenticated(role, result?.user);
+      }
     } catch (error: any) {
       const msg = getAuthErrorMessage(error, `Unable to authenticate with ${provider}.`);
       if (
@@ -289,26 +349,67 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
           email: values.email.trim().toLowerCase().replace(/%40/gi, "@"),
           password: values.password.trim()
         };
-        const result = await requestJson("/users/login", payload);
+        const result: any = await requestJson("/users/login", payload);
         const token = extractAuthToken(result);
         const tokenPayload = token ? parseJwtPayload(token) : null;
         const tokenRole = tokenPayload?.role ? String(tokenPayload.role).toLowerCase() : "";
         const role = (tokenRole === "coach" || tokenRole === "athlete" ? tokenRole : extractAuthRole(result, payload.email)) as AuthRole;
 
+        // Purge stale cached user records/local storage states during login
+        await invalidateStaleAuthCaches();
+
+        const resolvedUid = result?.user?.user_id || result?.user?.uid || tokenPayload?.uid;
+        const cleanUid = resolvedUid ? String(resolvedUid).replace(/^coach_/, "") : "";
+        let isCoach = role === "coach";
+
+        if (isCoach && cleanUid) {
+          const realtimeCheck = await verifyCoachApprovalRealtime(cleanUid);
+          const resultApproved = isCoachAccountApproved(result?.user);
+          const tokenApproved = isCoachAccountApproved(tokenPayload);
+          const coachIsApproved = realtimeCheck.isApproved || resultApproved || tokenApproved;
+
+          const isDeclined =
+            realtimeCheck.status === "rejected" ||
+            realtimeCheck.status === "declined" ||
+            String(result?.user?.status || "").toLowerCase() === "rejected" ||
+            String(result?.user?.status || "").toLowerCase() === "declined";
+
+          if (!coachIsApproved && !isDeclined) {
+            await SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null);
+            await SecureStore.deleteItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null);
+            await SecureStore.deleteItemAsync(AUTH_ROLE_KEY).catch(() => null);
+            await invalidateStaleAuthCaches();
+
+            const pendingMsg = "Your account is currently pending System Admin verification.";
+            setFeedback({ tone: "error", message: pendingMsg });
+            Alert.alert("Pending Verification", pendingMsg);
+            setLoading(false);
+            return;
+          }
+
+          // Force token refresh if Firebase Auth client user is active to pull updated claims
+          await forceRefreshTokenIfAvailable();
+        }
+
         clearAuthMicroCache();
         clearFirebaseClientCaches();
+        await CacheManager.clearAll().catch(() => null);
         try {
           const allKeys = await AsyncStorage.getAllKeys();
-          const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_"));
+          const atletaKeys = allKeys.filter((k) => k.startsWith("atleta_") || k.startsWith("@atleta_") || k.startsWith("@atleta:"));
           if (atletaKeys.length > 0) {
             await AsyncStorage.multiRemove(atletaKeys);
           }
         } catch (_) {}
 
+        const refreshToken = extractAuthRefreshToken(result);
         if (token) await storeAuthToken(token);
+        if (refreshToken) await storeAuthRefreshToken(refreshToken);
         await storeAuthRole(role);
 
-        onAuthenticated?.(role);
+        if (onAuthenticated) {
+          await onAuthenticated(role, result?.user);
+        }
         form.reset(values);
       } catch (error: any) {
         const displayMsg = getAuthErrorMessage(error, "Invalid email or password. Please check your credentials and try again.");
@@ -386,9 +487,16 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
           onPress={handleFacebookSignInPress}
         />
 
-        <Text style={authScreenStyles.footer}>
-          Don&apos;t have an account? <Text style={authScreenStyles.footerLink} onPress={() => onGoSignup?.()}>Sign Up</Text>
-        </Text>
+        <TouchableOpacity
+          onPress={() => onGoSignup?.()}
+          activeOpacity={0.7}
+          hitSlop={{ top: 12, bottom: 12, left: 16, right: 16 }}
+          style={{ alignSelf: "center" }}
+        >
+          <Text style={authScreenStyles.footer}>
+            Don&apos;t have an account? <Text style={authScreenStyles.footerLink}>Sign Up</Text>
+          </Text>
+        </TouchableOpacity>
 
         <InAppGoogleAuthModal
           visible={socialModal.visible}

@@ -49,11 +49,15 @@ export interface OfficialMatchRecord {
   location: string; // e.g. "Metro Sports Arena, Court 4"
   audit_status: AuditStatus;
   is_certified: boolean;
+  customGameTitle?: string;
+  matchName?: string;
+  gameName?: string;
   home_score?: number;
   away_score?: number;
   scoresheet_url?: string;
   box_score_summary?: PlayerBoxScoreMetric[];
   coach_notes?: string[];
+  coach_scoped_teams?: string[];
 }
 
 // Zero hardcoded mock matches - dynamically loaded 100% from Firestore Match_Logs
@@ -86,17 +90,71 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       setIsLoadingMatches(true);
 
-      // Fetch both the coach's own matches AND all official matches in the system.
-      // ?all=true includes official (tournament-official-created) matches regardless of coach association.
-      const [coachRes, allRes, syncRes]: [any, any, any] = await Promise.all([
-        requestAuthenticatedJson('/matches').catch(() => null),
-        requestAuthenticatedJson('/matches?all=true').catch(() => null),
-        requestAuthenticatedJson('/sync/coach-snapshot').catch(() => null),
+      const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
+        Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
+
+      // Fetch matches involving this coach's teams or rostered athletes with fast timeout protection
+      const [coachRes, teamsRes, athRes]: [any, any, any] = await Promise.all([
+        withTimeout(requestAuthenticatedJson('/matches?scope=coach&fresh=true').catch(() => null), 8000),
+        withTimeout(requestAuthenticatedJson('/teams').catch(() => null), 8000),
+        withTimeout(requestAuthenticatedJson('/coaches/athletes').catch(() => null), 8000),
       ]);
 
-      const coachList: any[] = Array.isArray(coachRes?.matches) ? coachRes.matches : [];
-      const allList: any[] = Array.isArray(allRes?.matches) ? allRes.matches : [];
-      const syncList: any[] = Array.isArray(syncRes?.scheduled_matches) ? syncRes.scheduled_matches : [];
+      const coachList: any[] = Array.isArray(coachRes?.matches)
+        ? coachRes.matches
+        : Array.isArray(coachRes)
+          ? coachRes
+          : [];
+      const syncList: any[] = [];
+      const syncRes: any = null;
+
+      // Build client-side defense-in-depth scope for filtering players inside a match
+      const scopeTeamNames = new Set<string>();
+      const scopeAthIds = new Set<string>();
+      const scopeAthNames = new Set<string>();
+
+      const addTeam = (t: any) => {
+        const tn = String(t?.team_name || t?.name || '').toLowerCase().trim();
+        if (tn && !['home team', 'away team', 'opponent', 'opponent team', 'unassigned', 'none'].includes(tn)) {
+          scopeTeamNames.add(tn);
+        }
+      };
+      const addAthlete = (a: any) => {
+        if (!a) return;
+        const id = String(a.athlete_id || a.user_id || a.id || '').toLowerCase().trim();
+        if (id) {
+          scopeAthIds.add(id);
+          scopeAthIds.add(id.replace(/^ath_/, ''));
+        }
+        const full = String(a.full_name || a.name || `${a.first_name || ''} ${a.last_name || ''}`).toLowerCase().trim();
+        if (full) scopeAthNames.add(full);
+      };
+
+      const rawTeams = [...(Array.isArray(syncRes?.teams) ? syncRes.teams : []), ...(Array.isArray(teamsRes?.teams) ? teamsRes.teams : Array.isArray(teamsRes) ? teamsRes : [])];
+      rawTeams.forEach((t: any) => {
+        addTeam(t);
+        const roster = t.roster_list || t.roster_athletes || t.athletes || [];
+        if (Array.isArray(roster)) roster.forEach(addAthlete);
+      });
+      const rawAths = [...(Array.isArray(syncRes?.handled_athletes) ? syncRes.handled_athletes : []), ...(Array.isArray(athRes?.athletes) ? athRes.athletes : Array.isArray(athRes) ? athRes : [])];
+      rawAths.forEach(addAthlete);
+
+      const isCoachScopedPlayer = (p: any): boolean => {
+        if (scopeTeamNames.size === 0 && scopeAthIds.size === 0 && scopeAthNames.size === 0) return true;
+        const pId = String(p?.athlete_id || p?.user_id || p?.id || '').toLowerCase().trim();
+        if (pId && (scopeAthIds.has(pId) || scopeAthIds.has(pId.replace(/^ath_/, '')))) return true;
+        const pTeam = String(p?.team_name || p?.team || '').toLowerCase().trim();
+        if (pTeam && !['home team', 'away team', 'opponent', 'opponent team', ''].includes(pTeam)) {
+          for (const st of scopeTeamNames) {
+            if (pTeam === st || pTeam.includes(st) || st.includes(pTeam)) return true;
+          }
+          const pName = String(p?.player_name || p?.full_name || p?.name || '').toLowerCase().trim();
+          return Boolean(pName && scopeAthNames.has(pName));
+        }
+        const pName = String(p?.player_name || p?.full_name || p?.name || '').toLowerCase().trim();
+        if (pName && scopeAthNames.has(pName)) return true;
+        return scopeAthNames.size === 0 && scopeAthIds.size === 0;
+      };
 
       const isDeletedOrRevoked = (m: any) => {
         if (!m) return true;
@@ -105,10 +163,10 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return s === 'DELETED' || s === 'REVOKED' || s === 'CANCELLED';
       };
 
-      // Merge all sources, deduplicate by match_id (coach list takes precedence for audit_status)
+      // Merge coach sources, deduplicate by match_id (coach list takes precedence)
       const seenIds = new Set<string>();
       const merged: any[] = [];
-      for (const m of [...coachList, ...allList, ...syncList]) {
+      for (const m of [...coachList, ...syncList]) {
         const id = m.match_id || m.id;
         if (id && !seenIds.has(id) && !isDeletedOrRevoked(m)) {
           seenIds.add(id);
@@ -172,7 +230,9 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             ? m.box_score_summary
             : [];
 
-          const boxSummary: PlayerBoxScoreMetric[] = rawBox.map((p: any, pIdx: number) => ({
+          const filteredBox = rawBox.filter(isCoachScopedPlayer);
+
+          const boxSummary: PlayerBoxScoreMetric[] = filteredBox.map((p: any, pIdx: number) => ({
             athlete_id: p.athlete_id || p.id || `ath_${pIdx}`,
             player_name: p.player_name || p.full_name || p.athlete_name || 'Athlete Player',
             pts: p.pts !== undefined ? Number(p.pts) : (p.points !== undefined ? Number(p.points) : 0),
@@ -191,6 +251,15 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             place: p.place || p.rank_position || 1,
           }));
 
+          const officialAssignedTitle =
+            (m.customGameTitle && String(m.customGameTitle).trim()) ||
+            (m.custom_game_title && String(m.custom_game_title).trim()) ||
+            (m.matchName && String(m.matchName).trim()) ||
+            (m.match_name && String(m.match_name).trim()) ||
+            (m.gameName && String(m.gameName).trim()) ||
+            (m.game_name && String(m.game_name).trim()) ||
+            undefined;
+
           return {
             match_id: m.match_id || m.id || `match_${idx}`,
             team_id: m.team_id || '',
@@ -203,11 +272,15 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             location: m.location || m.venue || '-',
             audit_status: auditStatus,
             is_certified: auditStatus === 'REQUEST GRANTED' || !!m.is_certified,
+            customGameTitle: officialAssignedTitle,
+            matchName: officialAssignedTitle || `${homeName} vs. ${oppName}`,
+            gameName: officialAssignedTitle || `${homeName} vs. ${oppName}`,
             home_score: hScore,
             away_score: aScore,
             scoresheet_url: m.scoresheet_url || m.scoresheetUrl || undefined,
             box_score_summary: boxSummary.length > 0 ? boxSummary : undefined,
             coach_notes: Array.isArray(m.coach_notes) ? m.coach_notes : (m.notes ? [m.notes] : []),
+            coach_scoped_teams: Array.isArray(m.coach_scoped_teams) ? m.coach_scoped_teams : undefined,
           };
         });
 
@@ -281,11 +354,12 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const coachProfile = await getCoachProfileOfflineFirst().catch(() => null);
       const cId = coachProfile?.coach_id || coachProfile?.user_id || 'coach_default';
       const cName = coachProfile?.full_name || (coachProfile?.first_name ? `${coachProfile.first_name} ${coachProfile.last_name || ''}`.trim() : null) || 'Coach';
-      const mName = targetMatch ? `${targetMatch.home_team_name} vs. ${targetMatch.away_team_name}` : `Match ${matchId}`;
+      const mName = targetMatch?.customGameTitle || targetMatch?.matchName || targetMatch?.gameName || (targetMatch ? `${targetMatch.home_team_name} vs. ${targetMatch.away_team_name}` : `Match ${matchId}`);
 
       await submitScoresheetRequestOfflineFirst({
         matchId,
         matchName: mName,
+        customGameTitle: mName,
         teamId: targetMatch?.team_id || 'team_default',
         coachId: cId,
         coachName: cName,
@@ -296,10 +370,12 @@ export const MatchProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     // 3. Transmit to deployed backend via authenticated request or direct fetch
+    const mName = targetMatch?.customGameTitle || targetMatch?.matchName || targetMatch?.gameName || (targetMatch ? `${targetMatch.home_team_name} vs. ${targetMatch.away_team_name}` : `Match ${matchId}`);
     const scoresheetPayload = {
       ...payload,
       matchId,
-      matchName: targetMatch ? `${targetMatch.home_team_name} vs. ${targetMatch.away_team_name}` : `Match ${matchId}`,
+      matchName: mName,
+      customGameTitle: mName,
       teamId: targetMatch?.team_id || 'team_default',
       sportType: targetMatch?.sport_type || 'BASKETBALL',
     };

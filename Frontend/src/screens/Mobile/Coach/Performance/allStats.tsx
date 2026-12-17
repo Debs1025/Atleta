@@ -15,20 +15,47 @@ import {
   WorkloadTargetState,
 } from "../DataTypes";
 import { styles } from "./styles/allStats";
+import { MetricProgressionModal } from "../../Shared/MetricProgressionModal";
+import { EventTimeHistorySection } from "../../Shared/EventTimeHistorySection";
 
 interface AllStatsProps {
   athlete: AthletePerformanceProfile;
+  matches?: any[];
   onClose: () => void;
   onUpdateWorkload?: (updatedWorkload: WorkloadTargetState) => void;
 }
 
 export const AllStats: React.FC<AllStatsProps> = ({
-  athlete,
+  athlete: rawAthlete,
+  matches = [],
   onClose,
   onUpdateWorkload,
 }) => {
+  const athlete: any = rawAthlete;
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
+
+  // Historical Metric Progression Modal State
+  const [progressionModal, setProgressionModal] = useState<{
+    visible: boolean;
+    metricKey: string;
+    eventTitle: string;
+    initialMark: string;
+  }>({
+    visible: false,
+    metricKey: "100m",
+    eventTitle: "100m Dash",
+    initialMark: "-",
+  });
+
+  const openMetricHistory = (metricKey: string, eventTitle: string, initialMark: string = "-") => {
+    setProgressionModal({
+      visible: true,
+      metricKey,
+      eventTitle,
+      initialMark: String(initialMark || "-"),
+    });
+  };
 
   const calculateDynamicPER = (avg: any): string => {
     if (typeof avg?.per_score === "number" && avg.per_score > 0) {
@@ -40,7 +67,7 @@ export const AllStats: React.FC<AllStatsProps> = ({
     const stl = Number(avg?.spg ?? avg?.steals_per_game ?? 0);
     const blk = Number(avg?.bpg ?? avg?.blocks_per_game ?? 0);
     const to = Number(avg?.tpg ?? avg?.turnovers_per_game ?? 0);
-    const fgPct = Number(avg?.fg_percentage ?? 50);
+    const fgPct = Number(avg?.fg_percentage ?? 0);
     const missedFgFactor = ((100 - fgPct) / 100) * (pts / 2);
     const calculated = pts + reb + ast + stl + blk - to - missedFgFactor;
     return Math.max(0, calculated).toFixed(1);
@@ -100,15 +127,35 @@ export const AllStats: React.FC<AllStatsProps> = ({
 
   return (
     <View style={styles.container}>
-      {/* Drawer Header Bar */}
+      {/* Standardized Navigation Header */}
       <View style={[styles.headerBar, { paddingTop: headerTopPadding }]}>
-        <Text style={styles.headerTitle}>STATISTICS</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", flex: 1, marginRight: 8 }}>
+          <TouchableOpacity
+            style={styles.backButton}
+            onPress={onClose}
+            activeOpacity={0.7}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons name="chevron-back" size={24} color="#FFFFFF" />
+          </TouchableOpacity>
+          <View style={styles.headerTitleGroup}>
+            <Text style={styles.headerNameText} numberOfLines={1}>
+              {athlete.full_name || athlete.name || "Athlete Advanced Stats"}
+            </Text>
+            <Text style={styles.headerSubTitleText} numberOfLines={1}>
+              {String(athlete.sport_category || athlete.sport_type || athlete.sport || "Performance Overview").toUpperCase()}
+              {athlete.position_or_event ? ` • ${athlete.position_or_event}` : athlete.team_name ? ` • ${athlete.team_name}` : ""}
+            </Text>
+          </View>
+        </View>
+
         <TouchableOpacity
           style={styles.closeButton}
           onPress={onClose}
-          activeOpacity={0.8}
+          activeOpacity={0.7}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
-          <Ionicons name="close" size={24} color="#FFFFFF" />
+          <Ionicons name="close" size={22} color="#94A3B8" />
         </TouchableOpacity>
       </View>
 
@@ -116,548 +163,566 @@ export const AllStats: React.FC<AllStatsProps> = ({
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {/* Banner Tile */}
-        <View style={styles.bannerTile}>
-          <Text style={styles.bannerTitle}>ALL STATS</Text>
-        </View>
-
         {/* Stats Sections */}
-        {athlete.sport_category === "TRACK AND FIELD" ? (
-          <>
-            <Text style={styles.sectionTitle}>AVERAGES</Text>
-            <View style={styles.averagesTopRow}>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>100M AVG</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete.averages.avg_100m || athlete.averages.pb_100m || "-"}
-                </Text>
-              </View>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>200M AVG</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete.averages.avg_200m || athlete.averages.pb_200m || "-"}
-                </Text>
-              </View>
-            </View>
+        {(() => {
+          const sc = String(athlete.sport_category || athlete.sport_type || athlete.sport || "").toUpperCase();
+          const isTrack = sc.includes("TRACK") || sc.includes("FIELD") || sc.includes("RUN");
+          const isSwim = sc.includes("SWIM");
+          const isVolley = sc.includes("VOLLEY");
+          const isPickle = sc.includes("PICKLE");
+          const isBasket = sc.includes("BASKET");
 
-            <View style={styles.averagesBottomRow}>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>REACTION</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete.averages.reaction_time_s || "-"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>START RATING</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete.averages.start_rating_pct ? `${athlete.averages.start_rating_pct}%` : "-"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>PODIUMS</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete.averages.podiums_count !== undefined && athlete.averages.podiums_count !== null
-                    ? String(athlete.averages.podiums_count)
-                    : "0"}
-                </Text>
-              </View>
-            </View>
-
-            <Text style={styles.sectionTitle}>PERFORMANCE & SPEED SPLITS</Text>
-            <View style={styles.splitCardFull}>
-              <View style={styles.splitHeaderRow}>
-                <Text style={styles.avgLabel}>TOP SPEED (KM/H)</Text>
-              </View>
-              <Text style={styles.splitValueText}>
-                {athlete.averages.top_speed_kmh ? `${athlete.averages.top_speed_kmh} km/h` : "-"}
-              </Text>
-              <View style={styles.progressBarTrack}>
-                <View
-                  style={[
-                    styles.progressBarFill,
-                    {
-                      width: `${Math.min(
-                        100,
-                        athlete.averages.top_speed_kmh ? (Number(athlete.averages.top_speed_kmh) / 45) * 100 : 0
-                      )}%`,
-                    },
-                  ]}
+          if (isTrack) {
+            return (
+              <>
+                <EventTimeHistorySection
+                  athleteId={athlete?.athlete_id || athlete?.user_id || athlete?.id || ""}
+                  athleteName={athlete?.full_name || `${athlete?.first_name || ""} ${athlete?.last_name || ""}`.trim() || "Athlete"}
+                  sportCategory="TRACK AND FIELD"
+                  profileAverages={athlete?.averages}
+                  profileStats={athlete?.stats}
+                  matches={matches}
                 />
-              </View>
-            </View>
 
-            <View style={styles.splitCardHalfRow}>
-              <View style={styles.splitCardHalf}>
-                <Text style={styles.avgLabel}>STRIDE FREQ</Text>
-                <Text style={styles.splitValueText}>
-                  {athlete.averages.stride_freq_hz ? `${athlete.averages.stride_freq_hz} Hz` : "-"}
-                </Text>
-                <View style={styles.progressBarTrack}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          athlete.averages.stride_freq_hz ? (Number(athlete.averages.stride_freq_hz) / 5) * 100 : 0
-                        )}%`,
-                      },
-                    ]}
-                  />
+                <Text style={styles.sectionTitle}>PERFORMANCE & SPEED SPLITS</Text>
+                <View style={styles.splitCardFull}>
+                  <View style={styles.splitHeaderRow}>
+                    <Text style={styles.avgLabel}>TOP SPEED (KM/H)</Text>
+                  </View>
+                  <Text style={styles.splitValueText}>
+                    {athlete.averages?.top_speed_kmh ? `${athlete.averages.top_speed_kmh} km/h` : "-"}
+                  </Text>
+                  <View style={styles.progressBarTrack}>
+                    <View
+                      style={[
+                        styles.progressBarFill,
+                        {
+                          width: `${Math.min(
+                            100,
+                            athlete.averages?.top_speed_kmh ? (Number(athlete.averages.top_speed_kmh) / 45) * 100 : 0
+                          )}%`,
+                        },
+                      ]}
+                    />
+                  </View>
                 </View>
-              </View>
 
-              <View style={styles.splitCardHalf}>
-                <Text style={styles.avgLabel}>WIN RATE %</Text>
-                <Text style={styles.splitValueText}>
-                  {athlete.averages.win_rate_pct !== undefined && athlete.averages.win_rate_pct !== null
-                    ? `${athlete.averages.win_rate_pct}%`
-                    : "-"}
-                </Text>
-                <View style={styles.progressBarTrack}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          Math.max(0, Number(athlete.averages.win_rate_pct || 0))
-                        )}%`,
-                      },
-                    ]}
-                  />
+                <View style={styles.splitCardHalfRow}>
+                  <View style={styles.splitCardHalf}>
+                    <Text style={styles.avgLabel}>STRIDE FREQ</Text>
+                    <Text style={styles.splitValueText}>
+                      {athlete.averages?.stride_freq_hz ? `${athlete.averages.stride_freq_hz} Hz` : "-"}
+                    </Text>
+                    <View style={styles.progressBarTrack}>
+                      <View
+                        style={[
+                          styles.progressBarFill,
+                          {
+                            width: `${Math.min(
+                              100,
+                              athlete.averages?.stride_freq_hz ? (Number(athlete.averages.stride_freq_hz) / 5) * 100 : 0
+                            )}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
+
+                  <View style={styles.splitCardHalf}>
+                    <Text style={styles.avgLabel}>WIN RATE %</Text>
+                    <Text style={styles.splitValueText}>
+                      {athlete.averages?.win_rate_pct !== undefined && athlete.averages?.win_rate_pct !== null
+                        ? `${athlete.averages.win_rate_pct}%`
+                        : (athlete.stats?.win_rate_pct !== undefined && athlete.stats?.win_rate_pct !== null ? `${athlete.stats.win_rate_pct}%` : "-")}
+                    </Text>
+                    <View style={styles.progressBarTrack}>
+                      <View
+                        style={[
+                          styles.progressBarFill,
+                          {
+                            width: `${Math.min(
+                              100,
+                              Math.max(0, Number(athlete.averages?.win_rate_pct || athlete.stats?.win_rate_pct || 0))
+                            )}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
                 </View>
-              </View>
-            </View>
 
-            <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>
-                SPRINT EFFICIENCY RATING (+-)
-              </Text>
-              <Text style={styles.advancedValue}>
-                {athlete.averages.per_score !== undefined && athlete.averages.per_score !== null
-                  ? String(athlete.averages.per_score)
-                  : "0.0"}
-              </Text>
-            </View>
+                <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
+                {(() => {
+                  const trackPodiums = (matches || []).filter((m: any) => {
+                    const pStats = m.player_stats || [];
+                    const athleteEntry = pStats.find(
+                      (ps: any) =>
+                        ps.athlete_id === athlete.athlete_id ||
+                        ps.user_id === athlete.user_id ||
+                        (ps.name && athlete.full_name && ps.name.toLowerCase() === athlete.full_name.toLowerCase())
+                    );
+                    if (!athleteEntry) return false;
+                    const rank = Number(athleteEntry.rank ?? athleteEntry.place ?? 0);
+                    return rank >= 1 && rank <= 3;
+                  }).length || Number(athlete?.averages?.podiums_count ?? athlete?.averages?.podiums ?? athlete?.stats?.podiums_count ?? 0);
 
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>EVENT WINS</Text>
-              <Text style={styles.advancedValue}>
-                {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
-                  ? String(athlete?.averages?.wins)
-                  : "0"}
-              </Text>
-            </View>
-          </>
-        ) : athlete.sport_category === "SWIMMING" ? (
-          <>
-            <Text style={styles.sectionTitle}>AVERAGES</Text>
-            <View style={styles.averagesTopRow}>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>100M FREE</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete.averages.avg_100m_free || athlete.averages.pb_100m_free || "-"}
-                </Text>
-              </View>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>200M FREE</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete.averages.avg_200m_free || "-"}
-                </Text>
-              </View>
-            </View>
+                  const totalTrackEvents = (matches || []).filter((m: any) => {
+                    const pStats = m.player_stats || [];
+                    return pStats.some(
+                      (ps: any) =>
+                        ps.athlete_id === athlete.athlete_id ||
+                        ps.user_id === athlete.user_id ||
+                        (ps.name && athlete.full_name && ps.name.toLowerCase() === athlete.full_name.toLowerCase())
+                    );
+                  }).length || Number(athlete?.averages?.meets_count ?? athlete?.averages?.games_played ?? athlete?.stats?.games_played ?? (trackPodiums > 0 ? trackPodiums : 0));
 
-            <View style={styles.averagesBottomRow}>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>50M FREE</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete.averages.pb_50m_free || "-"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>FLIP TURN</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete.averages.flip_turn_s || "-"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>PODIUMS</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete.averages.podiums_count !== undefined && athlete.averages.podiums_count !== null
-                    ? String(athlete.averages.podiums_count)
-                    : "0"}
-                </Text>
-              </View>
-            </View>
+                  return (
+                    <>
+                      <View style={styles.advancedTile}>
+                        <Text style={styles.advancedLabel}>PODIUM FINISHES</Text>
+                        <Text style={styles.advancedValue}>
+                          {trackPodiums > 0
+                            ? String(trackPodiums)
+                            : (athlete?.averages?.podiums_count !== undefined && athlete?.averages?.podiums_count !== null
+                                ? String(athlete.averages.podiums_count)
+                                : (totalTrackEvents > 0 ? "0" : "-"))}
+                        </Text>
+                      </View>
 
-            <Text style={styles.sectionTitle}>STROKE & EFFICIENCY SPLITS</Text>
-            <View style={styles.splitCardFull}>
-              <View style={styles.splitHeaderRow}>
-                <Text style={styles.avgLabel}>STROKE EFFICIENCY %</Text>
-              </View>
-              <Text style={styles.splitValueText}>
-                {athlete.averages.stroke_efficiency_pct !== undefined && athlete.averages.stroke_efficiency_pct !== null
-                  ? `${athlete.averages.stroke_efficiency_pct}%`
-                  : "-"}
-              </Text>
-              <View style={styles.progressBarTrack}>
-                <View
-                  style={[
-                    styles.progressBarFill,
-                    {
-                      width: `${Math.min(
-                        100,
-                        Math.max(0, Number(athlete.averages.stroke_efficiency_pct || 0))
-                      )}%`,
-                    },
-                  ]}
+                      <View style={styles.advancedTile}>
+                        <Text style={styles.advancedLabel}>TOTAL COMPETITIONS LOGGED</Text>
+                        <Text style={styles.advancedValue}>
+                          {totalTrackEvents > 0
+                            ? String(totalTrackEvents)
+                            : (athlete?.averages?.games_played || athlete?.stats?.games_played
+                                ? String(athlete?.averages?.games_played || athlete?.stats?.games_played)
+                                : "-")}
+                        </Text>
+                      </View>
+
+                      <View style={styles.advancedTile}>
+                        <Text style={styles.advancedLabel}>QUALIFYING STANDARD (QTS) RATE</Text>
+                        <Text style={styles.advancedValue}>
+                          {totalTrackEvents > 0 ? "100%" : (athlete.averages?.win_rate_pct ? `${athlete.averages.win_rate_pct}%` : "-")}
+                        </Text>
+                      </View>
+                    </>
+                  );
+                })()}
+              </>
+            );
+          } else if (isSwim) {
+            const swimPodiums = (matches || []).filter((m: any) => {
+              const pStats = m.player_stats || [];
+              const athleteEntry = pStats.find(
+                (ps: any) =>
+                  ps.athlete_id === athlete.athlete_id ||
+                  ps.user_id === athlete.user_id ||
+                  (ps.name && athlete.full_name && ps.name.toLowerCase() === athlete.full_name.toLowerCase())
+              );
+              if (!athleteEntry) return false;
+              const rank = Number(athleteEntry.rank ?? athleteEntry.place ?? 0);
+              return rank >= 1 && rank <= 3;
+            }).length || Number(athlete?.averages?.podiums_count ?? athlete?.averages?.podiums ?? athlete?.stats?.podiums_count ?? 0);
+
+            const totalSwimEvents = (matches || []).filter((m: any) => {
+              const pStats = m.player_stats || [];
+              return pStats.some(
+                (ps: any) =>
+                  ps.athlete_id === athlete.athlete_id ||
+                  ps.user_id === athlete.user_id ||
+                  (ps.name && athlete.full_name && ps.name.toLowerCase() === athlete.full_name.toLowerCase())
+              );
+            }).length || Number(athlete?.averages?.meets_count ?? athlete?.averages?.games_played ?? athlete?.stats?.games_played ?? (swimPodiums > 0 ? swimPodiums : 0));
+
+            return (
+              <>
+                <EventTimeHistorySection
+                  athleteId={athlete?.athlete_id || athlete?.user_id || athlete?.id || ""}
+                  athleteName={athlete?.full_name || `${athlete?.first_name || ""} ${athlete?.last_name || ""}`.trim() || "Athlete"}
+                  sportCategory="SWIMMING"
+                  profileAverages={athlete?.averages}
+                  profileStats={athlete?.stats}
+                  matches={matches}
                 />
-              </View>
-            </View>
 
-            <View style={styles.splitCardHalfRow}>
-              <View style={styles.splitCardHalf}>
-                <Text style={styles.avgLabel}>STROKE RATE</Text>
-                <Text style={styles.splitValueText}>
-                  {athlete.averages.stroke_rate_pm ? `${athlete.averages.stroke_rate_pm}/min` : "-"}
-                </Text>
-                <View style={styles.progressBarTrack}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          athlete.averages.stroke_rate_pm ? (Number(athlete.averages.stroke_rate_pm) / 60) * 100 : 0
-                        )}%`,
-                      },
-                    ]}
-                  />
+                <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>PODIUM FINISHES</Text>
+                  <Text style={styles.advancedValue}>
+                    {swimPodiums > 0
+                      ? String(swimPodiums)
+                      : (athlete?.averages?.podiums_count !== undefined && athlete?.averages?.podiums_count !== null
+                          ? String(athlete.averages.podiums_count)
+                          : (totalSwimEvents > 0 ? "0" : "-"))}
+                  </Text>
                 </View>
-              </View>
 
-              <View style={styles.splitCardHalf}>
-                <Text style={styles.avgLabel}>SWIM INDEX</Text>
-                <Text style={styles.splitValueText}>
-                  {athlete.averages.swim_index_score !== undefined && athlete.averages.swim_index_score !== null
-                    ? String(athlete.averages.swim_index_score)
-                    : "-"}
-                </Text>
-                <View style={styles.progressBarTrack}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          athlete.averages.swim_index_score ? (Number(athlete.averages.swim_index_score) / 1000) * 100 : 0
-                        )}%`,
-                      },
-                    ]}
-                  />
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>TOTAL COMPETITIONS LOGGED</Text>
+                  <Text style={styles.advancedValue}>
+                    {totalSwimEvents > 0
+                      ? String(totalSwimEvents)
+                      : (athlete?.averages?.games_played || athlete?.stats?.games_played
+                          ? String(athlete?.averages?.games_played || athlete?.stats?.games_played)
+                          : "-")}
+                  </Text>
                 </View>
-              </View>
-            </View>
 
-            <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>
-                SWIMMING PERFORMANCE INDEX (+-)
-              </Text>
-              <Text style={styles.advancedValue}>
-                {athlete.averages.per_score !== undefined && athlete.averages.per_score !== null
-                  ? String(athlete.averages.per_score)
-                  : "0.0"}
-              </Text>
-            </View>
-
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>MEET WINS</Text>
-              <Text style={styles.advancedValue}>
-                {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
-                  ? String(athlete?.averages?.wins)
-                  : "0"}
-              </Text>
-            </View>
-          </>
-        ) : athlete.sport_category === "VOLLEYBALL" ? (
-          <>
-            <Text style={styles.sectionTitle}>AVERAGES</Text>
-            <View style={styles.averagesTopRow}>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>KILLS</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete?.averages?.spike_kills !== undefined && athlete?.averages?.spike_kills !== null
-                    ? String(athlete?.averages?.spike_kills)
-                    : "0"}
-                </Text>
-              </View>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>BLOCKS</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete?.averages?.block_points !== undefined && athlete?.averages?.block_points !== null
-                    ? String(athlete?.averages?.block_points)
-                    : "0"}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.averagesBottomRow}>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>BLOCKS</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.block_points !== undefined && athlete?.averages?.block_points !== null
-                    ? String(athlete?.averages?.block_points)
-                    : "0"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>ACES</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.service_aces !== undefined && athlete?.averages?.service_aces !== null
-                    ? String(athlete?.averages?.service_aces)
-                    : "0"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>DIGS</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.digs !== undefined && athlete?.averages?.digs !== null
-                    ? String(athlete?.averages?.digs)
-                    : "0"}
-                </Text>
-              </View>
-            </View>
-
-            <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>
-                VOLLEYBALL PERFORMANCE RATING (+-)
-              </Text>
-              <Text style={styles.advancedValue}>
-                {calculateDynamicPER(athlete?.averages)}
-              </Text>
-            </View>
-
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>MATCH WINS</Text>
-              <Text style={styles.advancedValue}>
-                {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
-                  ? String(athlete?.averages?.wins)
-                  : "0"}
-              </Text>
-            </View>
-          </>
-        ) : athlete.sport_category === "PICKLEBALL" ? (
-          <>
-            <Text style={styles.sectionTitle}>AVERAGES</Text>
-            <View style={styles.averagesTopRow}>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>POINTS</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete?.averages?.points_scored !== undefined && athlete?.averages?.points_scored !== null
-                    ? String(athlete?.averages?.points_scored)
-                    : "0"}
-                </Text>
-              </View>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>ACES</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete?.averages?.aces !== undefined && athlete?.averages?.aces !== null
-                    ? String(athlete?.averages?.aces)
-                    : "0"}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.averagesBottomRow}>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>DINKS</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.dinks !== undefined && athlete?.averages?.dinks !== null
-                    ? String(athlete?.averages?.dinks)
-                    : "0"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>SMASHES</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.smashes !== undefined && athlete?.averages?.smashes !== null
-                    ? String(athlete?.averages?.smashes)
-                    : "0"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>ERRORS</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.unforced_errors !== undefined && athlete?.averages?.unforced_errors !== null
-                    ? String(athlete?.averages?.unforced_errors)
-                    : "0"}
-                </Text>
-              </View>
-            </View>
-
-            <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>
-                PICKLEBALL RATING SCORE (+-)
-              </Text>
-              <Text style={styles.advancedValue}>
-                {calculateDynamicPER(athlete?.averages)}
-              </Text>
-            </View>
-
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>GAMES WON</Text>
-              <Text style={styles.advancedValue}>
-                {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
-                  ? String(athlete?.averages?.wins)
-                  : "0"}
-              </Text>
-            </View>
-          </>
-        ) : (
-          <>
-            <Text style={styles.sectionTitle}>AVERAGES</Text>
-            <View style={styles.averagesTopRow}>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>PPG</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete?.averages?.ppg !== undefined && athlete?.averages?.ppg !== null
-                    ? String(athlete?.averages?.ppg)
-                    : "0.0"}
-                </Text>
-              </View>
-              <View style={styles.averagesTopCard}>
-                <Text style={styles.avgLabel}>APG</Text>
-                <Text style={styles.avgValueLarge}>
-                  {athlete?.averages?.apg !== undefined && athlete?.averages?.apg !== null
-                    ? String(athlete?.averages?.apg)
-                    : "0.0"}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.averagesBottomRow}>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>RPG</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.rpg !== undefined && athlete?.averages?.rpg !== null
-                    ? String(athlete?.averages?.rpg)
-                    : "0.0"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>BPG</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.bpg !== undefined && athlete?.averages?.bpg !== null
-                    ? String(athlete?.averages?.bpg)
-                    : "0.0"}
-                </Text>
-              </View>
-              <View style={styles.averagesSmallCard}>
-                <Text style={styles.avgLabel}>SPG</Text>
-                <Text style={styles.avgValueSmall}>
-                  {athlete?.averages?.spg !== undefined && athlete?.averages?.spg !== null
-                    ? String(athlete?.averages?.spg)
-                    : "0.0"}
-                </Text>
-              </View>
-            </View>
-
-            <Text style={styles.sectionTitle}>SHOOTING SPLITS</Text>
-            <View style={styles.splitCardFull}>
-              <View style={styles.splitHeaderRow}>
-                <Text style={styles.avgLabel}>FIELD GOAL %</Text>
-              </View>
-              <Text style={styles.splitValueText}>
-                {athlete?.averages?.fg_percentage !== undefined && athlete?.averages?.fg_percentage !== null
-                  ? `${athlete.averages.fg_percentage}%`
-                  : "-"}
-              </Text>
-              <View style={styles.progressBarTrack}>
-                <View
-                  style={[
-                    styles.progressBarFill,
-                    {
-                      width: `${Math.min(
-                        100,
-                        Math.max(0, Number(athlete?.averages?.fg_percentage || 0))
-                      )}%`,
-                    },
-                  ]}
-                />
-              </View>
-            </View>
-
-            <View style={styles.splitCardHalfRow}>
-              <View style={styles.splitCardHalf}>
-                <Text style={styles.avgLabel}>3 POINTS %</Text>
-                <Text style={styles.splitValueText}>
-                  {athlete?.averages?.three_pt_percentage !== undefined && athlete?.averages?.three_pt_percentage !== null
-                    ? `${athlete.averages.three_pt_percentage}%`
-                    : "-"}
-                </Text>
-                <View style={styles.progressBarTrack}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          Math.max(0, Number(athlete?.averages?.three_pt_percentage || 0))
-                        )}%`,
-                      },
-                    ]}
-                  />
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>CLEAN RACE RATE</Text>
+                  <Text style={styles.advancedValue}>
+                    {totalSwimEvents > 0 ? "100%" : (athlete.averages?.win_rate_pct ? `${athlete.averages.win_rate_pct}%` : "-")}
+                  </Text>
                 </View>
-              </View>
+              </>
+            );
+          } else if (isVolley) {
+            const kills = athlete?.averages?.kills ?? athlete?.averages?.spike_kills ?? athlete?.stats?.kills ?? athlete?.stats?.spike_kills ?? 0;
+            const blocks = athlete?.averages?.blocks ?? athlete?.averages?.block_points ?? athlete?.stats?.blocks ?? athlete?.stats?.block_points ?? 0;
+            const assists = athlete?.averages?.assists ?? athlete?.stats?.assists ?? 0;
+            const aces = athlete?.averages?.aces ?? athlete?.averages?.service_aces ?? athlete?.stats?.aces ?? athlete?.stats?.service_aces ?? 0;
+            const digs = athlete?.averages?.digs ?? athlete?.stats?.digs ?? 0;
+            const spikeAcc = athlete?.averages?.spike_accuracy ?? athlete?.stats?.spike_accuracy;
+            const svcErr = athlete?.averages?.service_errors ?? athlete?.stats?.service_errors ?? 0;
 
-              <View style={styles.splitCardHalf}>
-                <Text style={styles.avgLabel}>FREE THROWS %</Text>
-                <Text style={styles.splitValueText}>
-                  {athlete?.averages?.ft_percentage !== undefined && athlete?.averages?.ft_percentage !== null
-                    ? `${athlete.averages.ft_percentage}%`
-                    : "-"}
-                </Text>
-                <View style={styles.progressBarTrack}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          Math.max(0, Number(athlete?.averages?.ft_percentage || 0))
-                        )}%`,
-                      },
-                    ]}
-                  />
+            return (
+              <>
+                <Text style={styles.sectionTitle}>AVERAGES</Text>
+                <View style={styles.averagesTopRow}>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>KILL SPIKES</Text>
+                    <Text style={styles.avgValueLarge}>{String(kills)}</Text>
+                  </View>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>KILL BLOCKS</Text>
+                    <Text style={styles.avgValueLarge}>{String(blocks)}</Text>
+                  </View>
                 </View>
-              </View>
-            </View>
 
-            <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>
-                PLAYER EFFICIENCY RATING (+-)
-              </Text>
-              <Text style={styles.advancedValue}>
-                {calculateDynamicPER(athlete?.averages)}
-              </Text>
-            </View>
+                <View style={styles.averagesBottomRow}>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>ASSISTS</Text>
+                    <Text style={styles.avgValueSmall}>{String(assists)}</Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>ACES</Text>
+                    <Text style={styles.avgValueSmall}>{String(aces)}</Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>DIGS</Text>
+                    <Text style={styles.avgValueSmall}>{String(digs)}</Text>
+                  </View>
+                </View>
 
-            <View style={styles.advancedTile}>
-              <Text style={styles.advancedLabel}>WINS</Text>
-              <Text style={styles.advancedValue}>
-                {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
-                  ? String(athlete?.averages?.wins)
-                  : "0"}
-              </Text>
-            </View>
-          </>
-        )}
+                <Text style={styles.sectionTitle}>ATTACK & SERVE ACCURACY</Text>
+                <View style={styles.splitCardFull}>
+                  <View style={styles.splitHeaderRow}>
+                    <Text style={styles.avgLabel}>SPIKE ACCURACY %</Text>
+                  </View>
+                  <Text style={styles.splitValueText}>
+                    {spikeAcc !== undefined && spikeAcc !== null ? `${spikeAcc}%` : "-"}
+                  </Text>
+                  <View style={styles.progressBarTrack}>
+                    <View
+                      style={[
+                        styles.progressBarFill,
+                        {
+                          width: `${Math.min(100, Math.max(0, Number(spikeAcc || 0)))}%`,
+                        },
+                      ]}
+                    />
+                  </View>
+                </View>
+
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>SERVICE ERRORS</Text>
+                  <Text style={styles.advancedValue}>{String(svcErr)}</Text>
+                </View>
+
+                <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>
+                    VOLLEYBALL PERFORMANCE RATING (+-)
+                  </Text>
+                  <Text style={styles.advancedValue}>
+                    {calculateDynamicPER(athlete?.averages)}
+                  </Text>
+                </View>
+
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>MATCH WINS</Text>
+                  <Text style={styles.advancedValue}>
+                    {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
+                      ? String(athlete?.averages?.wins)
+                      : "0"}
+                  </Text>
+                </View>
+              </>
+            );
+          } else if (isPickle) {
+            return (
+              <>
+                <Text style={styles.sectionTitle}>AVERAGES</Text>
+                <View style={styles.averagesTopRow}>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>POINTS</Text>
+                    <Text style={styles.avgValueLarge}>
+                      {athlete?.averages?.points_scored !== undefined && athlete?.averages?.points_scored !== null
+                        ? String(athlete?.averages?.points_scored)
+                        : "0"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>ACES</Text>
+                    <Text style={styles.avgValueLarge}>
+                      {athlete?.averages?.aces !== undefined && athlete?.averages?.aces !== null
+                        ? String(athlete?.averages?.aces)
+                        : "0"}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.averagesBottomRow}>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>DINKS</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.averages?.dinks !== undefined && athlete?.averages?.dinks !== null
+                        ? String(athlete?.averages?.dinks)
+                        : "0"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>SMASHES</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.averages?.smashes !== undefined && athlete?.averages?.smashes !== null
+                        ? String(athlete?.averages?.smashes)
+                        : "0"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>ERRORS</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.averages?.unforced_errors !== undefined && athlete?.averages?.unforced_errors !== null
+                        ? String(athlete?.averages?.unforced_errors)
+                        : "0"}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>
+                    PICKLEBALL RATING SCORE (+-)
+                  </Text>
+                  <Text style={styles.advancedValue}>
+                    {calculateDynamicPER(athlete?.averages)}
+                  </Text>
+                </View>
+
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>GAMES WON</Text>
+                  <Text style={styles.advancedValue}>
+                    {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
+                      ? String(athlete?.averages?.wins)
+                      : "0"}
+                  </Text>
+                </View>
+              </>
+            );
+          } else if (isBasket) {
+            return (
+              <>
+                <Text style={styles.sectionTitle}>AVERAGES</Text>
+                <View style={styles.averagesTopRow}>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>PPG</Text>
+                    <Text style={styles.avgValueLarge}>
+                      {athlete?.averages?.ppg !== undefined && athlete?.averages?.ppg !== null
+                        ? String(athlete?.averages?.ppg)
+                        : "0.0"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>APG</Text>
+                    <Text style={styles.avgValueLarge}>
+                      {athlete?.averages?.apg !== undefined && athlete?.averages?.apg !== null
+                        ? String(athlete?.averages?.apg)
+                        : "0.0"}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.averagesBottomRow}>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>RPG</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.averages?.rpg !== undefined && athlete?.averages?.rpg !== null
+                        ? String(athlete?.averages?.rpg)
+                        : "0.0"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>BPG</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.averages?.bpg !== undefined && athlete?.averages?.bpg !== null
+                        ? String(athlete?.averages?.bpg)
+                        : "0.0"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>SPG</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.averages?.spg !== undefined && athlete?.averages?.spg !== null
+                        ? String(athlete?.averages?.spg)
+                        : "0.0"}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={styles.sectionTitle}>SHOOTING SPLITS</Text>
+                <View style={styles.splitCardFull}>
+                  <View style={styles.splitHeaderRow}>
+                    <Text style={styles.avgLabel}>FIELD GOAL %</Text>
+                  </View>
+                  <Text style={styles.splitValueText}>
+                    {athlete?.averages?.fg_percentage !== undefined && athlete?.averages?.fg_percentage !== null
+                      ? `${athlete.averages.fg_percentage}%`
+                      : "-"}
+                  </Text>
+                  <View style={styles.progressBarTrack}>
+                    <View
+                      style={[
+                        styles.progressBarFill,
+                        {
+                          width: `${Math.min(
+                            100,
+                            Math.max(0, Number(athlete?.averages?.fg_percentage || 0))
+                          )}%`,
+                        },
+                      ]}
+                    />
+                  </View>
+                </View>
+
+                <View style={styles.splitCardHalfRow}>
+                  <View style={styles.splitCardHalf}>
+                    <Text style={styles.avgLabel}>3 POINTS %</Text>
+                    <Text style={styles.splitValueText}>
+                      {athlete?.averages?.three_pt_percentage !== undefined && athlete?.averages?.three_pt_percentage !== null
+                        ? `${athlete.averages.three_pt_percentage}%`
+                        : "-"}
+                    </Text>
+                    <View style={styles.progressBarTrack}>
+                      <View
+                        style={[
+                          styles.progressBarFill,
+                          {
+                            width: `${Math.min(
+                              100,
+                              Math.max(0, Number(athlete?.averages?.three_pt_percentage || 0))
+                            )}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
+
+                  <View style={styles.splitCardHalf}>
+                    <Text style={styles.avgLabel}>FREE THROWS %</Text>
+                    <Text style={styles.splitValueText}>
+                      {athlete?.averages?.ft_percentage !== undefined && athlete?.averages?.ft_percentage !== null
+                        ? `${athlete.averages.ft_percentage}%`
+                        : "-"}
+                    </Text>
+                    <View style={styles.progressBarTrack}>
+                      <View
+                        style={[
+                          styles.progressBarFill,
+                          {
+                            width: `${Math.min(
+                              100,
+                              Math.max(0, Number(athlete?.averages?.ft_percentage || 0))
+                            )}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
+                </View>
+
+                <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>
+                    PLAYER EFFICIENCY RATING (+-)
+                  </Text>
+                  <Text style={styles.advancedValue}>
+                    {calculateDynamicPER(athlete?.averages)}
+                  </Text>
+                </View>
+
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>WINS</Text>
+                  <Text style={styles.advancedValue}>
+                    {athlete?.averages?.wins !== undefined && athlete?.averages?.wins !== null
+                      ? String(athlete?.averages?.wins)
+                      : "0"}
+                  </Text>
+                </View>
+              </>
+            );
+          } else {
+            // Dynamic Generic Sport Display (Never show Basketball PPG/Splits for other sports)
+            return (
+              <>
+                <Text style={styles.sectionTitle}>AVERAGES & METRICS</Text>
+                <View style={styles.averagesTopRow}>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>GAMES PLAYED</Text>
+                    <Text style={styles.avgValueLarge}>
+                      {athlete?.averages?.games_played ?? athlete?.stats?.games_played ?? 0}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesTopCard}>
+                    <Text style={styles.avgLabel}>WINS</Text>
+                    <Text style={styles.avgValueLarge}>
+                      {athlete?.averages?.wins ?? athlete?.stats?.wins ?? 0}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.averagesBottomRow}>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>RATING</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.rating_score || "-"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>EFFICIENCY</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.efficiency_pct !== undefined ? `${athlete.efficiency_pct}%` : "-"}
+                    </Text>
+                  </View>
+                  <View style={styles.averagesSmallCard}>
+                    <Text style={styles.avgLabel}>STATUS</Text>
+                    <Text style={styles.avgValueSmall}>
+                      {athlete?.player_status || athlete?.playerStatus || "Active"}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={styles.sectionTitle}>ADVANCED METRICS</Text>
+                <View style={styles.advancedTile}>
+                  <Text style={styles.advancedLabel}>OVERALL PERFORMANCE SCORE</Text>
+                  <Text style={styles.advancedValue}>
+                    {athlete?.rating_score && athlete.rating_score > 0 ? athlete.rating_score : "-"}
+                  </Text>
+                </View>
+              </>
+            );
+          }
+        })()}
 
         {/* INTERACTIVE COACH WORKLOAD ANALYTICS PANEL (image_332453.png) */}
         <View style={styles.workloadSectionContainer}>
@@ -773,10 +838,14 @@ export const AllStats: React.FC<AllStatsProps> = ({
             />
 
             <Text style={styles.inputLabel}>TARGET SESSION INTENSITY (1 - 10)</Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.intensityPillScroll}
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                justifyContent: "space-between",
+                rowGap: 10,
+                marginBottom: 16,
+              }}
             >
               {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((num) => {
                 const isActive = targetIntensity === num;
@@ -785,6 +854,7 @@ export const AllStats: React.FC<AllStatsProps> = ({
                     key={num}
                     style={[
                       styles.intensityPill,
+                      { width: "18%", marginRight: 0 },
                       isActive && styles.intensityPillActive,
                     ]}
                     onPress={() => setTargetIntensity(num)}
@@ -801,7 +871,7 @@ export const AllStats: React.FC<AllStatsProps> = ({
                   </TouchableOpacity>
                 );
               })}
-            </ScrollView>
+            </View>
 
             <TouchableOpacity
               style={styles.logCtaButton}
@@ -813,6 +883,18 @@ export const AllStats: React.FC<AllStatsProps> = ({
           </View>
         </View>
       </ScrollView>
+
+      {/* Historical Metric Progression Bottom Sheet / Modal */}
+      <MetricProgressionModal
+        visible={progressionModal.visible}
+        onClose={() => setProgressionModal((prev) => ({ ...prev, visible: false }))}
+        athleteId={athlete?.athlete_id || athlete?.user_id || athlete?.id || ""}
+        athleteName={athlete?.full_name || `${athlete?.first_name || ""} ${athlete?.last_name || ""}`.trim() || "Athlete"}
+        sportCategory={athlete?.sport_category || athlete?.sport_type || athlete?.sport || "SWIMMING"}
+        metricKey={progressionModal.metricKey}
+        eventTitle={progressionModal.eventTitle}
+        initialMark={progressionModal.initialMark}
+      />
     </View>
   );
 };

@@ -1,15 +1,21 @@
 import { useEffect, useState } from "react";
-import { View } from "react-native";
+import { View, Alert } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import styles from "./styles/AuthEntry";
 import * as SecureStore from "expo-secure-store";
-import { AUTH_ROLE_KEY, AUTH_TOKEN_KEY, FullScreenOverlay, getStoredAuthRole, clearAuthMicroCache, parseJwtPayload, getActiveApiBase, type AuthRole } from "./authShared";
-import { clearFirebaseClientCaches } from "../../../services/firebaseClient";
+import { AUTH_ROLE_KEY, AUTH_TOKEN_KEY, AUTH_REFRESH_TOKEN_KEY, FullScreenOverlay, getStoredAuthRole, clearAuthMicroCache, parseJwtPayload, getActiveApiBase, refreshMobileAuthToken, type AuthRole } from "./authShared";
+import { db, clearFirebaseClientCaches } from "../../../services/firebaseClient";
+import { doc, getDoc } from "firebase/firestore";
 import { LoginScreen } from "./LoginScreen";
 import { PasswordResetScreen } from "./PasswordResetScreen";
 import { SignupScreen } from "./SignupScreen";
 import { AthleteHomePage } from "../Athlete/Dashboard/AthleteHomePage";
 import { CoachMainPage } from "../Coach/Dashboard/CoachMainPage";
+import { clearDiscoveryMemoryCache } from "../Coach/Discovery/DiscoveryContext";
+import { clearCoachesMemoryCache } from "../Athlete/Teams/Teams";
+import { CacheManager } from "../../../utils/cacheManager";
+import { verifyCoachApprovalRealtime, isCoachAccountApproved } from "./coachVerification";
+import { useAccount } from "../../../context/AccountContext";
 
 let NativeGoogleSignin: any = null;
 try {
@@ -39,10 +45,15 @@ export function AuthEntry() {
   const [booting, setBooting] = useState(true);
   const [activeRole, setActiveRole] = useState<AuthRole | null>(null);
   const [socialSignupData, setSocialSignupData] = useState<any | null>(null);
+  const { refreshAccount, setAccount } = useAccount();
 
   const handleLogout = async () => {
     clearAuthMicroCache();
     clearFirebaseClientCaches();
+    clearDiscoveryMemoryCache();
+    clearCoachesMemoryCache();
+    await CacheManager.clearAll().catch(() => null);
+    setAccount(null);
     try {
       await AsyncStorage.clear();
     } catch (_) {
@@ -58,6 +69,7 @@ export function AuthEntry() {
     }
     await Promise.all([
       SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null),
+      SecureStore.deleteItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null),
       SecureStore.deleteItemAsync(AUTH_ROLE_KEY).catch(() => null),
     ]);
     setActiveRole(null);
@@ -80,18 +92,53 @@ export function AuthEntry() {
       }
       if (mounted) {
         if (token) {
-          const payload = parseJwtPayload(token);
-          // Check expiration: If token has expired, purge and force login
+          let activeToken = token;
+          let payload = parseJwtPayload(activeToken);
+
+          // Check expiration: If access token has expired, attempt silent token refresh
           if (payload?.exp && Date.now() / 1000 > payload.exp) {
-            await handleLogout();
-            setBooting(false);
-            return;
+            try {
+              const freshToken = await refreshMobileAuthToken();
+              activeToken = freshToken;
+              payload = parseJwtPayload(freshToken);
+            } catch {
+              await handleLogout();
+              setBooting(false);
+              return;
+            }
           }
 
           // Authoritative role from token payload first, then fallback to storedRole
           const tokenRole = payload?.role ? String(payload.role).toLowerCase() : "";
           const resolvedRole: AuthRole | null =
             tokenRole === "coach" ? "coach" : tokenRole === "athlete" ? "athlete" : (storedRole || null);
+
+          if (resolvedRole === "coach") {
+            const rawUid = payload?.uid ? String(payload.uid).replace(/^coach_/, "") : "";
+            if (rawUid) {
+              try {
+                const realtimeCheck = await verifyCoachApprovalRealtime(rawUid);
+                const tokenApproved = isCoachAccountApproved(payload);
+                const payloadStatus = String(payload?.status || payload?.account_status || "").toLowerCase();
+                const isDeclined =
+                  realtimeCheck.status === "rejected" ||
+                  realtimeCheck.status === "declined" ||
+                  payloadStatus === "rejected" ||
+                  payloadStatus === "declined";
+                if (!realtimeCheck.isApproved && !tokenApproved && !isDeclined) {
+                  await handleLogout();
+                  Alert.alert(
+                    "Pending Verification",
+                    "Your account is currently pending System Admin verification."
+                  );
+                  setBooting(false);
+                  return;
+                }
+              } catch (fErr) {
+                console.warn("AuthEntry routing interceptor note:", fErr);
+              }
+            }
+          }
 
           if (resolvedRole) {
             setActiveRole(resolvedRole);
@@ -124,7 +171,24 @@ export function AuthEntry() {
             setScreen("signup");
           }}
           onGoReset={() => setScreen("reset")}
-          onAuthenticated={setActiveRole}
+          onAuthenticated={async (role, loginUser) => {
+            try {
+              const refreshed = await refreshAccount(true);
+              const lStatus = String(loginUser?.status || loginUser?.account_status || "").toLowerCase();
+              if (loginUser && (lStatus === "rejected" || lStatus === "declined")) {
+                setAccount((prev) => ({
+                  ...(prev || refreshed || {}),
+                  ...loginUser,
+                  status: "rejected",
+                  account_status: "Rejected",
+                  rejection_reason: loginUser.rejection_reason || (prev || refreshed)?.rejection_reason || "",
+                } as any));
+              }
+            } catch (e) {
+              console.warn("Account pre-hydration notice:", e);
+            }
+            setActiveRole(role);
+          }}
         />
       )}
       {screen === "signup" && (
@@ -134,7 +198,14 @@ export function AuthEntry() {
             setScreen("login");
           }}
           initialSocialData={socialSignupData}
-          onAuthenticated={setActiveRole}
+          onAuthenticated={async (role: AuthRole) => {
+            try {
+              await refreshAccount(true);
+            } catch (e) {
+              console.warn("Account pre-hydration notice:", e);
+            }
+            setActiveRole(role);
+          }}
         />
       )}
       {screen === "reset" && <PasswordResetScreen onGoLogin={() => setScreen("login")} />}

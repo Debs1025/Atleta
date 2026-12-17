@@ -110,6 +110,15 @@ const styles = StyleSheet.create({
     height: "100%",
     borderRadius: 48,
   },
+  modalAvatarInitials: {
+    color: "#00C8FF",
+    fontSize: 34,
+    fontWeight: "900",
+    fontFamily: fontBoldPlatform,
+    textAlign: "center",
+    letterSpacing: 1,
+    includeFontPadding: false,
+  },
   fullNameText: {
     color: "#FFFFFF",
     fontSize: 20,
@@ -146,6 +155,13 @@ const styles = StyleSheet.create({
     letterSpacing: 1.2,
     fontFamily: fontPlatform,
     textTransform: "uppercase",
+    marginBottom: 6,
+  },
+  fieldSubDescription: {
+    color: "#94A3B8",
+    fontSize: 12,
+    fontWeight: "500",
+    fontFamily: fontPlatform,
     marginBottom: 14,
   },
   affiliationItemRow: {

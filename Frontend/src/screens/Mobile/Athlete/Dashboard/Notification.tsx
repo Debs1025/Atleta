@@ -213,6 +213,7 @@ export function NotificationPage({
               : (n.sender_name || fallbackInquiry?.coach_name || "Coach");
 
             const isScoresheet = n.type === "SCORESHEET_SHARED" || Boolean(n.scoresheet_url || n.scoresheetUrl || rawTitle.includes("scoresheet"));
+            const isRosterUpdate = rawTitle.includes("roster") || rawMsg.includes("active roster") || rawMsg.includes("past teams");
 
             items.push({
               id: notifId,
@@ -230,8 +231,14 @@ export function NotificationPage({
               title: n.title || (isScoresheet ? "Official Scoresheet Available" : isRecruitment ? `Recruitment Inquiry from Coach ${notifCoachName}` : "Action Required"),
               message_body: n.message || n.message_body || (isScoresheet ? "Tournament Official has shared the verified scoresheet for this match." : isRecruitment ? `Coach ${notifCoachName} sent you a recruitment inquiry.` : ""),
               highlighted_text: n.action_url ? "Document Verification" : undefined,
-              action_label: isScoresheet ? "View / Download Scoresheet" : isRecruitment ? (mappedStatus === "ACCEPTED" ? "Inquiry Accepted ✓" : mappedStatus === "DECLINED" ? "Inquiry Declined" : "View Inquiry") : "Upload Now ->",
-              document_details: !isRecruitment && !isScoresheet ? {
+              action_label: isScoresheet
+                ? "View / Download Scoresheet"
+                : isRecruitment
+                  ? (mappedStatus === "ACCEPTED" ? "Inquiry Accepted ✓" : mappedStatus === "DECLINED" ? "Inquiry Declined" : "View Inquiry")
+                  : isRosterUpdate
+                    ? "View Past Teams"
+                    : "Upload Now",
+              document_details: !isRecruitment && !isScoresheet && !isRosterUpdate ? {
                 document_name: "Eligibility Document",
                 required_type: "ELIGIBILITY",
                 is_uploaded: false,
@@ -309,7 +316,11 @@ export function NotificationPage({
     if (item.type === "RECRUITMENT_INQUIRY") {
       setSelectedInquiryNotif(item);
     } else if (item.type === "ACTION_REQUIRED") {
-      setSelectedDocNotif(item);
+      if (item.document_details) {
+        setSelectedDocNotif(item);
+      } else {
+        onBack();
+      }
     }
   };
 

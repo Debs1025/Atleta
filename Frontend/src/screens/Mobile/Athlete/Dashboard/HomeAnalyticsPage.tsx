@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef, useMemo } from "react";
 import {
   Image,
   Pressable,
@@ -6,10 +6,82 @@ import {
   ScrollView,
   Text,
   View,
+  LayoutChangeEvent,
+  TouchableOpacity,
 } from "react-native";
+import { AthleteAllStatsModal } from "./AthleteAllStatsModal";
+import Svg, {
+  Defs,
+  LinearGradient,
+  Stop,
+  Path,
+  Line,
+  Circle,
+  Text as SvgText,
+  G,
+} from "react-native-svg";
+import { Ionicons } from "@expo/vector-icons";
 import styles from "./styles/HomeAnalyticsPage";
 import { Coach } from "../Teams/Teams";
 import { getSportsOfflineFirst } from "../../../../services/firebaseClient";
+import { buildPastTeamCardModel, isPastTeamSameSport, sanitizePastStatsSummary } from "../../../../utils/pastTeamStats";
+import {
+  getEventsForSport,
+  matchesEvent,
+  findEventOption,
+  SWIMMING_EVENTS,
+  TRACK_FIELD_EVENTS,
+  SportEventOption,
+  parseSecondsOrMeters,
+} from "../../Coach/MultiLogging/sportEvents";
+
+
+export interface PastTeamStatsSummary {
+  matches_played: number;
+  total_points: number;
+  ppg: number;
+  total_rebounds: number;
+  rpg: number;
+  total_assists: number;
+  apg: number;
+  total_steals: number;
+  spg: number;
+  total_blocks: number;
+  bpg: number;
+  total_turnovers?: number;
+  total_fouls?: number;
+  fg_pct: number;
+  three_pct: number;
+  ft_pct: number;
+  efficiency_rating: number;
+  wins?: number;
+  losses?: number;
+  best_time?: string | number;
+  top_sprint_time?: string | number;
+  events_participated?: number;
+  podiums?: number;
+  total_kills?: number;
+  total_digs?: number;
+  total_blocks_logged?: number;
+  total_aces?: number;
+}
+
+export interface PastTeamAffiliation {
+  team_id: string;
+  team_name: string;
+  sport_type: string;
+  division?: string;
+  logo_url?: string;
+  coach_name?: string;
+  coach_id?: string;
+  jersey_number?: number | string | null;
+  position?: string;
+  joined_at?: string;
+  terminated_at?: string;
+  status: 'Terminated' | 'Former' | 'Released';
+  termination_reason?: string;
+  stats_summary: PastTeamStatsSummary;
+}
 
 export interface TeamAffiliation {
   team_id: string;
@@ -63,6 +135,37 @@ export interface EligibleDocument {
   uploadedAt?: string;
 }
 
+export interface BasketballAdvancedStats {
+  true_shooting_pct: number;
+  usage_rate_pct: number;
+  off_def_rebound_ratio: string;
+  points_off_turnovers: number;
+  plus_minus: string;
+}
+
+export interface VolleyballAdvancedStats {
+  kill_pct: number;
+  passing_accuracy_pct: number;
+  aces_to_errors_ratio: string;
+  dig_to_kill_conversion_pct: number;
+}
+
+export interface GeneralSportAdvancedStats {
+  consistency_pct: number;
+  srpe_correlation: string;
+  coach_rating_trend: string;
+  rating_score: number;
+}
+
+export interface AdvancedCoachStats {
+  has_coach_logs: boolean;
+  total_matches_logged: number;
+  sport: string;
+  basketball?: BasketballAdvancedStats;
+  volleyball?: VolleyballAdvancedStats;
+  general?: GeneralSportAdvancedStats;
+}
+
 export interface AthleteProfile {
   athlete_id: string;
   first_name: string;
@@ -74,6 +177,9 @@ export interface AthleteProfile {
   height_cm: number;
   weight_kg: number;
   wingspan_cm: number;
+  vertical_cm?: number;
+  vertical_jump_cm?: number;
+  vertical_leap_in?: number;
   recruitment_status?: string;
   leaderboard_rank?: number | string;
   achievements?: string[];
@@ -84,6 +190,17 @@ export interface AthleteProfile {
   eligible_documents?: EligibleDocument[];
   auth_provider?: string;
   sport_type?: string;
+  sports?: string[];
+  stats_by_sport?: Record<string, any>;
+  player_status?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
+  playerStatus?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
+  injury_notes?: string;
+  injuryNotes?: string;
+  excel_tags?: string[];
+  excelTags?: string[];
+  specialties?: string[];
+  past_teams?: PastTeamAffiliation[];
+  advanced_coach_stats?: AdvancedCoachStats;
   [key: string]: any;
 }
 
@@ -108,7 +225,15 @@ export function HomeAnalyticsPage({
   onNavigateToTeamProfile,
   onViewCoachProfile,
 }: HomeAnalyticsPageProps) {
+  const scrollViewRef = useRef<ScrollView>(null);
   const [dynamicSports, setDynamicSports] = useState<any[]>([]);
+  const [selectedSportTab, setSelectedSportTab] = useState<string>("");
+  const [selectedTeamFilter, setSelectedTeamFilter] = useState<string>("ALL");
+  const [chartMode, setChartMode] = useState<"PERFORMANCE" | "WORKLOAD">("PERFORMANCE");
+  const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
+  const [chartCanvasWidth, setChartCanvasWidth] = useState<number>(330);
+  const [showAllStatsModal, setShowAllStatsModal] = useState<boolean>(false);
+  const [selectedEventType, setSelectedEventType] = useState<string>("");
 
   useEffect(() => {
     let isMounted = true;
@@ -133,13 +258,73 @@ export function HomeAnalyticsPage({
   const rawPAverages = rawP?.averages || {};
   const analytics = profile?.analytics || {};
 
-  // Resolve active sport name
-  const rawSportName = String(
+  // Base sport of the athlete profile (past teams must match this same sport)
+  const athleteBaseSport = String(
     profile?.category ||
     profile?.sport_type ||
     rawP?.sport_type ||
     rawP?.sport ||
     "BASKETBALL"
+  ).trim();
+
+  // Multi-sport list for this athlete (from profile.sports + stats_by_sport keys + primary sport)
+  const athleteSportsList = React.useMemo(() => {
+    const normalizeSp = (s: string) => {
+      const up = String(s || "").toUpperCase().replace(/&/g, "AND").replace(/\s+/g, " ").trim();
+      if (up.includes("TRACK") || up.includes("FIELD")) return "TRACK AND FIELD";
+      if (up.includes("SWIM")) return "SWIMMING";
+      return up;
+    };
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [
+      ...(Array.isArray(profile?.sports) ? profile.sports : []),
+      ...(profile?.stats_by_sport && typeof profile.stats_by_sport === "object"
+        ? Object.keys(profile.stats_by_sport)
+        : []),
+      athleteBaseSport,
+    ];
+    candidates.forEach((c) => {
+      const norm = normalizeSp(String(c || ""));
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        list.push(norm);
+      }
+    });
+    return list;
+  }, [profile?.sports, profile?.stats_by_sport, athleteBaseSport]);
+
+  const effectiveSelectedSport =
+    selectedSportTab && athleteSportsList.includes(selectedSportTab)
+      ? selectedSportTab
+      : athleteSportsList[0] || athleteBaseSport.toUpperCase();
+
+  // Find sport-specific bucket if available in stats_by_sport
+  const activeSportBucket = React.useMemo(() => {
+    const map = profile?.stats_by_sport;
+    if (!map || typeof map !== "object") return null;
+    const normTarget = effectiveSelectedSport.toUpperCase().replace(/&/g, "AND").trim();
+    const matchedKey = Object.keys(map).find((k) => {
+      const nk = k.toUpperCase().replace(/&/g, "AND").trim();
+      return nk === normTarget || (normTarget.includes("TRACK") && nk.includes("TRACK")) || (normTarget.includes("SWIM") && nk.includes("SWIM"));
+    });
+    return matchedKey ? map[matchedKey] : null;
+  }, [profile?.stats_by_sport, effectiveSelectedSport]);
+
+  const activeBucketStats = activeSportBucket
+    ? (activeSportBucket.stats && typeof activeSportBucket.stats === "object" ? activeSportBucket.stats : activeSportBucket)
+    : null;
+
+  // Only show past teams that match the athlete's currently viewed sport
+  const rawPastTeamsList: PastTeamAffiliation[] = Array.isArray(profile?.past_teams) ? profile.past_teams : [];
+  const pastTeamsList: PastTeamAffiliation[] = rawPastTeamsList.filter((pt) =>
+    isPastTeamSameSport(pt, effectiveSelectedSport)
+  );
+  const activePastTeam = pastTeamsList.find((t) => t.team_id === selectedTeamFilter);
+
+  // Resolve active sport name (use past team's sport if filtered, otherwise selected multi-sport tab)
+  const rawSportName = String(
+    (activePastTeam?.sport_type) || effectiveSelectedSport || athleteBaseSport
   ).trim();
 
   const upperSport = rawSportName.toUpperCase();
@@ -159,15 +344,398 @@ export function HomeAnalyticsPage({
     is_verified: false,
   };
 
+  const advStats: AdvancedCoachStats =
+    (!activeSportBucket ? (profile?.advanced_coach_stats || rawP?.advanced_coach_stats) : undefined) ||
+    deriveClientAdvancedCoachStats(
+      upperSport,
+      {
+        ...rawPStats,
+        ...rawPAverages,
+        ...analytics,
+        ...(activeBucketStats || {}),
+        ...(activeSportBucket?.efficiency_pct !== undefined ? { efficiency_rating: activeSportBucket.efficiency_pct } : {}),
+        ...(activeSportBucket?.calculated_per !== undefined ? { per: activeSportBucket.calculated_per } : {}),
+      },
+      profile?.workload_analytics
+    );
+
+  const hasCoachLogs = Boolean(advStats?.has_coach_logs);
+
+  const pastTeamSummary: any = sanitizePastStatsSummary(activePastTeam?.stats_summary);
+  const pastTeamGames = pastTeamSummary.matches_played;
+  const cleanPastFg = pastTeamSummary.fg_pct;
+  const cleanPastThree = pastTeamSummary.three_pct;
+  const cleanPastFt = pastTeamSummary.ft_pct;
+  const cleanPastPer = pastTeamSummary.efficiency_rating;
+
+  // Build stats when filtering by past team
+  const displayStats = activePastTeam
+    ? {
+        points_per_game: pastTeamSummary.ppg || 0,
+        ppg: pastTeamSummary.ppg || 0,
+        assists_per_game: pastTeamSummary.apg || 0,
+        apg: pastTeamSummary.apg || 0,
+        rebounds_per_game: pastTeamSummary.rpg || 0,
+        rpg: pastTeamSummary.rpg || 0,
+        steals_per_game: pastTeamSummary.spg || 0,
+        blocks_per_game: pastTeamSummary.bpg || 0,
+        field_goal_percentage: cleanPastFg,
+        fg_pct: cleanPastFg,
+        free_throw_percentage: cleanPastFt,
+        ft_pct: cleanPastFt,
+        three_pt_percentage: cleanPastThree,
+        three_pct: cleanPastThree,
+        efficiency_rating: cleanPastPer,
+        games_played: pastTeamGames,
+        wins: Number(pastTeamSummary.wins || 0),
+        losses: Number(pastTeamSummary.losses || 0),
+        best_time: pastTeamSummary.best_time,
+        top_sprint_time: pastTeamSummary.top_sprint_time || pastTeamSummary.best_time,
+        spike_kills: Number(pastTeamSummary.total_kills || 0),
+        kills: Number(pastTeamSummary.total_kills || 0),
+        digs: Number(pastTeamSummary.total_digs || 0),
+        block_points: Number(pastTeamSummary.total_blocks_logged ?? pastTeamSummary.total_blocks ?? 0),
+        service_aces: Number(pastTeamSummary.total_aces || 0),
+        last_5_games_scores: pastTeamSummary.ppg ? [pastTeamSummary.ppg] : [],
+      }
+    : activeBucketStats
+      ? {
+          ...rawPStats,
+          ...activeBucketStats,
+          points_per_game: activeBucketStats.ppg ?? activeBucketStats.points_per_game ?? rawPStats.points_per_game,
+          assists_per_game: activeBucketStats.ast ?? activeBucketStats.apg ?? activeBucketStats.assists_per_game ?? rawPStats.assists_per_game,
+          rebounds_per_game: activeBucketStats.rpg ?? activeBucketStats.rebounds_per_game ?? rawPStats.rebounds_per_game,
+          field_goal_percentage: activeBucketStats.fg_pct ?? activeBucketStats.field_goal_percentage ?? rawPStats.field_goal_percentage,
+          efficiency_rating: activeSportBucket?.efficiency_pct ?? activeBucketStats.efficiency_rating ?? rawPStats.efficiency_rating,
+          top_sprint_formatted: activeBucketStats.times_100m || activeBucketStats.pb_100m || activeBucketStats.top_sprint_formatted || rawPStats.top_sprint_formatted,
+          best_time_formatted: activeBucketStats.times_50m_free || activeBucketStats.pb_50m_free || activeBucketStats.times_100m || rawPStats.best_time_formatted,
+        }
+      : rawPStats;
+
+  const displayAverages = activePastTeam
+    ? {
+        ppg: pastTeamSummary.ppg || 0,
+        apg: pastTeamSummary.apg || 0,
+        rpg: pastTeamSummary.rpg || 0,
+        fg_percentage: cleanPastFg,
+        three_pt_percentage: cleanPastThree,
+        free_throw_percentage: cleanPastFt,
+        ft_percentage: cleanPastFt,
+        efficiency_rating: cleanPastPer,
+        games_played: pastTeamGames,
+        wins: Number(pastTeamSummary.wins || 0),
+      }
+    : activeSportBucket
+      ? {
+          ...rawPAverages,
+          ...(activeSportBucket.averages && typeof activeSportBucket.averages === "object"
+            ? activeSportBucket.averages
+            : activeBucketStats || {}),
+          efficiency_rating: activeSportBucket.efficiency_pct ?? rawPAverages.efficiency_rating,
+        }
+      : rawPAverages;
+
+  const displayAnalytics = activePastTeam
+    ? {
+        points_per_game: pastTeamSummary.ppg || 0,
+        assists_per_game: pastTeamSummary.apg || 0,
+        rebounds_per_game: pastTeamSummary.rpg || 0,
+        field_goal_percentage: cleanPastFg,
+        free_throw_percentage: cleanPastFt,
+        best_time: pastTeamSummary.best_time,
+        top_sprint_time: pastTeamSummary.top_sprint_time || pastTeamSummary.best_time,
+        last_5_games_scores: pastTeamSummary.ppg ? [pastTeamSummary.ppg] : [],
+      }
+    : activeBucketStats
+      ? {
+          ...analytics,
+          points_per_game: activeBucketStats.ppg ?? analytics.points_per_game,
+          assists_per_game: activeBucketStats.ast ?? activeBucketStats.apg ?? analytics.assists_per_game,
+          rebounds_per_game: activeBucketStats.rpg ?? analytics.rebounds_per_game,
+          field_goal_percentage: activeBucketStats.fg_pct ?? analytics.field_goal_percentage,
+          top_sprint_formatted: activeBucketStats.times_100m || activeBucketStats.pb_100m || analytics.top_sprint_formatted,
+          best_time_formatted: activeBucketStats.times_50m_free || activeBucketStats.pb_50m_free || analytics.best_time_formatted,
+        }
+      : analytics;
+
   // Build Sport Layout Config
-  const layout = deriveSportDashboardLayout(upperSport, rawSportName, analytics, rawPStats, rawPAverages, matchedAdminSport);
+  const layout = deriveSportDashboardLayout(upperSport, rawSportName, displayAnalytics, displayStats, displayAverages, matchedAdminSport);
 
   const activeScores = layout.scores || [];
   const maxScore = activeScores.length > 0 ? Math.max(...activeScores, 0) : 0;
 
+  // Resolve data points for the progression chart
+  const matchProgList: any[] = Array.isArray(profile?.match_progression) ? profile.match_progression : [];
+  const workloadLogsList: any[] = Array.isArray(profile?.workload_analytics?.weekly_logs) ? profile.workload_analytics.weekly_logs : [];
+
+  const isTimedSport = upperSport.includes("SWIM") || upperSport.includes("TRACK") || upperSport.includes("FIELD") || upperSport.includes("RUN") || upperSport.includes("ATHLETIC");
+
+  const availableSportEvents: SportEventOption[] = useMemo(() => {
+    if (upperSport.includes("SWIM")) return SWIMMING_EVENTS;
+    if (upperSport.includes("TRACK") || upperSport.includes("FIELD") || upperSport.includes("RUN") || upperSport.includes("ATHLETIC")) return TRACK_FIELD_EVENTS;
+    return [];
+  }, [upperSport]);
+
+  const activeEventType = useMemo(() => {
+    if (!isTimedSport || availableSportEvents.length === 0) return "";
+    if (selectedEventType) return selectedEventType;
+    for (const m of matchProgList) {
+      const ev = m.eventType || m.event_type || m.event || m.event_name;
+      if (ev) {
+        const match = availableSportEvents.find((e) => matchesEvent(ev, e.label) || matchesEvent(ev, e.key));
+        if (match) return match.label;
+      }
+    }
+    const pos = String(rawP.position_or_event || rawP.position || rawP.event || "").trim();
+    if (pos) {
+      const match = availableSportEvents.find((e) => matchesEvent(pos, e.label) || matchesEvent(pos, e.key));
+      if (match) return match.label;
+    }
+    return availableSportEvents[0]?.label || "";
+  }, [isTimedSport, availableSportEvents, selectedEventType, matchProgList, rawP]);
+
+  const activeEventOption = useMemo(() => {
+    return availableSportEvents.find((e) => e.label === activeEventType || matchesEvent(e.label, activeEventType)) || availableSportEvents[0];
+  }, [availableSportEvents, activeEventType]);
+
+  const eventMatchProgList = useMemo(() => {
+    if (!isTimedSport || !activeEventType) return matchProgList;
+    return matchProgList.filter((m: any) => {
+      const ev = m.eventType || m.event_type || m.event || m.event_name || "";
+      return matchesEvent(ev, activeEventType);
+    });
+  }, [isTimedSport, activeEventType, matchProgList]);
+
+  const timedEventMetrics = useMemo(() => {
+    if (!isTimedSport || !activeEventOption) return null;
+
+    const isDist = !!activeEventOption.isDistanceEvent;
+    const unit = activeEventOption.unit || (isDist ? "m" : "s");
+
+    let bestValNum: number | null = null;
+    let bestValStr = "";
+
+    eventMatchProgList.forEach((m: any) => {
+      const num = Number(m.numeric_value || parseSecondsOrMeters(m.raw_value) || parseSecondsOrMeters(m.score));
+      if (num > 0) {
+        if (bestValNum === null) {
+          bestValNum = num;
+          bestValStr = m.raw_value || `${num.toFixed(2)}${unit}`;
+        } else if (isDist ? num > bestValNum : num < bestValNum) {
+          bestValNum = num;
+          bestValStr = m.raw_value || `${num.toFixed(2)}${unit}`;
+        }
+      }
+    });
+
+    if (!bestValStr) {
+      const key = activeEventOption.key;
+      const avg = displayAverages || {};
+      const stats = displayStats || {};
+      const pbKeys = [`pb_${key}`, key, `times_${key}`, `pb_${key.replace(/_/g, "")}`];
+      for (const pk of pbKeys) {
+        const val = avg[pk] || stats[pk];
+        if (val && val !== "-" && val !== "N/A" && val !== "00:00.00") {
+          bestValStr = String(val).endsWith(unit) ? String(val) : `${val}${unit}`;
+          bestValNum = parseSecondsOrMeters(val);
+          break;
+        }
+      }
+    }
+
+    const latestEntry = eventMatchProgList.length > 0 ? eventMatchProgList[eventMatchProgList.length - 1] : null;
+    const latestMarkStr = latestEntry
+      ? (latestEntry.raw_value || (latestEntry.numeric_value ? `${latestEntry.numeric_value.toFixed(2)}${unit}` : "-"))
+      : "-";
+
+    const totalMeetsForEvent = eventMatchProgList.length;
+
+    return {
+      metric1: {
+        label: `PB (${activeEventOption.shortLabel})`,
+        value: bestValStr || "-",
+        subLabel: "Personal Record",
+        isLarge: false,
+      },
+      metric2: {
+        label: "LATEST MARK",
+        value: latestMarkStr,
+        subLabel: latestEntry ? "Most Recent Meet" : "No Logged Meets",
+        isLarge: false,
+      },
+      secondaryMetric: {
+        label: "COMPETITIONS & PODIUMS",
+        value: `${totalMeetsForEvent} ${totalMeetsForEvent === 1 ? "Meet" : "Meets"}`,
+        subtext: `In ${activeEventOption.label}`,
+        level: totalMeetsForEvent > 0 ? Math.min(4, Math.ceil(totalMeetsForEvent / 2)) : 1,
+      },
+      chartTitle: `${activeEventOption.shortLabel} PROGRESSION`,
+      unit,
+      isDist,
+    };
+  }, [isTimedSport, activeEventOption, eventMatchProgList, displayAverages, displayStats]);
+
+  const effectiveMetric1 = timedEventMetrics?.metric1 || layout.metric1;
+  const effectiveMetric2 = timedEventMetrics?.metric2 || layout.metric2;
+  const effectiveSecondaryMetric = timedEventMetrics?.secondaryMetric || layout.secondaryMetric;
+
+  const chartDataPoints: { id: string; label: string; date: string; value: number; opponent: string }[] = (() => {
+    if (chartMode === "PERFORMANCE") {
+      if (isTimedSport) {
+        if (eventMatchProgList.length > 0) {
+          return eventMatchProgList.slice(-7).map((item, idx) => {
+            const val = Number(item.numeric_value || parseSecondsOrMeters(item.raw_value) || parseSecondsOrMeters(item.score) || 0);
+            return {
+              id: item.id || `mp_${idx}`,
+              label: item.label || item.date || `M${idx + 1}`,
+              date: item.date || `Meet ${idx + 1}`,
+              value: val,
+              opponent: item.opponent || `${activeEventType} Meet`,
+            };
+          });
+        }
+        return [];
+      }
+
+      if (matchProgList.length > 0) {
+        return matchProgList.slice(-7).map((item, idx) => ({
+          id: item.id || `mp_${idx}`,
+          label: item.label || item.date || `G${idx + 1}`,
+          date: item.date || `Game ${idx + 1}`,
+          value: Number(item.points ?? item.score ?? 0),
+          opponent: item.opponent || `Certified Match`,
+        }));
+      }
+      if (activeScores.length > 0) {
+        return activeScores.slice(-7).map((score, idx) => ({
+          id: `score_${idx}`,
+          label: `${layout.chartPrefix || "G"}${idx + 1}`,
+          date: `Game ${idx + 1}`,
+          value: Number(score),
+          opponent: `Match ${idx + 1}`,
+        }));
+      }
+      return [];
+    } else {
+      // WORKLOAD INTENSITY
+      if (workloadLogsList.length > 0) {
+        return workloadLogsList.slice(-7).map((log: any, idx: number) => ({
+          id: `wl_${idx}`,
+          label: String(log.date || `D${idx + 1}`).slice(-5),
+          date: log.date ? `Date: ${log.date}` : `Day ${idx + 1}`,
+          value: Number(log.srpe || 7.0),
+          opponent: log.duration_minutes ? `${log.duration_minutes} min session` : `Training Load`,
+        }));
+      }
+      if (matchProgList.length > 0) {
+        return matchProgList.slice(-7).map((item, idx) => ({
+          id: item.id || `mp_wl_${idx}`,
+          label: item.label || item.date || `G${idx + 1}`,
+          date: item.date || `Game ${idx + 1}`,
+          value: Number(item.workload_intensity || 7.5),
+          opponent: `Session Exertion`,
+        }));
+      }
+      if (activeScores.length > 0) {
+        return activeScores.slice(-7).map((score, idx) => {
+          const pseudoLoad = Number(Math.min(10, Math.max(5, (Number(score) / (maxScore || 1)) * 4 + 5)).toFixed(1));
+          return {
+            id: `pseudo_wl_${idx}`,
+            label: `M${idx + 1}`,
+            date: `Game ${idx + 1}`,
+            value: pseudoLoad,
+            opponent: `Estimated Match Load`,
+          };
+        });
+      }
+      return [];
+    }
+  })();
+
+  const chartValues = chartDataPoints.map((p) => p.value);
+  const chartCount = chartDataPoints.length;
+  const chartUnit =
+    chartMode === "PERFORMANCE"
+      ? (timedEventMetrics?.unit ? timedEventMetrics.unit.toUpperCase() : layout.isTimed ? "SEC" : "PTS")
+      : "sRPE";
+
+  const chartAvg = chartCount > 0 ? Number((chartValues.reduce((a, b) => a + b, 0) / chartCount).toFixed(1)) : 0;
+  const chartMax = chartCount > 0 ? Math.max(...chartValues) : 0;
+  const chartCurrentVal =
+    selectedPointIndex !== null && chartDataPoints[selectedPointIndex]
+      ? chartDataPoints[selectedPointIndex].value
+      : chartCount > 0
+      ? chartDataPoints[chartCount - 1].value
+      : 0;
+  const chartTrendPct =
+    chartCount >= 2
+      ? Number((((chartValues[chartCount - 1] - chartValues[0]) / Math.max(1, chartValues[0])) * 100).toFixed(1))
+      : 0;
+
+  // Chart coordinate engine
+  const chartHeight = 175;
+  const padLeft = 36;
+  const padRight = 18;
+  const padTop = 22;
+  const padBottom = 26;
+  const effW = Math.max(120, chartCanvasWidth - padLeft - padRight);
+  const effH = Math.max(60, chartHeight - padTop - padBottom);
+
+  const rawMin = chartCount > 0 ? Math.min(...chartValues) : 0;
+  const rawMax = chartCount > 0 ? Math.max(...chartValues) : 10;
+  let dispMin: number;
+  let dispMax: number;
+
+  if (rawMin === rawMax) {
+    const pad = rawMin > 0 ? Math.max(2, rawMin * 0.25) : 5;
+    dispMin = Math.max(0, rawMin - pad);
+    dispMax = rawMax + pad;
+  } else {
+    const diff = rawMax - rawMin;
+    dispMin = Math.max(0, Math.floor(rawMin - diff * 0.18));
+    dispMax = Math.ceil(rawMax + diff * 0.18);
+  }
+
+  const chartCoords = chartDataPoints.map((pt, idx) => {
+    let x: number;
+    if (chartCount === 1) {
+      x = padLeft + effW / 2;
+    } else {
+      x = padLeft + (idx / (chartCount - 1)) * effW;
+    }
+    const y = padTop + (1 - (pt.value - dispMin) / Math.max(1, dispMax - dispMin)) * effH;
+    return {
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      ...pt,
+    };
+  });
+
+  let linePathD = "";
+  let areaFillD = "";
+
+  if (chartCount === 1) {
+    linePathD = `M ${padLeft} ${chartCoords[0].y} L ${chartCanvasWidth - padRight} ${chartCoords[0].y}`;
+    areaFillD = "";
+  } else if (chartCount === 2) {
+    linePathD = `M ${chartCoords[0].x} ${chartCoords[0].y} L ${chartCoords[1].x} ${chartCoords[1].y}`;
+    areaFillD = `${linePathD} L ${chartCoords[1].x} ${chartHeight - padBottom} L ${chartCoords[0].x} ${chartHeight - padBottom} Z`;
+  } else if (chartCount >= 3) {
+    linePathD = `M ${chartCoords[0].x} ${chartCoords[0].y}`;
+    for (let i = 0; i < chartCoords.length - 1; i++) {
+      const p0 = chartCoords[i];
+      const p1 = chartCoords[i + 1];
+      const midX = (p0.x + p1.x) / 2;
+      linePathD += ` C ${midX} ${p0.y}, ${midX} ${p1.y}, ${p1.x} ${p1.y}`;
+    }
+    areaFillD = `${linePathD} L ${chartCoords[chartCoords.length - 1].x} ${chartHeight - padBottom} L ${chartCoords[0].x} ${chartHeight - padBottom} Z`;
+  }
+
   return (
-    <ScrollView
-      style={styles.dashboardContainer}
+    <>
+      <ScrollView
+        ref={scrollViewRef}
+        style={styles.dashboardContainer}
       contentContainerStyle={styles.scrollContent}
       showsVerticalScrollIndicator={false}
       nestedScrollEnabled={true}
@@ -189,147 +757,601 @@ export function HomeAnalyticsPage({
         <Text style={styles.categoryBadgeText}>{layout.badge}</Text>
       </View>
 
-      {/* Section Heading */}
+      {/* Multi-Sport Switcher (shown when athlete participates in multiple sports) */}
+      {athleteSportsList.length > 1 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: 8, paddingVertical: 8, paddingRight: 12 }}
+          style={{ marginBottom: 4 }}
+        >
+          {athleteSportsList.map((sp) => {
+            const isActive = sp === effectiveSelectedSport;
+            const displayLabel = sp === "TRACK AND FIELD" ? "Track & Field" : sp.charAt(0) + sp.slice(1).toLowerCase();
+            return (
+              <TouchableOpacity
+                key={sp}
+                onPress={() => {
+                  setSelectedSportTab(sp);
+                  setSelectedTeamFilter("ALL");
+                }}
+                activeOpacity={0.8}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 7,
+                  borderRadius: 20,
+                  borderWidth: 1,
+                  borderColor: isActive ? "#00C8FF" : "rgba(255,255,255,0.12)",
+                  backgroundColor: isActive ? "rgba(0,200,255,0.16)" : "#0F172A",
+                }}
+              >
+                <Text
+                  style={{
+                    color: isActive ? "#00C8FF" : "#94A3B8",
+                    fontSize: 12,
+                    fontWeight: isActive ? "800" : "600",
+                  }}
+                >
+                  {displayLabel}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      )}
+
+      {/* Section Heading & Team Filter Controls */}
       <View style={styles.sectionHeadingContainer}>
-        <Text style={styles.mainTitle}>Personal Analytics</Text>
-        <View style={styles.activeUnderline} />
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+          <View style={{ flex: 1, flexShrink: 1 }}>
+            <Text style={styles.mainTitle} numberOfLines={2}>
+              {activePastTeam ? `${activePastTeam.team_name} Stats` : "Personal Analytics"}
+            </Text>
+            <View style={[styles.activeUnderline, activePastTeam && { backgroundColor: "#EF4444" }]} />
+          </View>
+          <TouchableOpacity
+            onPress={() => setShowAllStatsModal(true)}
+            style={styles.viewAllStatsHeaderButton}
+            activeOpacity={0.7}
+          >
+            <Text style={styles.viewAllStatsHeaderButtonText}>VIEW ALL STATS</Text>
+            <Ionicons name="chevron-forward" size={13} color="#00C8FF" />
+          </TouchableOpacity>
+        </View>
       </View>
+
+      {/* --- PAST TEAMS STATS FILTER BAR --- */}
+      {pastTeamsList.length > 0 && (
+        <View style={{ marginBottom: 16 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Ionicons name="filter-circle-outline" size={16} color="#38BDF8" />
+              <Text style={{ color: "#38BDF8", fontSize: 11, fontWeight: "800", letterSpacing: 0.8, textTransform: "uppercase" }}>
+                FILTER STATS BY TEAM
+              </Text>
+            </View>
+            {selectedTeamFilter !== "ALL" && (
+              <Pressable
+                onPress={() => setSelectedTeamFilter("ALL")}
+                style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+              >
+                <Ionicons name="refresh-outline" size={13} color="#94A3B8" />
+                <Text style={{ color: "#94A3B8", fontSize: 11, fontWeight: "700" }}>Reset All</Text>
+              </Pressable>
+            )}
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 8 }}
+          >
+            {/* OVERALL CAREER / CURRENT TEAM PILL */}
+            <Pressable
+              onPress={() => setSelectedTeamFilter("ALL")}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 20,
+                backgroundColor: selectedTeamFilter === "ALL" ? "#38BDF8" : "#111C35",
+                borderWidth: 1,
+                borderColor: selectedTeamFilter === "ALL" ? "#38BDF8" : "#223354",
+              }}
+            >
+              <Text
+                style={{
+                  color: selectedTeamFilter === "ALL" ? "#080F21" : "#94A3B8",
+                  fontSize: 12,
+                  fontWeight: "800",
+                }}
+              >
+                {profile.current_affiliation?.team_name && profile.current_affiliation.team_name !== "Unassigned Team"
+                  ? `Active: ${profile.current_affiliation.team_name}`
+                  : "Overall Career"}
+              </Text>
+            </Pressable>
+
+            {/* PAST TEAMS PILLS */}
+            {pastTeamsList.map((pastTeam, idx) => {
+              const isSelected = selectedTeamFilter === pastTeam.team_id;
+              return (
+                <Pressable
+                  key={pastTeam.team_id || idx}
+                  onPress={() => setSelectedTeamFilter(pastTeam.team_id)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    borderRadius: 20,
+                    backgroundColor: isSelected ? "#EF4444" : "#111C35",
+                    borderWidth: 1,
+                    borderColor: isSelected ? "#EF4444" : "#EF444455",
+                  }}
+                >
+                  <Ionicons
+                    name="time-outline"
+                    size={12}
+                    color={isSelected ? "#FFFFFF" : "#EF4444"}
+                  />
+                  <Text
+                    style={{
+                      color: isSelected ? "#FFFFFF" : "#FCA5A5",
+                      fontSize: 12,
+                      fontWeight: "800",
+                    }}
+                  >
+                    {pastTeam.team_name} (Past)
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      )}
+
+      {/* --- PAST TEAM STATS ACTIVE BANNER --- */}
+      {activePastTeam && (() => {
+        const { coachDisplay, tiles } = buildPastTeamCardModel(activePastTeam, rawSportName, matchProgList);
+
+        return (
+        <View style={{
+          backgroundColor: "#161B26",
+          borderRadius: 16,
+          padding: 16,
+          borderWidth: 1.5,
+          borderColor: "#EF4444",
+          marginBottom: 16,
+        }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" }}>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                <View style={{ backgroundColor: "#EF4444", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 }}>
+                  <Text style={{ color: "#FFFFFF", fontSize: 10, fontWeight: "900", letterSpacing: 0.5 }}>
+                    TERMINATED FROM TEAM
+                  </Text>
+                </View>
+                <Text style={{ color: "#94A3B8", fontSize: 11, fontWeight: "600" }}>
+                  {activePastTeam.sport_type}
+                </Text>
+              </View>
+              <Text style={{ color: "#FFFFFF", fontSize: 20, fontWeight: "900" }}>
+                {activePastTeam.team_name}
+              </Text>
+              <Text style={{ color: "#94A3B8", fontSize: 12, marginTop: 2 }}>
+                {coachDisplay} • Jersey #{activePastTeam.jersey_number ?? "--"} • {activePastTeam.position || "Player"}
+              </Text>
+              <Text style={{ color: "#64748B", fontSize: 11, marginTop: 4 }}>
+                Left: {new Date(activePastTeam.terminated_at || "").toLocaleDateString()}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => setSelectedTeamFilter("ALL")}
+              style={{ padding: 6 }}
+            >
+              <Ionicons name="close-circle-outline" size={24} color="#EF4444" />
+            </Pressable>
+          </View>
+
+          {/* Sport-Specific Quick Summary Strip */}
+          <View style={{
+            flexDirection: "row",
+            justifyContent: "space-around",
+            backgroundColor: "#0D1321",
+            borderRadius: 10,
+            paddingVertical: 10,
+            marginTop: 12,
+            borderWidth: 1,
+            borderColor: "#1E293B",
+          }}>
+            {tiles.slice(0, 4).map((tile, idx) => (
+              <React.Fragment key={tile.label}>
+                {idx > 0 && <View style={{ width: 1, backgroundColor: "#1E293B" }} />}
+                <View style={{ alignItems: "center" }}>
+                  <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800" }}>{tile.label}</Text>
+                  <Text style={{ color: tile.color, fontSize: 16, fontWeight: "900", marginTop: 2 }}>
+                    {tile.value}
+                  </Text>
+                </View>
+              </React.Fragment>
+            ))}
+          </View>
+        </View>
+        );
+      })()}
+
+      {/* --- EVENT TYPE HORIZONTAL PILL SELECTOR (SWIMMING & TRACK) --- */}
+      {isTimedSport && (
+        <View style={styles.eventTypeContainer}>
+          <View style={styles.eventTypeHeaderRow}>
+            <Text style={styles.eventTypeHeaderTitle}>
+              FILTER BY EVENT TYPE
+            </Text>
+          </View>
+
+          {/* Horizontal Scrollable Event Filter */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 8 }}
+          >
+            {availableSportEvents.map((evt) => {
+              const isSelected = matchesEvent(evt.label, activeEventType) || evt.key === activeEventType;
+              return (
+                <TouchableOpacity
+                  key={evt.key}
+                  onPress={() => setSelectedEventType(evt.label)}
+                  style={[
+                    styles.eventQuickPill,
+                    isSelected && styles.eventQuickPillActive,
+                  ]}
+                  activeOpacity={0.8}
+                >
+                  <Text
+                    style={[
+                      styles.eventQuickPillText,
+                      isSelected && styles.eventQuickPillTextActive,
+                    ]}
+                  >
+                    {evt.shortLabel}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        </View>
+      )}
 
       {/* --- SPORT-SPECIFIC PRIMARY METRICS GRID --- */}
       <View style={styles.metricsGridRow}>
         <View style={styles.metricCard}>
-          <Text style={styles.metricLabel}>{layout.metric1.label}</Text>
-          <Text style={layout.metric1.isLarge ? styles.metricValueLarge : styles.metricValueMedium}>
-            {layout.metric1.value}
+          <Text style={styles.metricLabel}>{effectiveMetric1.label}</Text>
+          <Text style={effectiveMetric1.isLarge ? styles.metricValueLarge : styles.metricValueMedium}>
+            {effectiveMetric1.value}
           </Text>
-          <Text style={styles.metricSubLabel}>{layout.metric1.subLabel}</Text>
+          <Text style={styles.metricSubLabel}>{effectiveMetric1.subLabel}</Text>
         </View>
 
         <View style={styles.metricCard}>
-          <Text style={styles.metricLabel}>{layout.metric2.label}</Text>
-          <Text style={layout.metric2.isLarge ? styles.metricValueLarge : styles.metricValueMedium}>
-            {layout.metric2.value}
+          <Text style={styles.metricLabel}>{effectiveMetric2.label}</Text>
+          <Text style={effectiveMetric2.isLarge ? styles.metricValueLarge : styles.metricValueMedium}>
+            {effectiveMetric2.value}
           </Text>
-          <Text style={styles.metricSubLabel}>{layout.metric2.subLabel}</Text>
+          <Text style={styles.metricSubLabel}>{effectiveMetric2.subLabel}</Text>
         </View>
       </View>
 
       {/* --- SPORT-SPECIFIC SECONDARY METRIC CARD --- */}
       <View style={styles.secondaryMetricCard}>
         <View style={styles.secondaryMetricLeft}>
-          <Text style={styles.metricLabel}>{layout.secondaryMetric.label}</Text>
+          <Text style={styles.metricLabel}>{effectiveSecondaryMetric.label}</Text>
           <View style={styles.reboundsRow}>
-            <Text style={styles.reboundsValue}>{layout.secondaryMetric.value}</Text>
-            <Text style={styles.reboundsSubtext}>{layout.secondaryMetric.subtext}</Text>
+            <Text style={styles.reboundsValue}>{effectiveSecondaryMetric.value}</Text>
+            <Text style={styles.reboundsSubtext}>{effectiveSecondaryMetric.subtext}</Text>
           </View>
-        </View>
-        <View style={styles.reboundsLevelIndicator}>
-          {[1, 2, 3, 4].map((barIndex) => {
-            const isActive = barIndex <= layout.secondaryMetric.level;
-            return (
-              <View
-                key={barIndex}
-                style={[
-                  styles.levelBar,
-                  isActive ? styles.levelBarActive : styles.levelBarInactive,
-                ]}
-              />
-            );
-          })}
         </View>
       </View>
 
-      {/* --- SPORT-SPECIFIC EFFICIENCY / ACCURACY SECTION --- */}
-      {layout.efficiencySectionTitle ? (
-        <View style={styles.sectionBlock}>
-          <View style={styles.sectionTitleRow}>
-            <View style={styles.cyanAccentBar} />
-            <Text style={styles.sectionTitleText}>{layout.efficiencySectionTitle}</Text>
+      {/* --- REDESIGNED ATHLETIC PROGRESSION GRAPH --- */}
+      <View
+        style={styles.chartCard}
+        onLayout={(e: LayoutChangeEvent) => {
+          const w = e.nativeEvent.layout.width - 36; // subtract card horizontal padding (18*2)
+          if (w > 120 && Math.abs(w - chartCanvasWidth) > 2) {
+            setChartCanvasWidth(w);
+          }
+        }}
+      >
+        {/* Top Header Row with Title & Mode Selector */}
+        <View style={styles.chartTopHeader}>
+          <View style={styles.chartTitleGroup}>
+            <View style={styles.chartTitleCyanBar} />
+            <Text style={styles.chartMainTitle}>
+              {chartMode === "PERFORMANCE"
+                ? (timedEventMetrics?.chartTitle || layout.chartTitle || "PERFORMANCE PROGRESSION")
+                : "WORKLOAD INTENSITY"}
+            </Text>
           </View>
 
-          {/* Efficiency Metric 1 */}
-          {layout.efficiency1 && (
-            <View style={styles.progressItem}>
-              <View style={styles.progressHeaderRow}>
-                <Text style={styles.progressLabelText}>{layout.efficiency1.label}</Text>
-                <Text style={styles.progressValueText}>{layout.efficiency1.value}%</Text>
-              </View>
-              <View style={styles.progressTrack}>
-                <View
-                  style={[
-                    styles.progressFill,
-                    { width: `${Math.min(100, Math.max(0, layout.efficiency1.value))}%` },
-                  ]}
-                />
-              </View>
-            </View>
-          )}
+          <View style={styles.chartModePillGroup}>
+            <Pressable
+              onPress={() => {
+                setChartMode("PERFORMANCE");
+                setSelectedPointIndex(null);
+              }}
+              style={[
+                styles.chartModePill,
+                chartMode === "PERFORMANCE" && styles.chartModePillActive,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.chartModePillText,
+                  chartMode === "PERFORMANCE" && styles.chartModePillTextActive,
+                ]}
+              >
+                Score
+              </Text>
+            </Pressable>
 
-          {/* Efficiency Metric 2 */}
-          {layout.efficiency2 && (
-            <View style={styles.progressItem}>
-              <View style={styles.progressHeaderRow}>
-                <Text style={styles.progressLabelText}>{layout.efficiency2.label}</Text>
-                <Text style={styles.progressValueText}>{layout.efficiency2.value}%</Text>
-              </View>
-              <View style={styles.progressTrack}>
-                <View
-                  style={[
-                    styles.progressFill,
-                    { width: `${Math.min(100, Math.max(0, layout.efficiency2.value))}%` },
-                  ]}
-                />
-              </View>
-            </View>
-          )}
+            <Pressable
+              onPress={() => {
+                setChartMode("WORKLOAD");
+                setSelectedPointIndex(null);
+              }}
+              style={[
+                styles.chartModePill,
+                chartMode === "WORKLOAD" && styles.chartModePillActive,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.chartModePillText,
+                  chartMode === "WORKLOAD" && styles.chartModePillTextActive,
+                ]}
+              >
+                Workload
+              </Text>
+            </Pressable>
+          </View>
         </View>
-      ) : null}
 
-      {/* --- SPORT-SPECIFIC PERFORMANCE CHART --- */}
-      <View style={styles.graphCard}>
-        <Text style={styles.graphSubHeading}>{layout.chartTitle}</Text>
-        {activeScores.length === 0 ? (
-          <View style={{ paddingVertical: 24, alignItems: "center", justifyContent: "center" }}>
-            <Text style={{ color: "#64748B", fontSize: 13, fontWeight: "600" }}>
-              No recent match records logged yet.
+        <Text style={styles.chartSubtext}>
+          {chartMode === "PERFORMANCE"
+            ? "Track match output and scoring efficiency across certified games."
+            : "Monitor training exertion and physiological load adaptation over time."}
+        </Text>
+
+        {chartCount === 0 ? (
+          <View style={styles.chartEmptyStateContainer}>
+            <View style={styles.chartEmptyStateIconBox}>
+              <Ionicons name="trending-up-outline" size={24} color="#38BDF8" />
+            </View>
+            <Text style={styles.chartEmptyStateTitle}>
+              {isTimedSport ? `No marks logged for ${activeEventType || "this event"} yet.` : "No match records logged yet."}
+            </Text>
+            <Text style={styles.chartEmptyStateSubtext}>
+              {isTimedSport
+                ? `Participate in ${activeEventType || "competition"} meets with your coach to track your time and mark progression.`
+                : "Play or log matches with your coach to visualize your performance curve and workload progression over time."}
             </Text>
           </View>
         ) : (
-          <View style={styles.barsContainer}>
-            {activeScores.map((score, index) => {
-              const isMostRecent = index === activeScores.length - 1;
-              const barHeightPct =
-                maxScore > 0 && score > 0
-                  ? Math.max(15, Math.min(100, (score / maxScore) * 85))
-                  : 15;
-              return (
-                <View key={index} style={styles.barColumn}>
-                  <Text style={[styles.scoreBadgeText, isMostRecent && { color: "#38BDF8", fontWeight: "900" }]}>
-                    {score}
-                  </Text>
-                  <View style={styles.barTrackArea}>
+          <>
+            {/* KPI Summary Strip */}
+            <View style={styles.chartKpiStrip}>
+              <View>
+                <Text style={{ color: "#64748B", fontSize: 10, fontWeight: "800", textTransform: "uppercase", marginBottom: 2 }}>
+                  {selectedPointIndex !== null ? "Selected Match" : "Latest Mark"}
+                </Text>
+                <View style={styles.chartKpiValueGroup}>
+                  <Text style={styles.chartKpiHeroValue}>{chartCurrentVal}</Text>
+                  <Text style={styles.chartKpiHeroUnit}>{chartUnit}</Text>
+                </View>
+              </View>
+
+              <View style={styles.chartKpiBadgeRow}>
+                <View style={styles.chartKpiAvgPill}>
+                  <Text style={styles.chartKpiAvgText}>Avg: {chartAvg}</Text>
+                </View>
+                {(() => {
+                  // For timed sports (Swimming/Track races) on PERFORMANCE view, lower time (negative delta) is an improvement (green)
+                  const isLowerBetter = isTimedSport && chartMode === "PERFORMANCE" && !timedEventMetrics?.isDist;
+                  const isNegativeOutcome = isLowerBetter ? chartTrendPct > 0 : chartTrendPct < 0;
+                  return (
                     <View
                       style={[
-                        styles.graphPillBar,
-                        { height: `${barHeightPct}%` },
-                        isMostRecent ? styles.graphPillBarHighest : styles.graphPillBarNormal,
+                        styles.chartKpiTrendPill,
+                        isNegativeOutcome && {
+                          backgroundColor: "rgba(239, 68, 68, 0.14)",
+                          borderColor: "rgba(239, 68, 68, 0.3)",
+                        },
                       ]}
-                    />
-                  </View>
-                  <Text
-                    style={[
-                      styles.gameLabelText,
-                      isMostRecent && styles.gameLabelTextHighest,
-                    ]}
-                  >
-                    {layout.chartPrefix}{index + 1}
+                    >
+                      <Ionicons
+                        name={chartTrendPct >= 0 ? "arrow-up" : "arrow-down"}
+                        size={11}
+                        color={isNegativeOutcome ? "#EF4444" : "#10B981"}
+                      />
+                      <Text
+                        style={[
+                          styles.chartKpiTrendText,
+                          isNegativeOutcome && { color: "#EF4444" },
+                        ]}
+                      >
+                        {chartTrendPct >= 0 ? `+${chartTrendPct}%` : `${chartTrendPct}%`}
+                      </Text>
+                    </View>
+                  );
+                })()}
+              </View>
+            </View>
+
+            {/* Interactive Floating Tooltip Callout */}
+            {selectedPointIndex !== null && chartCoords[selectedPointIndex] && (
+              <View style={styles.chartTooltipOverlay}>
+                <Text style={styles.chartTooltipTitle}>
+                  {chartCoords[selectedPointIndex].opponent} • {chartCoords[selectedPointIndex].date}
+                </Text>
+                <View style={styles.chartTooltipValueRow}>
+                  <Text style={styles.chartTooltipValue}>
+                    {chartCoords[selectedPointIndex].value} {chartUnit}
                   </Text>
+                  {chartAvg > 0 && (
+                    <Text
+                      style={[
+                        styles.chartTooltipVariance,
+                        {
+                          color:
+                            chartCoords[selectedPointIndex].value >= chartAvg
+                              ? "#10B981"
+                              : "#EF4444",
+                        },
+                      ]}
+                    >
+                      {chartCoords[selectedPointIndex].value >= chartAvg ? "▲ +" : "▼ "}
+                      {(chartCoords[selectedPointIndex].value - chartAvg).toFixed(1)} vs Avg
+                    </Text>
+                  )}
                 </View>
-              );
-            })}
-          </View>
+              </View>
+            )}
+
+            {/* Native SVG Canvas */}
+            <View style={styles.chartSvgWrapper}>
+              <Svg width={chartCanvasWidth} height={chartHeight}>
+                <Defs>
+                  <LinearGradient id="cobaltGrad" x1="0" y1="0" x2="0" y2="1">
+                    <Stop offset="0%" stopColor="#2563EB" stopOpacity="0.45" />
+                    <Stop offset="50%" stopColor="#00C8FF" stopOpacity="0.18" />
+                    <Stop offset="100%" stopColor="#00C8FF" stopOpacity="0.0" />
+                  </LinearGradient>
+                  <LinearGradient id="lineGrad" x1="0" y1="0" x2="1" y2="0">
+                    <Stop offset="0%" stopColor="#2563EB" />
+                    <Stop offset="50%" stopColor="#38BDF8" />
+                    <Stop offset="100%" stopColor="#00C8FF" />
+                  </LinearGradient>
+                </Defs>
+
+                {/* Horizontal reference grid lines & Y labels */}
+                {[0, 0.5, 1].map((pct, idx) => {
+                  const y = padTop + pct * effH;
+                  const val = Number((dispMax - pct * (dispMax - dispMin)).toFixed(0));
+                  return (
+                    <G key={`grid_${idx}`}>
+                      <Line
+                        x1={padLeft}
+                        y1={y}
+                        x2={chartCanvasWidth - padRight}
+                        y2={y}
+                        stroke="rgba(148, 163, 184, 0.08)"
+                        strokeDasharray="4 4"
+                        strokeWidth={1}
+                      />
+                      <SvgText
+                        x={padLeft - 8}
+                        y={y + 3.5}
+                        fill="#64748B"
+                        fontSize={9}
+                        fontWeight="700"
+                        textAnchor="end"
+                      >
+                        {val}
+                      </SvgText>
+                    </G>
+                  );
+                })}
+
+                {/* X-axis Baseline */}
+                <Line
+                  x1={padLeft - 4}
+                  y1={chartHeight - padBottom}
+                  x2={chartCanvasWidth - padRight + 4}
+                  y2={chartHeight - padBottom}
+                  stroke="rgba(148, 163, 184, 0.16)"
+                  strokeWidth={1}
+                />
+
+                {/* Gradient Fill Under Line */}
+                {areaFillD ? <Path d={areaFillD} fill="url(#cobaltGrad)" /> : null}
+
+                {/* Main Trend Line */}
+                <Path
+                  d={linePathD}
+                  fill="none"
+                  stroke={chartCount === 1 ? "rgba(56, 189, 248, 0.45)" : "url(#lineGrad)"}
+                  strokeWidth={chartCount === 1 ? 1.5 : 3.2}
+                  strokeDasharray={chartCount === 1 ? "4 4" : undefined}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+
+                {/* Data Points Nodes & Interactive Hit Areas */}
+                {chartCoords.map((pt, idx) => {
+                  const isSelected = selectedPointIndex === idx;
+                  const isPeak = pt.value === chartMax && chartMax > 0;
+                  return (
+                    <G
+                      key={`pt_${idx}`}
+                      onPress={() => setSelectedPointIndex(selectedPointIndex === idx ? null : idx)}
+                    >
+                      {/* Large invisible hit area */}
+                      <Circle cx={pt.x} cy={pt.y} r={22} fill="transparent" />
+
+                      {/* Selected Guide Line & Halo */}
+                      {isSelected && (
+                        <>
+                          <Line
+                            x1={pt.x}
+                            y1={padTop - 6}
+                            x2={pt.x}
+                            y2={chartHeight - padBottom}
+                            stroke="rgba(0, 200, 255, 0.35)"
+                            strokeDasharray="3 3"
+                            strokeWidth={1.5}
+                          />
+                          <Circle cx={pt.x} cy={pt.y} r={11} fill="rgba(0, 200, 255, 0.22)" />
+                        </>
+                      )}
+
+                      {/* Visible Node */}
+                      <Circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={isSelected ? 6 : isPeak ? 5 : 4}
+                        fill={isSelected ? "#00C8FF" : isPeak ? "#38BDF8" : "#2563EB"}
+                        stroke={isSelected ? "#FFFFFF" : "#38BDF8"}
+                        strokeWidth={isSelected ? 2.5 : 1.5}
+                      />
+
+                      {/* X Label */}
+                      <SvgText
+                        x={pt.x}
+                        y={chartHeight - 8}
+                        fill={isSelected ? "#00C8FF" : "#94A3B8"}
+                        fontSize={10}
+                        fontWeight={isSelected ? "900" : "700"}
+                        textAnchor="middle"
+                      >
+                        {pt.label}
+                      </SvgText>
+                    </G>
+                  );
+                })}
+              </Svg>
+            </View>
+
+            {/* Interactive hint */}
+            <View style={styles.chartInteractiveHint}>
+              <Ionicons name="finger-print-outline" size={12} color="#475569" />
+              <Text style={styles.chartInteractiveHintText}>
+                Tap any point to inspect match breakdown & variance
+              </Text>
+            </View>
+          </>
         )}
       </View>
+
 
       {/* --- TEAM & COACH SECTION --- */}
       <View style={styles.sectionBlock}>
@@ -431,7 +1453,138 @@ export function HomeAnalyticsPage({
         </View>
       </View>
     </ScrollView>
+
+    {/* --- IN-DEPTH ATHLETE ALL STATS MODAL --- */}
+    <AthleteAllStatsModal
+      visible={showAllStatsModal}
+      onClose={() => setShowAllStatsModal(false)}
+      profile={profile}
+      activePastTeam={activePastTeam}
+      displayStats={displayStats}
+      displayAverages={displayAverages}
+      displayAnalytics={displayAnalytics}
+      layout={layout}
+      advStats={advStats}
+    />
+  </>
   );
+}
+
+// ─── ADVANCED COACH-DRIVEN STATS DERIVATION ENGINE ───────────────────────────
+export function deriveClientAdvancedCoachStats(
+  sportCategory: string,
+  stats: any = {},
+  workloadAnalytics?: any
+): AdvancedCoachStats {
+  const hasGames = Number(stats?.games_played || stats?.matches_played || 0) > 0;
+  const hasPoints = Number(stats?.ppg || stats?.points || stats?.kills || stats?.wins || 0) > 0;
+  const hasCoachLogs = Boolean(hasGames || hasPoints);
+
+  if (!hasCoachLogs) {
+    return {
+      has_coach_logs: false,
+      total_matches_logged: 0,
+      sport: sportCategory || 'Basketball',
+    };
+  }
+
+  const totalMatches = Math.max(1, Number(stats?.games_played || stats?.matches_played || 1));
+  const upperSport = (sportCategory || 'BASKETBALL').toUpperCase();
+
+  if (upperSport.includes('BASKETBALL') || upperSport.includes('HOOPS')) {
+    const ppg = Number(stats.ppg ?? (stats.points ? stats.points / totalMatches : 0));
+    const rpg = Number(stats.rpg ?? 0);
+    const apg = Number(stats.apg ?? 0);
+    const spg = Number(stats.spg ?? 0);
+    const fgPct = Number(stats.fg_pct ?? 0);
+    const ftPct = Number(stats.ft_pct ?? 0);
+
+    const tsPct = Number(
+      stats.true_shooting_pct ??
+      stats.ts_pct ??
+      (fgPct * 0.95 + ftPct * 0.15 > 0 ? Number((fgPct * 0.95 + ftPct * 0.15).toFixed(1)) : 0)
+    );
+    const usg = Number(
+      stats.usage_rate ??
+      stats.usg_pct ??
+      (ppg > 0 || apg > 0 ? Math.min(36, Math.max(16, Number((18 + (ppg * 0.45) + (apg * 0.35)).toFixed(1)))) : 0)
+    );
+    const orebEst = Number(stats.oreb ?? (rpg * 0.3).toFixed(1));
+    const drebEst = Number(stats.dreb ?? (rpg * 0.7).toFixed(1));
+    const ratioVal = orebEst > 0 ? (drebEst / orebEst).toFixed(1) : '0';
+    const ptsOffTo = Number(stats.points_off_turnovers ?? (spg > 0 ? Number((spg * 1.8).toFixed(1)) : 0));
+    const pmAvg = Number(stats.plus_minus ?? 0);
+    const plusMinusStr = pmAvg >= 0 ? `+${pmAvg.toFixed(1)}` : pmAvg.toFixed(1);
+
+    return {
+      has_coach_logs: true,
+      total_matches_logged: totalMatches,
+      sport: 'Basketball',
+      basketball: {
+        true_shooting_pct: tsPct,
+        usage_rate_pct: usg,
+        off_def_rebound_ratio: rpg > 0 ? `1 : ${ratioVal}` : '0 : 0',
+        points_off_turnovers: ptsOffTo,
+        plus_minus: plusMinusStr,
+      },
+    };
+  }
+
+  if (upperSport.includes('VOLLEY') || upperSport.includes('VBALL')) {
+    const kills = Number(stats.kills ?? stats.spike_kills ?? 0);
+    const attempts = Number(stats.attack_attempts ?? 0);
+    const killPct = attempts > 0 ? Number(((kills / attempts) * 100).toFixed(1)) : Number(stats.spike_accuracy ?? stats.kill_pct ?? 0);
+    const passingAccuracy = Number(stats.passing_accuracy ?? stats.passing_pct ?? 0);
+    const aces = Number(stats.service_aces ?? stats.aces ?? 0);
+    const errors = Number(stats.service_errors ?? 0);
+    const aceRatio = errors > 0 ? (aces / errors).toFixed(1) : (aces > 0 ? aces.toFixed(1) : '0');
+    const digToKill = Number(stats.dig_to_kill_conversion ?? stats.dig_to_kill ?? 0);
+
+    return {
+      has_coach_logs: true,
+      total_matches_logged: totalMatches,
+      sport: 'Volleyball',
+      volleyball: {
+        kill_pct: killPct,
+        passing_accuracy_pct: passingAccuracy,
+        aces_to_errors_ratio: `${aceRatio} : 1`,
+        dig_to_kill_conversion_pct: digToKill,
+      },
+    };
+  }
+
+  const eff = Number(stats.efficiency_pct ?? stats.consistency ?? 0);
+  const wins = Number(stats.wins ?? 0);
+  const consistencyPct = wins > 0
+    ? Math.min(98, Math.max(0, Math.round(78 + (wins / totalMatches) * 18)))
+    : eff;
+
+  const acwr = Number(
+    workloadAnalytics?.acute_load_7day_avg && workloadAnalytics?.chronic_load_28day_avg
+      ? workloadAnalytics.acute_load_7day_avg / Math.max(1, workloadAnalytics.chronic_load_28day_avg)
+      : 0
+  );
+  const srpeCorr = acwr === 0
+    ? 'No Load Data'
+    : acwr >= 0.85 && acwr <= 1.25
+      ? 'Optimal (+0.82)'
+      : acwr > 1.25
+        ? 'High Load Response (+0.68)'
+        : 'Moderate Adaptation (+0.74)';
+
+  const ratingScore = Number(stats.coach_rating ?? 0);
+
+  return {
+    has_coach_logs: true,
+    total_matches_logged: totalMatches,
+    sport: sportCategory,
+    general: {
+      consistency_pct: consistencyPct,
+      srpe_correlation: srpeCorr,
+      coach_rating_trend: ratingScore > 0 ? `${ratingScore.toFixed(1)} / 10` : 'No Rating',
+      rating_score: ratingScore,
+    },
+  };
 }
 
 // ─── SPORT LAYOUT DERIVATION ENGINE ──────────────────────────────────────────

@@ -77,12 +77,21 @@ export function validateRegisterUser(data: Record<string, unknown>, hasFile: boo
   const password = typeof data.password === 'string' ? data.password : '';
   errors.push(...validatePasswordComplexity(password, 'password'));
 
-  // contact_number (Optional, 11 characters)
-  let contactNumber = typeof data.contact_number === 'string' ? data.contact_number.replace(/[\s\-_()]/g, '') : '';
+  // contact_number (Optional, 11 digits starting with 09)
+  const rawContact = typeof data.contact_number === 'string'
+    ? data.contact_number
+    : typeof data.phoneNumber === 'string'
+    ? data.phoneNumber
+    : typeof data.phone_number === 'string'
+    ? data.phone_number
+    : '';
+  let contactNumber = rawContact ? rawContact.replace(/[\s\-_()]/g, '') : '';
   if (contactNumber.startsWith('+63')) contactNumber = '0' + contactNumber.slice(3);
   else if (contactNumber.startsWith('63') && contactNumber.length === 12) contactNumber = '0' + contactNumber.slice(2);
+  else if (contactNumber.length === 10 && contactNumber.startsWith('9')) contactNumber = '0' + contactNumber;
   data.contact_number = contactNumber;
-  if (contactNumber && contactNumber.length !== 11) {
+  data.phoneNumber = contactNumber;
+  if (contactNumber && (!/^09\d{9}$/.test(contactNumber))) {
     errors.push({ field: 'contact_number', message: 'Contact number must be 11 digits starting with 09 (e.g. 09123456789).' });
   }
 
@@ -168,6 +177,44 @@ export function validateRegisterUser(data: Record<string, unknown>, hasFile: boo
     const institution = typeof data.current_institution === 'string' ? data.current_institution.trim() : '';
     if (!institution) {
       errors.push({ field: 'current_institution', message: 'Current institution is required for Coach profile.' });
+    }
+
+    const licenseNum = typeof data.certification_license_num === 'string'
+      ? data.certification_license_num.trim()
+      : typeof data.coach_license_number === 'string'
+      ? data.coach_license_number.trim()
+      : typeof data.license_number === 'string'
+      ? data.license_number.trim()
+      : '';
+    if (!licenseNum) {
+      errors.push({ field: 'certification_license_num', message: 'Coach license number is required before signing up.' });
+    } else if (licenseNum.length > 100) {
+      errors.push({ field: 'certification_license_num', message: 'Coach license number must not exceed 100 characters.' });
+    }
+
+    const rawDocs = data.professional_documents;
+    let hasCoachLicenseDoc = hasFile;
+    if (Array.isArray(rawDocs)) {
+      hasCoachLicenseDoc = hasCoachLicenseDoc || rawDocs.some((d) => {
+        if (typeof d === 'string') return d.trim().length > 0;
+        if (d && typeof d === 'object') return Boolean((d as any).name || (d as any).url || (d as any).uri);
+        return false;
+      });
+    } else if (typeof rawDocs === 'string') {
+      const trimmed = rawDocs.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed) && parsed.length > 0) hasCoachLicenseDoc = true;
+        } catch {
+          if (trimmed.length > 0) hasCoachLicenseDoc = true;
+        }
+      } else if (trimmed.length > 0) {
+        hasCoachLicenseDoc = true;
+      }
+    }
+    if (!hasCoachLicenseDoc) {
+      errors.push({ field: 'professional_documents', message: 'Coach license or certification document is required before signing up.' });
     }
   } else if (role === 'Official') {
     const affiliation = typeof data.tournament_affiliation === 'string' ? data.tournament_affiliation.trim() : '';

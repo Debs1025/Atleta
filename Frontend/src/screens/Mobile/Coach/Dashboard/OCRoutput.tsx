@@ -6,22 +6,97 @@ import {
     ScrollView,
     TextInput,
     Modal,
+    Alert,
+    ActivityIndicator,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import styles from "./styles/OCRoutput";
+import { ScoresheetViewerModal } from "../Components/ScoresheetViewerModal";
 import {
     loadDynamicSportsSchemas,
     getSportStatSchema,
 } from "../MultiLogging/sportStatSchemas";
+import {
+    getEventsForSport,
+    SportEventOption,
+} from "../MultiLogging/sportEvents";
+import {
+    getSportsOfflineFirst,
+    getCachedSportsSync,
+} from "../../../../services/firebaseClient";
 
 // Client State Schema Models
 export interface TeamScoreItem {
     team: string;
     score: number;
 }
+
+export interface AdminSportOption {
+    id: string;
+    label: string;
+    icon: string;
+}
+
+export function getSportIcon(sportName: string): string {
+    const s = (sportName || "").toUpperCase();
+    if (s.includes("BASKET")) return "basketball-outline";
+    if (s.includes("VOLLEY")) return "football-outline";
+    if (s.includes("SWIM")) return "water-outline";
+    if (s.includes("TRACK") || s.includes("RUN") || s.includes("FIELD") || s.includes("ATHLETIC")) return "walk-outline";
+    if (s.includes("SOCCER") || s.includes("FOOTBALL")) return "football-outline";
+    if (s.includes("BADMINTON") || s.includes("TENNIS")) return "tennisball-outline";
+    if (s.includes("PICKLE")) return "tennisball-outline";
+    if (s.includes("BASE") || s.includes("SOFT")) return "baseball-outline";
+    return "trophy-outline";
+}
+
+export function formatAdminSportLabel(rawName: string): string {
+    if (!rawName) return "";
+    const upper = rawName.toUpperCase();
+    if (upper.includes("TRACK") && (upper.includes("FIELD") || upper.includes("&"))) {
+        return "Track & Field";
+    }
+    return rawName.charAt(0).toUpperCase() + rawName.slice(1);
+}
+
+export function mapRawSportsToAdminOptions(sportsList: any[]): AdminSportOption[] {
+    if (!Array.isArray(sportsList)) return [];
+    const seen = new Set<string>();
+    const options: AdminSportOption[] = [];
+
+    sportsList.forEach((s: any) => {
+        if (s.is_active === false || s.active === false) return;
+        const rawName = String(s.sport_name || s.name || s.label || "").trim();
+        if (!rawName) return;
+
+        let canonicalId = rawName.toUpperCase();
+        if (canonicalId.includes("TRACK") && (canonicalId.includes("FIELD") || canonicalId.includes("&"))) {
+            canonicalId = "TRACK AND FIELD";
+        }
+
+        if (seen.has(canonicalId)) return;
+        seen.add(canonicalId);
+
+        options.push({
+            id: canonicalId,
+            label: formatAdminSportLabel(rawName),
+            icon: getSportIcon(rawName),
+        });
+    });
+
+    return options;
+}
+
+// Fallback baseline containing only confirmed admin-supported sports
+export const AVAILABLE_SPORTS: AdminSportOption[] = [
+    { id: "BASKETBALL", label: "Basketball", icon: "basketball-outline" },
+    { id: "VOLLEYBALL", label: "Volleyball", icon: "football-outline" },
+    { id: "SWIMMING", label: "Swimming", icon: "water-outline" },
+    { id: "TRACK AND FIELD", label: "Track & Field", icon: "walk-outline" },
+];
 
 export interface DetectedAthleteStat {
     athlete_id: string;
@@ -77,11 +152,14 @@ export interface DetectedAthleteStat {
     split_time?: string;
     split_2?: string;
     seed_time?: string;
+    seed?: string;
     pace?: string;
     reaction_sec?: string;
     heat?: number;
     lane?: number;
     rank?: number;
+    place?: number;
+    points?: number;
     // Badminton / Racket
     smash_winners?: number;
     net_kills?: number;
@@ -136,6 +214,7 @@ export interface ExpandedPerformanceMetrics {
 }
 
 export interface RawOCRDetectedData {
+    team_id?: string;
     team_name: string;
     opponent_team_name?: string;
     final_score?: string;
@@ -143,6 +222,10 @@ export interface RawOCRDetectedData {
     team_scores?: TeamScoreItem[];
     teams?: string[];
     sport_type: "BASKETBALL" | "VOLLEYBALL" | "SWIMMING" | "TRACK AND FIELD" | "BADMINTON" | "PICKLEBALL" | "SOCCER" | string;
+    event?: string;
+    event_name?: string;
+    event_type?: string;
+    discipline?: string;
     file_name?: string;
     scoresheet_url?: string;
     scoresheetUrl?: string;
@@ -154,11 +237,16 @@ export interface RawOCRDetectedData {
     playerStats?: any[];
     athlete_overview: DetectedAthleteStat[];
     expanded_metrics: ExpandedPerformanceMetrics;
+    injuries?: any[];
     batch_matches?: RawOCRDetectedData[];
 }
 
 interface OCRoutputProps {
     rawOCRData?: RawOCRDetectedData;
+    currentTeam?: any;
+    selectedTeamId?: string;
+    teams?: any[];
+    athletesPool?: any[];
     onBack?: () => void;
     onConfirmSave?: (finalData: RawOCRDetectedData) => void;
     onGoHome?: () => void;
@@ -194,12 +282,24 @@ const DEFAULT_RAW_BASKETBALL_OCR: RawOCRDetectedData = {
 // API Request: submit verified OCR match statistics to backend (POST /api/ocr/save-stats)
 export function OCRoutput({
     rawOCRData = DEFAULT_RAW_BASKETBALL_OCR,
+    currentTeam,
+    selectedTeamId,
+    teams,
+    athletesPool,
     onBack,
     onConfirmSave,
     onGoHome,
 }: OCRoutputProps) {
     const insets = useSafeAreaInsets();
     const headerTopPadding = Math.max(insets.top, 16) + 10;
+
+    const coachLockedTeam = useMemo(() => {
+        return currentTeam || (teams && teams.find((t: any) => t.team_id === selectedTeamId)) || null;
+    }, [currentTeam, selectedTeamId, teams]);
+
+    const coachLockedTeamName = useMemo(() => {
+        return (coachLockedTeam?.team_name || "").trim().toUpperCase();
+    }, [coachLockedTeam]);
 
     // Batch Matches Support: Only separate if different distinct sports/matches were intentionally provided
     const matchesList: RawOCRDetectedData[] = useMemo(() => {
@@ -228,23 +328,111 @@ export function OCRoutput({
     const [isEditing, setIsEditing] = useState(false);
     const [showSuccessModal, setShowSuccessModal] = useState(false);
     const [selectedTeamFilter, setSelectedTeamFilter] = useState<string>("ALL");
+    const [showScoresheetViewer, setShowScoresheetViewer] = useState<boolean>(false);
+
+    const currentScoresheetUrl = useMemo(() => {
+        return (
+            (currentActiveMatch as any)?.scoresheet_url ||
+            (currentActiveMatch as any)?.scoresheetUrl ||
+            (currentActiveMatch as any)?.file_url ||
+            (currentActiveMatch as any)?.fileUrl ||
+            (rawOCRData as any)?.scoresheet_url ||
+            (rawOCRData as any)?.scoresheetUrl ||
+            (rawOCRData as any)?.file_url ||
+            (rawOCRData as any)?.fileUrl ||
+            ""
+        );
+    }, [currentActiveMatch, rawOCRData]);
+
+    const filterCoachAthletesForTimedSport = useCallback((athletes: DetectedAthleteStat[], sportType: string) => {
+        const sUpper = (sportType || "").toUpperCase();
+        const isInd = sUpper.includes("SWIM") || sUpper.includes("TRACK") || sUpper.includes("FIELD") || sUpper.includes("RUN");
+        if (!athletes || athletes.length === 0) return athletes;
+
+        const allCoachTeams = Array.isArray(teams) && teams.length > 0 ? teams : (coachLockedTeam ? [coachLockedTeam] : []);
+        const coachTeamNames = new Set(allCoachTeams.map((t: any) => (t?.team_name || "").trim().toUpperCase()).filter(Boolean));
+        if (coachLockedTeamName) coachTeamNames.add(coachLockedTeamName);
+
+        const coachRosterList: any[] = [
+            ...(Array.isArray(athletesPool) ? athletesPool : []),
+            ...(Array.isArray(coachLockedTeam?.roster_list) ? coachLockedTeam.roster_list : []),
+            ...(Array.isArray(coachLockedTeam?.athletes) ? coachLockedTeam.athletes : []),
+            ...allCoachTeams.flatMap((t: any) => Array.isArray(t?.roster_list) ? t.roster_list : []),
+            ...allCoachTeams.flatMap((t: any) => Array.isArray(t?.athletes) ? t.athletes : []),
+        ];
+
+        const coachAthleteIds = new Set<string>();
+        const coachAthleteNames = new Set<string>();
+        coachRosterList.forEach((r: any) => {
+            const aId = String(r.athlete_id || r.user_id || "").toLowerCase();
+            if (aId) {
+                coachAthleteIds.add(aId);
+                coachAthleteIds.add(aId.replace(/^ath_/, ""));
+            }
+            const rName = String(r.full_name || `${r.first_name || ""} ${r.last_name || ""}`).trim().toLowerCase();
+            if (rName) coachAthleteNames.add(rName);
+        });
+
+        const coachAthletes = athletes.filter((a) => {
+            const aId = String(a.athlete_id || (a as any).user_id || "").toLowerCase();
+            const rawAId = aId.replace(/^ath_/, "");
+            if (aId && (coachAthleteIds.has(aId) || coachAthleteIds.has(rawAId))) return true;
+
+            const aName = (a.player_name || "").trim().toLowerCase();
+            if (aName) {
+                if (coachAthleteNames.has(aName)) return true;
+                for (const cn of coachAthleteNames) {
+                    if (cn && (aName.includes(cn) || cn.includes(aName))) return true;
+                }
+            }
+
+            // If we have coach's rostered athletes, do NOT accept foreign athletes even if they claim same team name
+            if (coachAthleteIds.size > 0 || coachAthleteNames.size > 0) {
+                return false;
+            }
+
+            const aTeam = (a.team_name || "").trim().toUpperCase();
+            return coachTeamNames.has(aTeam);
+        });
+
+        if (coachAthletes.length === 0) return athletes;
+        return isInd
+            ? coachAthletes.map(a => ({ ...a, team_name: coachLockedTeamName || a.team_name }))
+            : coachAthletes;
+    }, [coachLockedTeam, coachLockedTeamName, teams, athletesPool]);
 
     // Dynamic Editable Athletes Data State (per active match)
     const [athleteStatsMap, setAthleteStatsMap] = useState<Record<number, DetectedAthleteStat[]>>(() => {
         const init: Record<number, DetectedAthleteStat[]> = {};
         matchesList.forEach((m, idx) => {
-            init[idx] = m.athlete_overview || [];
+            init[idx] = filterCoachAthletesForTimedSport(m.athlete_overview || [], m.sport_type || "");
         });
         return init;
     });
 
+    // Guard against rogue re-renders resetting user edits or flipping teams
+    const ocrPayloadKey = useMemo(() => {
+        return `${rawOCRData?.file_name || ""}_${rawOCRData?.scoresheet_url || rawOCRData?.scoresheetUrl || ""}_${rawOCRData?.athlete_overview?.length || 0}_${(rawOCRData?.batch_matches || []).length}`;
+    }, [rawOCRData?.file_name, rawOCRData?.scoresheet_url, rawOCRData?.scoresheetUrl, rawOCRData?.athlete_overview?.length, rawOCRData?.batch_matches?.length]);
+
+    const lastPayloadKeyRef = useRef<string>(ocrPayloadKey);
+
     useEffect(() => {
-        const updated: Record<number, DetectedAthleteStat[]> = {};
-        matchesList.forEach((m, idx) => {
-            updated[idx] = m.athlete_overview || [];
-        });
-        setAthleteStatsMap(updated);
-    }, [matchesList]);
+        if (lastPayloadKeyRef.current !== ocrPayloadKey) {
+            lastPayloadKeyRef.current = ocrPayloadKey;
+            const updated: Record<number, DetectedAthleteStat[]> = {};
+            matchesList.forEach((m, idx) => {
+                updated[idx] = filterCoachAthletesForTimedSport(m.athlete_overview || [], m.sport_type || "");
+            });
+            setAthleteStatsMap(updated);
+
+            const updatedInj: Record<number, any[]> = {};
+            matchesList.forEach((m, idx) => {
+                updatedInj[idx] = Array.isArray(m.injuries) ? m.injuries : [];
+            });
+            setInjuriesMap(updatedInj);
+        }
+    }, [ocrPayloadKey, matchesList]);
 
     const athleteStats = athleteStatsMap[activeMatchIndex] || currentActiveMatch.athlete_overview || [];
 
@@ -259,10 +447,79 @@ export function OCRoutput({
         });
     };
 
+    const [injuriesMap, setInjuriesMap] = useState<Record<number, any[]>>(() => {
+        const init: Record<number, any[]> = {};
+        matchesList.forEach((m, idx) => {
+            init[idx] = Array.isArray(m.injuries) ? m.injuries : [];
+        });
+        return init;
+    });
+
+    useEffect(() => {
+        const updated: Record<number, any[]> = {};
+        matchesList.forEach((m, idx) => {
+            updated[idx] = Array.isArray(m.injuries) ? m.injuries : [];
+        });
+        setInjuriesMap(updated);
+    }, [matchesList]);
+
+    const currentInjuries = injuriesMap[activeMatchIndex] || [];
+
+    const handleAddInjury = useCallback(() => {
+        const newInj = {
+            id: `inj_${Date.now()}`,
+            player_name: "",
+            team_name: currentActiveMatch.team_name || "Home",
+            injury_type: "Ankle Sprain",
+            status: "Out",
+            notes: "",
+        };
+        setInjuriesMap((prev) => ({
+            ...prev,
+            [activeMatchIndex]: [...(prev[activeMatchIndex] || []), newInj],
+        }));
+    }, [activeMatchIndex, currentActiveMatch.team_name]);
+
+    const handleUpdateInjury = useCallback((id: string, field: string, value: string) => {
+        setInjuriesMap((prev) => ({
+            ...prev,
+            [activeMatchIndex]: (prev[activeMatchIndex] || []).map((inj: any) =>
+                inj.id === id ? { ...inj, [field]: value } : inj
+            ),
+        }));
+    }, [activeMatchIndex]);
+
+    const handleRemoveInjury = useCallback((id: string) => {
+        setInjuriesMap((prev) => ({
+            ...prev,
+            [activeMatchIndex]: (prev[activeMatchIndex] || []).filter((inj: any) => inj.id !== id),
+        }));
+    }, [activeMatchIndex]);
+
     const [customSchemas, setCustomSchemas] = useState<any[]>([]);
+    const [adminSports, setAdminSports] = useState<AdminSportOption[]>(() => {
+        const cached = getCachedSportsSync();
+        const mapped = mapRawSportsToAdminOptions(cached);
+        return mapped.length > 0 ? mapped : AVAILABLE_SPORTS;
+    });
+    const [loadingSports, setLoadingSports] = useState<boolean>(false);
 
     useEffect(() => {
         let isMounted = true;
+        setLoadingSports(true);
+        getSportsOfflineFirst(true)
+            .then((fetched: any) => {
+                if (!isMounted || !Array.isArray(fetched)) return;
+                const mapped = mapRawSportsToAdminOptions(fetched);
+                if (mapped.length > 0) {
+                    setAdminSports(mapped);
+                }
+            })
+            .catch((err) => console.warn("Failed to fetch system admin sports in OCRoutput:", err))
+            .finally(() => {
+                if (isMounted) setLoadingSports(false);
+            });
+
         loadDynamicSportsSchemas().then((schemas) => {
             if (isMounted) setCustomSchemas(schemas);
         }).catch(() => null);
@@ -271,36 +528,222 @@ export function OCRoutput({
         };
     }, []);
 
-    const activeSportSchema = useMemo(() => {
-        return getSportStatSchema(currentActiveMatch.sport_type || "BASKETBALL", customSchemas);
-    }, [currentActiveMatch.sport_type, customSchemas]);
+    const [overrideSport, setOverrideSport] = useState<string | null>(null);
+    const [showSportSelectorModal, setShowSportSelectorModal] = useState<boolean>(false);
 
-    const sportUpper = (currentActiveMatch.sport_type || "BASKETBALL").toUpperCase();
+    // Contextual text analysis to disambiguate Track & Field vs Swimming
+    const nonSportContextText = useMemo(() => {
+        const anyMatch = currentActiveMatch as any;
+        return [
+            anyMatch.event_name || "",
+            anyMatch.match_name || "",
+            anyMatch.game_name || "",
+            anyMatch.customGameTitle || "",
+            anyMatch.event || "",
+            ...athleteStats.map((a: any) => `${a.event || ''} ${a.event_name || ''}`),
+        ].join(" ").toUpperCase();
+    }, [currentActiveMatch, athleteStats]);
+
+    const hasExplicitTrackKeywords = /\b(?:100MD|200MD|400MD|800MD|1500MD|DASH|SPRINT|LONG\s*JUMP|LONGJUMP|SHOT\s*PUT|SHOTPUT|DISCUS|JAVELIN|HURDLES?|POLE\s*VAULT|TRIPLE\s*JUMP|HIGH\s*JUMP|RELAY|4X100|4X400)\b/i.test(nonSportContextText);
+    const hasExplicitSwimKeywords = /FREESTYLE|BUTTERFLY|BREASTSTROKE|BACKSTROKE|\bIM\b|MEDLEY|POOL|STROKE/i.test(nonSportContextText);
+
+    const detectedEffectiveSport = useMemo(() => {
+        if (overrideSport) return overrideSport;
+        const rawUpper = String(currentActiveMatch.sport_type || "").toUpperCase().trim();
+
+        // 1. Unequivocal player stats signatures
+        const hasBball = athleteStats.some((a: any) =>
+            Number(a.rebounds || 0) > 0 ||
+            Number(a.assists || 0) > 0 ||
+            Number(a.steals || 0) > 0 ||
+            Number(a.blocks || 0) > 0 ||
+            Number(a.three_made || 0) > 0 ||
+            Number(a.fg_made || 0) > 0 ||
+            Number(a.ft_made || 0) > 0 ||
+            Number(a.turnovers || 0) > 0
+        );
+        if (hasBball) return "BASKETBALL";
+
+        const hasVball = athleteStats.some((a: any) =>
+            Number(a.kills || 0) > 0 ||
+            Number(a.digs || 0) > 0 ||
+            Number(a.service_aces || 0) > 0 ||
+            Number(a.attack_attempts || 0) > 0
+        );
+        if (hasVball) return "VOLLEYBALL";
+
+        const hasSoccer = athleteStats.some((a: any) =>
+            Number(a.goals || 0) > 0 ||
+            Number(a.saves || 0) > 0 ||
+            Number(a.tackles || 0) > 0
+        );
+        if (hasSoccer) return "SOCCER";
+
+        const hasRacket = athleteStats.some((a: any) =>
+            Number(a.smash_winners || 0) > 0 ||
+            Number(a.net_kills || 0) > 0
+        );
+        if (hasRacket) return "BADMINTON";
+
+        const hasBaseball = athleteStats.some((a: any) =>
+            Number(a.at_bats || 0) > 0 ||
+            Number(a.runs || 0) > 0 ||
+            Number(a.hits || 0) > 0
+        );
+        if (hasBaseball) return "BASEBALL";
+
+        // 2. Disambiguate individual timed sports (Swim vs Track)
+        if (rawUpper.includes("SWIM") && hasExplicitTrackKeywords && !hasExplicitSwimKeywords) {
+            return "TRACK & FIELD";
+        }
+        if (rawUpper.includes("TRACK") && hasExplicitSwimKeywords && !hasExplicitTrackKeywords) {
+            return "SWIMMING";
+        }
+
+        // 3. Honor match's sport_type
+        if (rawUpper.includes("VOLLEY")) return "VOLLEYBALL";
+        if (rawUpper.includes("BASKET")) return "BASKETBALL";
+        if (rawUpper.includes("SWIM")) return "SWIMMING";
+        if (rawUpper.includes("TRACK") || rawUpper.includes("ATHLETIC")) return "TRACK & FIELD";
+        if (rawUpper.includes("SOCCER") || rawUpper.includes("FOOTBALL")) return "SOCCER";
+        if (rawUpper.includes("BADMINTON")) return "BADMINTON";
+        if (rawUpper.includes("PICKLE")) return "PICKLEBALL";
+        if (rawUpper.includes("BASE") || rawUpper.includes("SOFT")) return "BASEBALL";
+
+        return rawUpper || "BASKETBALL";
+    }, [overrideSport, currentActiveMatch.sport_type, athleteStats, hasExplicitTrackKeywords, hasExplicitSwimKeywords]);
+
+    const activeSportSchema = useMemo(() => {
+        return getSportStatSchema(detectedEffectiveSport, customSchemas);
+    }, [detectedEffectiveSport, customSchemas]);
+
+    const sportUpper = detectedEffectiveSport.toUpperCase();
     const isVolleyball = sportUpper.includes("VOLLEY");
-    const isSwimming = sportUpper.includes("SWIM");
     const isTrack = sportUpper.includes("TRACK") || sportUpper.includes("RUN") || sportUpper.includes("FIELD") || sportUpper.includes("ATHLETIC");
+    const isSwimming = !isTrack && sportUpper.includes("SWIM");
     const isRacket = sportUpper.includes("BADMINTON") || sportUpper.includes("PICKLE") || sportUpper.includes("TENNIS");
     const isSoccer = sportUpper.includes("SOCCER") || sportUpper.includes("FOOTBALL");
     const isBaseball = sportUpper.includes("BASE") || sportUpper.includes("SOFT");
     const isIndividualSport = isSwimming || isTrack;
     const isBasketball = !isVolleyball && !isSwimming && !isTrack && !isRacket && !isSoccer && !isBaseball;
 
+    const availableEvents: SportEventOption[] = useMemo(() => {
+        return getEventsForSport(detectedEffectiveSport);
+    }, [detectedEffectiveSport]);
+
+    const initialEvent = useMemo(() => {
+        const fromAthletes = athleteStats.find((a) => a.event || a.event_name || (a as any).eventType)?.event
+            || athleteStats.find((a) => a.event_name)?.event_name;
+        const fromMatch = (currentActiveMatch as any).event || (currentActiveMatch as any).event_name || (currentActiveMatch as any).event_type || (currentActiveMatch as any).discipline;
+        return String(fromAthletes || fromMatch || "").trim();
+    }, [athleteStats, currentActiveMatch]);
+
+    const [selectedEventName, setSelectedEventName] = useState<string>(initialEvent);
+    const [showEventPickerModal, setShowEventPickerModal] = useState<boolean>(false);
+    const [customEventInput, setCustomEventInput] = useState<string>("");
+
+    useEffect(() => {
+        if (initialEvent && !selectedEventName) {
+            setSelectedEventName(initialEvent);
+        }
+    }, [initialEvent]);
+
+    const handleSelectEvent = useCallback((chosen: SportEventOption | string) => {
+        const eventLabel = typeof chosen === "string" ? chosen : chosen.label;
+        const distanceMeters = typeof chosen === "string" ? 0 : (chosen.distance_meters || 0);
+
+        setSelectedEventName(eventLabel);
+        setShowEventPickerModal(false);
+
+        // Update all athletes in athleteStatsMap for active match
+        setAthleteStats((prevAthletes) => {
+            return prevAthletes.map((ath) => ({
+                ...ath,
+                event: eventLabel,
+                event_name: eventLabel,
+                eventType: eventLabel,
+                distance_meters: distanceMeters,
+                stats: {
+                    ...(ath.stats || {}),
+                    event: eventLabel,
+                    event_name: eventLabel,
+                    eventType: eventLabel,
+                    distance_meters: distanceMeters,
+                },
+                sport_stats: {
+                    ...(ath.sport_stats || {}),
+                    event: eventLabel,
+                    event_name: eventLabel,
+                    eventType: eventLabel,
+                    distance_meters: distanceMeters,
+                },
+            }));
+        });
+
+        // Also update currentActiveMatch fields
+        (currentActiveMatch as any).event = eventLabel;
+        (currentActiveMatch as any).event_name = eventLabel;
+        (currentActiveMatch as any).event_type = eventLabel;
+        (currentActiveMatch as any).discipline = eventLabel;
+        (currentActiveMatch as any).distance_meters = distanceMeters;
+        (currentActiveMatch as any).match_name = eventLabel;
+        (currentActiveMatch as any).game_name = eventLabel;
+    }, [setAthleteStats, currentActiveMatch]);
+
+    const coachTeamNameUpper = (coachLockedTeamName || "").trim().toUpperCase();
+    const matchHomeUpper = (currentActiveMatch.team_name || "").trim().toUpperCase();
+    const isGeneric = (n: string) => !n || /^(TEAM\s*[A-Z0-9]?|HOME|AWAY|UNKNOWN|HEAT.*|LANE.*|ATHLETES?)$/i.test(n.trim());
+
+    const homeTeamDisplay = useMemo(() => {
+        if (!isGeneric(matchHomeUpper)) {
+            if (coachTeamNameUpper && (matchHomeUpper.includes(coachTeamNameUpper) || coachTeamNameUpper.includes(matchHomeUpper))) {
+                return coachTeamNameUpper;
+            }
+            return matchHomeUpper;
+        }
+        return coachTeamNameUpper || "HOME TEAM";
+    }, [coachTeamNameUpper, matchHomeUpper]);
+
+    const rawOpponentName = (currentActiveMatch.opponent_team_name || "").toUpperCase();
+    const awayTeamDisplay = (rawOpponentName && rawOpponentName !== homeTeamDisplay ? rawOpponentName : "OPPONENT").toUpperCase();
+
     // List of all detected unique teams
     const teamList = useMemo(() => {
+        if (isIndividualSport) {
+            return [homeTeamDisplay].filter(Boolean);
+        }
         const set = new Set<string>();
+        if (homeTeamDisplay && !isGeneric(homeTeamDisplay)) set.add(homeTeamDisplay);
+        if (awayTeamDisplay && awayTeamDisplay !== "OPPONENT" && !isGeneric(awayTeamDisplay)) set.add(awayTeamDisplay);
         if (currentActiveMatch.teams && Array.isArray(currentActiveMatch.teams)) {
-            currentActiveMatch.teams.forEach((t) => set.add(String(t).trim()));
+            currentActiveMatch.teams.forEach((t) => {
+                const s = String(t).trim().toUpperCase();
+                if (s && !isGeneric(s)) set.add(s);
+            });
         }
         if (currentActiveMatch.team_scores && Array.isArray(currentActiveMatch.team_scores)) {
-            currentActiveMatch.team_scores.forEach((t) => set.add(String(t.team).trim()));
+            currentActiveMatch.team_scores.forEach((t) => {
+                const s = String(t.team).trim().toUpperCase();
+                if (s && !isGeneric(s)) set.add(s);
+            });
         }
-        if (currentActiveMatch.team_name) set.add(String(currentActiveMatch.team_name).trim());
-        if (currentActiveMatch.opponent_team_name) set.add(String(currentActiveMatch.opponent_team_name).trim());
+        if (currentActiveMatch.team_name) {
+            const s = String(currentActiveMatch.team_name).trim().toUpperCase();
+            if (s && !isGeneric(s)) set.add(s);
+        }
+        if (currentActiveMatch.opponent_team_name) {
+            const s = String(currentActiveMatch.opponent_team_name).trim().toUpperCase();
+            if (s && !isGeneric(s)) set.add(s);
+        }
         athleteStats.forEach((a) => {
-            if (a.team_name) set.add(String(a.team_name).trim());
+            if (a.team_name) {
+                const s = String(a.team_name).trim().toUpperCase();
+                if (s && !isGeneric(s)) set.add(s);
+            }
         });
-        return Array.from(set).filter((t) => t.length > 0);
-    }, [currentActiveMatch, athleteStats]);
+        const result = Array.from(set).filter((t) => t.length > 0);
+        return result.length > 0 ? result : [homeTeamDisplay, awayTeamDisplay];
+    }, [isIndividualSport, currentActiveMatch, athleteStats, homeTeamDisplay, awayTeamDisplay]);
 
     const sportDisplayName = isVolleyball
         ? "VOLLEYBALL"
@@ -317,9 +760,6 @@ export function OCRoutput({
         : isBasketball
         ? "BASKETBALL"
         : sportUpper;
-
-    const homeTeamDisplay = (currentActiveMatch.team_name || teamList[0] || "HOME TEAM").toUpperCase();
-    const awayTeamDisplay = (currentActiveMatch.opponent_team_name || teamList[1] || (teamList[0] && teamList[0].toUpperCase() !== homeTeamDisplay ? teamList[0] : "OPPONENT")).toUpperCase();
 
     const scoreboardTitleText = isVolleyball
         ? "VOLLEYBALL MATCH SCOREBOARD"
@@ -425,7 +865,7 @@ export function OCRoutput({
         const athleteSum = teamAthletes.reduce((s, p) => s + Number(p.pts || 0), 0);
         let pts = athleteSum;
         if (found && found.score !== undefined && found.score !== null && !isNaN(Number(found.score))) {
-            pts = Math.max(Number(found.score), athleteSum);
+            pts = Number(found.score) > 0 ? Number(found.score) : athleteSum;
         }
         return {
             primary: `${pts} PTS`,
@@ -491,36 +931,59 @@ export function OCRoutput({
                 const itemIdx = updated.findIndex((a) => a.athlete_id === targetAthleteId);
                 if (itemIdx === -1) return prev;
                 const numVal = parseInt(value, 10);
-                const isNumericField = !['time', 'finish_time', 'split', 'split_time', 'event', 'event_name', 'fg_pct', 'hitting_pct'].includes(field);
-                updated[itemIdx] = {
+                const isNumericField = !['team_name', 'team', 'school', 'time_or_distance', 'time', 'distance', 'qts', 'finish_time', 'seed_time', 'seed', 'split', 'split_time', 'event', 'event_name', 'fg_pct', 'hitting_pct'].includes(field);
+                const updatedAthlete = {
                     ...updated[itemIdx],
                     [field]: isNumericField ? (isNaN(numVal) ? 0 : numVal) : value,
                 };
+                if (field === 'team_name') {
+                    updatedAthlete.team = value;
+                }
+                if (field === 'time_or_distance') {
+                    updatedAthlete.time = value;
+                    updatedAthlete.distance = value;
+                    updatedAthlete.finish_time = value;
+                }
+                if (field === 'qts') {
+                    updatedAthlete.qualifying_time = value;
+                    updatedAthlete.seed_time = value;
+                }
+                updated[itemIdx] = updatedAthlete;
                 return updated;
             });
         },
         []
     );
 
-    // Team Toggle Handler: Switch athlete between Home and Away team with 1 tap
+    // Team Toggle Handler: Switch athlete between Home and Away team with explicit user interaction
     const handleToggleTeam = useCallback(
         (targetAthleteId: string) => {
+            if (!isEditing) {
+                Alert.alert(
+                    "Reassign Athlete Team",
+                    "To prevent accidental changes while swiping through scores, tap 'EDIT RAW SCORESHEET' at the bottom to reassign players between teams.",
+                    [{ text: "OK" }]
+                );
+                return;
+            }
+
             setAthleteStats((prev) => {
                 const updated = [...prev];
                 const itemIdx = updated.findIndex((a) => a.athlete_id === targetAthleteId);
                 if (itemIdx === -1) return prev;
                 const current = (updated[itemIdx].team_name || "").toUpperCase();
-                const home = (currentActiveMatch.team_name || "HOME").toUpperCase();
-                const away = (currentActiveMatch.opponent_team_name || "AWAY").toUpperCase();
+                const home = homeTeamDisplay;
+                const away = awayTeamDisplay;
                 const nextTeam = current === home ? away : home;
                 updated[itemIdx] = {
                     ...updated[itemIdx],
                     team_name: nextTeam,
+                    team_id: nextTeam === home ? (coachLockedTeam?.team_id || "") : "",
                 };
                 return updated;
             });
         },
-        [currentActiveMatch]
+        [isEditing, homeTeamDisplay, awayTeamDisplay, coachLockedTeam]
     );
 
     const redirectTimerRef = useRef<any>(null);
@@ -550,47 +1013,115 @@ export function OCRoutput({
     // Confirm & Save Action Handler
     const handleSave = useCallback(() => {
         if (onConfirmSave) {
-            const homeTeamUpper = (currentActiveMatch.team_name || "").toUpperCase();
+            const homeTeamUpper = homeTeamDisplay;
             const homeRoster = athleteStats
                 .filter((a) => (a.team_name || "").toUpperCase() === homeTeamUpper)
                 .map((a) => a.athlete_id);
             const awayRoster = athleteStats
                 .filter((a) => (a.team_name || "").toUpperCase() !== homeTeamUpper)
                 .map((a) => a.athlete_id);
+            const finalEvent = selectedEventName || athleteStats[0]?.event || athleteStats[0]?.event_name || (currentActiveMatch as any).event || "";
             const scoresheetUrlVal = currentActiveMatch.scoresheetUrl || currentActiveMatch.scoresheet_url || "";
-            const playerStatsList = athleteStats.map((a) => ({
-                ...a,
-                athlete_id: a.athlete_id,
-                player_name: a.player_name,
-                team_name: a.team_name,
-                jersey_number: a.jersey_number,
-                position: a.position,
-                pts: a.pts ?? 0,
-                points: a.pts ?? 0,
-                reb: a.reb ?? 0,
-                rebounds: a.reb ?? 0,
-                ast: a.ast ?? 0,
-                assists: a.ast ?? 0,
-                stl: a.stl ?? 0,
-                steals: a.stl ?? 0,
-                blk: a.blk ?? 0,
-                blocks: a.blk ?? 0,
-                pf: a.fouls ?? a.pf ?? 0,
-                fouls: a.fouls ?? a.pf ?? 0,
-                to: a.to ?? 0,
-                turnovers: a.to ?? 0,
-                min: a.min ?? 0,
-                minutes: a.min ?? 0,
-                stats: { ...a },
-                sport_stats: { ...a },
-                custom_stats: { ...a },
-            }));
+
+            // In swimming and track & field, no need to mention other teams' athletes since the coach will not need them
+            const relevantAthletes = isIndividualSport
+                ? athleteStats.filter((a) => {
+                    const aTeam = (a.team_name || "").toUpperCase();
+                    return !aTeam || aTeam === homeTeamUpper || homeRoster.includes(a.athlete_id);
+                })
+                : athleteStats;
+
+            const playerStatsList = relevantAthletes.map((a, idx) => {
+                const rawRank = a.rank !== undefined ? a.rank : (a.place !== undefined ? a.place : idx + 1);
+                const parsedRank = rawRank !== null && rawRank !== undefined && !isNaN(Number(String(rawRank).replace(/[^\d]/g, '')))
+                    ? Number(String(rawRank).replace(/[^\d]/g, ''))
+                    : null;
+                // Record performance time for all athletes
+                const recordedTime = a.time || a.finish_time || "";
+                const recordedFinishTime = a.finish_time || a.time || "";
+
+                return {
+                    ...a,
+                    athlete_id: a.athlete_id,
+                    player_name: a.player_name,
+                    team_name: a.team_name,
+                    jersey_number: a.jersey_number,
+                    position: a.position,
+                    rank: rawRank,
+                    placement_rank: rawRank,
+                    place: rawRank,
+                    event: a.event || finalEvent,
+                    event_name: a.event_name || a.event || finalEvent,
+                    eventType: a.eventType || a.event || finalEvent,
+                    distance_meters: a.distance_meters || (isIndividualSport ? 50 : 0),
+                    time: recordedTime,
+                    finish_time: recordedFinishTime,
+                    pts: a.pts ?? 0,
+                    points: a.pts ?? 0,
+                    reb: a.reb ?? 0,
+                    rebounds: a.reb ?? 0,
+                    ast: a.ast ?? 0,
+                    assists: a.ast ?? 0,
+                    stl: a.stl ?? 0,
+                    steals: a.stl ?? 0,
+                    blk: a.blk ?? 0,
+                    blocks: a.blk ?? 0,
+                    pf: a.fouls ?? a.pf ?? 0,
+                    fouls: a.fouls ?? a.pf ?? 0,
+                    to: a.to ?? 0,
+                    turnovers: a.to ?? 0,
+                    min: a.min ?? 0,
+                    minutes: a.min ?? 0,
+                    stats: {
+                        ...a,
+                        rank: rawRank,
+                        placement_rank: rawRank,
+                        place: rawRank,
+                        time: recordedTime,
+                        finish_time: recordedFinishTime,
+                        event: a.event || finalEvent,
+                        event_name: a.event_name || a.event || finalEvent,
+                        eventType: a.eventType || a.event || finalEvent
+                    },
+                    sport_stats: {
+                        ...a,
+                        rank: rawRank,
+                        placement_rank: rawRank,
+                        place: rawRank,
+                        time: recordedTime,
+                        finish_time: recordedFinishTime,
+                        event: a.event || finalEvent,
+                        event_name: a.event_name || a.event || finalEvent,
+                        eventType: a.eventType || a.event || finalEvent
+                    },
+                    custom_stats: {
+                        ...a,
+                        rank: rawRank,
+                        placement_rank: rawRank,
+                        place: rawRank,
+                        time: recordedTime,
+                        finish_time: recordedFinishTime,
+                        event: a.event || finalEvent,
+                        event_name: a.event_name || a.event || finalEvent,
+                        eventType: a.eventType || a.event || finalEvent
+                    },
+                };
+            });
 
             onConfirmSave({
                 ...currentActiveMatch,
-                athlete_overview: athleteStats,
+                team_id: coachLockedTeam?.team_id || (currentActiveMatch as any).team_id || "",
+                team_name: homeTeamDisplay,
+                opponent_team_name: awayTeamDisplay,
+                sport_type: detectedEffectiveSport,
+                event: finalEvent,
+                event_name: finalEvent,
+                event_type: finalEvent,
+                discipline: finalEvent,
+                athlete_overview: relevantAthletes,
                 playerStats: playerStatsList,
                 player_stats: playerStatsList,
+                injuries: currentInjuries.filter((i: any) => (i.player_name || "").trim().length > 0),
                 rosterAthletes: homeRoster,
                 roster_athletes: homeRoster,
                 awayRosterAthletes: awayRoster,
@@ -607,7 +1138,7 @@ export function OCRoutput({
         redirectTimerRef.current = setTimeout(() => {
             handleGoHome();
         }, 3000);
-    }, [currentActiveMatch, athleteStats, onConfirmSave, handleGoHome]);
+    }, [currentActiveMatch, athleteStats, currentInjuries, onConfirmSave, handleGoHome, selectedEventName]);
 
     return (
         <View style={styles.container}>
@@ -623,7 +1154,14 @@ export function OCRoutput({
                     >
                         <Ionicons name="arrow-back" size={20} color="#FFFFFF" />
                     </TouchableOpacity>
-                    <Text style={styles.headerTitleBeside}>OCR RESULT • {sportDisplayName}</Text>
+                    <TouchableOpacity
+                        style={{ flexDirection: "row", alignItems: "center", flex: 1, marginLeft: 8 }}
+                        onPress={() => setShowSportSelectorModal(true)}
+                        activeOpacity={0.7}
+                    >
+                        <Text style={styles.headerTitleBeside} numberOfLines={1}>OCR RESULT • {sportDisplayName}</Text>
+                        <Ionicons name="chevron-down" size={15} color="#00E5FF" style={{ marginLeft: 6 }} />
+                    </TouchableOpacity>
                 </View>
             </View>
 
@@ -715,18 +1253,35 @@ export function OCRoutput({
                             </Text>
                         </View>
                         <View style={styles.scoreboardMatchScore}>
-                            <View style={styles.teamScoreBox}>
-                                <Text style={styles.identityLabel}>EVENT / DISCIPLINE</Text>
-                                <Text style={styles.teamScoreName} numberOfLines={1}>
-                                    {athleteStats[0]?.event || athleteStats[0]?.event_name || currentActiveMatch.team_name || "TIMED EVENT"}
-                                </Text>
-                            </View>
-                            <View style={[styles.teamScoreBox, { alignItems: "flex-end" }]}>
-                                <Text style={styles.identityLabel}>TOP RECORDED TIME</Text>
-                                <Text style={styles.teamScoreNum}>
-                                    {athleteStats.find((a) => a.time || a.finish_time)?.time || athleteStats[0]?.time || "00:00.00"}
-                                </Text>
-                            </View>
+                            {(() => {
+                                const topByRank = athleteStats.find((a) => {
+                                    const r = Number(String(a.rank !== undefined ? a.rank : a.place).replace(/[^\d]/g, ''));
+                                    return r === 1;
+                                });
+                                const top = topByRank || athleteStats.find((a) => a.time_or_distance || a.finish_time || a.time || a.distance) || athleteStats[0];
+                                const topName = top?.player_name || top?.name || (isSwimming ? "Lead Swimmer" : "Lead Athlete");
+                                const topTime = top?.time_or_distance || top?.finish_time || top?.time || top?.distance || "00:00.00";
+
+                                return (
+                                    <>
+                                        <View style={styles.teamScoreBox}>
+                                            <Text style={styles.identityLabel}>{isTrack ? "TOP ATHLETE / 1ST" : "TOP PERFORMER / 1ST"}</Text>
+                                            <Text style={styles.teamScoreName} numberOfLines={1}>
+                                                {topName}
+                                            </Text>
+                                            <Text style={{ color: "#64748B", fontSize: 11, fontWeight: "700", marginTop: 2 }} numberOfLines={1}>
+                                                {selectedEventName || athleteStats[0]?.event || athleteStats[0]?.event_name || (isSwimming ? "Swimming Event" : "Track Event")}
+                                            </Text>
+                                        </View>
+                                        <View style={[styles.teamScoreBox, { alignItems: "flex-end" }]}>
+                                            <Text style={styles.identityLabel}>{isTrack ? "TOP MARK / TIME" : "TOP RECORDED TIME"}</Text>
+                                            <Text style={styles.teamScoreNum}>
+                                                {topTime}
+                                            </Text>
+                                        </View>
+                                    </>
+                                );
+                            })()}
                         </View>
                     </View>
                 ) : (
@@ -767,30 +1322,75 @@ export function OCRoutput({
 
                 {/* MATCH IDENTITY CARD */}
                 <View style={styles.cardSection}>
-                    <Text style={styles.subLabel}>MATCH IDENTITY</Text>
-                    <View style={styles.cardDivider} />
-                    <View style={styles.twoColumnGrid}>
-                        <View style={styles.identityCol}>
-                            <Text style={styles.identityLabel}>
-                                {isIndividualSport ? "EVENT / DISCIPLINE:" : "HOME_TEAM:"}
-                            </Text>
-                            <Text style={styles.identityValue}>
-                                {isIndividualSport
-                                    ? (athleteStats[0]?.event || athleteStats[0]?.event_name || currentActiveMatch.team_name || "TIMED EVENT")
-                                    : (currentActiveMatch.team_name || homeTeamDisplay)}
-                            </Text>
-                        </View>
-                        <View style={styles.identityCol}>
-                            <Text style={styles.identityLabel}>
-                                {isIndividualSport ? "PARTICIPANTS:" : "OPPONENT:"}
-                            </Text>
-                            <Text style={styles.identityValue}>
-                                {isIndividualSport
-                                    ? `${athleteStats.length} REGISTERED ATHLETES`
-                                    : (currentActiveMatch.opponent_team_name || awayTeamDisplay || "N/A")}
-                            </Text>
-                        </View>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                        <Text style={styles.subLabel}>MATCH IDENTITY</Text>
+                        <TouchableOpacity
+                            style={styles.identitySheetBtn}
+                            onPress={() => setShowScoresheetViewer(true)}
+                            activeOpacity={0.75}
+                        >
+                            <Ionicons name="eye-outline" size={14} color="#00E5FF" />
+                            <Text style={styles.identitySheetBtnText}>VIEW SCORESHEET</Text>
+                        </TouchableOpacity>
                     </View>
+                    <View style={styles.cardDivider} />
+                    {isIndividualSport ? (
+                        <View style={{ gap: 10 }}>
+                            <View>
+                                <Text style={styles.identityLabel}>EVENT / DISCIPLINE:</Text>
+                                <TouchableOpacity
+                                    style={[
+                                        styles.eventPickerTrigger,
+                                        {
+                                            width: "100%",
+                                            justifyContent: "space-between",
+                                            paddingHorizontal: 12,
+                                            paddingVertical: 9,
+                                            marginTop: 4,
+                                        },
+                                    ]}
+                                    onPress={() => setShowEventPickerModal(true)}
+                                    activeOpacity={0.7}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.identityValue,
+                                            { color: "#00C8FF", flex: 1, marginRight: 8 },
+                                        ]}
+                                        numberOfLines={1}
+                                    >
+                                        {selectedEventName || athleteStats[0]?.event || athleteStats[0]?.event_name || "TAP TO CHOOSE EVENT"}
+                                    </Text>
+                                    <Ionicons name="chevron-down-circle" size={18} color="#00C8FF" />
+                                </TouchableOpacity>
+                            </View>
+                            <View style={styles.twoColumnGrid}>
+                                <View style={styles.identityCol}>
+                                    <Text style={styles.identityLabel}>ASSIGNED TEAM (LOCKED):</Text>
+                                    <Text style={styles.identityValue} numberOfLines={1}>
+                                        {coachLockedTeamName || homeTeamDisplay}
+                                    </Text>
+                                </View>
+                                <View style={[styles.identityCol, { alignItems: "flex-end" }]}>
+                                    <Text style={styles.identityLabel}>PARTICIPANTS:</Text>
+                                    <Text style={styles.identityValue}>
+                                        {athleteStats.length} REGISTERED ATHLETES
+                                    </Text>
+                                </View>
+                            </View>
+                        </View>
+                    ) : (
+                        <View style={styles.twoColumnGrid}>
+                            <View style={styles.identityCol}>
+                                <Text style={styles.identityLabel}>ASSIGNED TEAM (LOCKED):</Text>
+                                <Text style={styles.identityValue}>{homeTeamDisplay}</Text>
+                            </View>
+                            <View style={styles.identityCol}>
+                                <Text style={styles.identityLabel}>OPPONENT:</Text>
+                                <Text style={styles.identityValue}>{awayTeamDisplay || "N/A"}</Text>
+                            </View>
+                        </View>
+                    )}
                 </View>
 
                 {/* TEAM SELECTOR FILTER TABS */}
@@ -836,7 +1436,7 @@ export function OCRoutput({
                         showsHorizontalScrollIndicator={true}
                         nestedScrollEnabled
                     >
-                        <View style={{ minWidth: Math.max(680, (activeSportSchema?.tableHeaders?.length || 8) * 64 + 180) }}>
+                        <View style={{ minWidth: Math.max(520, 160 + (activeSportSchema?.tableHeaders?.reduce((acc, h) => acc + (h.width || 65), 0) || 500)) }}>
                             {/* Table Header Row */}
                             <View style={styles.tableHeaderRow}>
                                 <Text style={styles.tableHeaderColName}>
@@ -865,33 +1465,71 @@ export function OCRoutput({
                                         </Text>
                                         <TouchableOpacity
                                             onPress={() => handleToggleTeam(item.athlete_id)}
-                                            activeOpacity={0.7}
+                                            activeOpacity={isEditing ? 0.7 : 0.9}
                                             style={[
                                                 styles.playerTeamBadge,
-                                                (item.team_name || "").toUpperCase() === (currentActiveMatch.team_name || "").toUpperCase()
+                                                (item.team_name || "").toUpperCase() === homeTeamDisplay
                                                     ? { borderColor: "#00C8FF", backgroundColor: "rgba(0, 200, 255, 0.12)" }
-                                                    : { borderColor: "#F59E0B", backgroundColor: "rgba(245, 158, 11, 0.12)" }
+                                                    : { borderColor: "#F59E0B", backgroundColor: "rgba(245, 158, 11, 0.12)" },
+                                                !isEditing ? { opacity: 0.85 } : null
                                             ]}
                                         >
                                             <Text
                                                 style={[
                                                     styles.playerTeamText,
-                                                    (item.team_name || "").toUpperCase() === (currentActiveMatch.team_name || "").toUpperCase()
+                                                    (item.team_name || "").toUpperCase() === homeTeamDisplay
                                                         ? { color: "#00C8FF" }
                                                         : { color: "#F59E0B" }
                                                 ]}
                                                 numberOfLines={1}
                                             >
-                                                {item.team_name || "ASSIGN"} ⇄
+                                                {item.team_name || "ASSIGN"}{isEditing ? " ⇄" : ""}
                                             </Text>
                                         </TouchableOpacity>
                                     </View>
 
                                     {activeSportSchema?.tableHeaders?.map((header) => {
-                                        const rawVal = item[header.key] ?? item.stats?.[header.key] ?? item.custom_stats?.[header.key];
+                                        const rawVal = (() => {
+                                            if (header.key === 'team_name' || header.key === 'team' || header.key === 'school') {
+                                                return item.team_name || item.team || item.school || item.stats?.team_name || item.stats?.school;
+                                            }
+                                            if (header.key === 'event' || header.key === 'event_name' || header.key === 'discipline') {
+                                                return item.event || item.event_name || item.discipline || item.stats?.event || item.stats?.event_name || item.position || item.position_or_event;
+                                            }
+                                            if (header.key === 'time_or_distance') {
+                                                return item.time_or_distance || item.time || item.distance || item.finish_time || item.mark || item.stats?.time_or_distance || item.stats?.time || item.stats?.distance;
+                                            }
+                                            if (header.key === 'qts') {
+                                                return item.qts || item.seed_time || item.seed || item.qualifying_time || item.stats?.qts || item.stats?.seed_time;
+                                            }
+                                            if (header.key === 'finish_time') {
+                                                return item.finish_time || item.time || item.final_time || item.stats?.finish_time || item.stats?.time || item.custom_stats?.finish_time;
+                                            }
+                                            if (header.key === 'seed_time') {
+                                                return item.seed_time || item.seed || item.entry_time || item.stats?.seed_time || item.stats?.seed || item.custom_stats?.seed_time;
+                                            }
+                                            if (header.key === 'split' || header.key === 'split_time') {
+                                                return item.split || item.split_time || (Array.isArray(item.split_times) ? item.split_times.join(', ') : (item.stats?.split || item.stats?.split_time));
+                                            }
+                                            if (header.key === 'rank' || header.key === 'place') {
+                                                return item.rank !== undefined ? item.rank : (item.place !== undefined ? item.place : item.stats?.rank ?? item.stats?.place ?? item.custom_stats?.rank ?? item.custom_stats?.place);
+                                            }
+                                            if (header.key === 'pts' || header.key === 'points') {
+                                                return item.pts !== undefined ? item.pts : (item.points !== undefined ? item.points : item.stats?.pts ?? item.stats?.points ?? item.custom_stats?.pts ?? item.custom_stats?.points);
+                                            }
+                                            return item[header.key] ?? item.stats?.[header.key] ?? item.custom_stats?.[header.key];
+                                        })();
                                         const fallbackVal = header.key === "pts" ? item.pts : (header.key === "min" ? item.min : undefined);
                                         const val = rawVal !== undefined ? rawVal : fallbackVal;
-                                        const isNumeric = typeof val === "number" || (!isNaN(Number(val)) && val !== "" && val !== undefined);
+                                        const isTimeOrRankField = [
+                                            'team_name', 'team', 'school',
+                                            'time_or_distance', 'distance',
+                                            'finish_time', 'seed_time', 'time',
+                                            'qts', 'seed', 'qualifying_time',
+                                            'split', 'split_time', 'event', 'event_name', 'discipline',
+                                            'rank', 'place'
+                                        ].includes(header.key);
+                                        const isNumeric = !isTimeOrRankField && (typeof val === "number" || (!isNaN(Number(val)) && val !== "" && val !== undefined));
 
                                         return isEditing ? (
                                             <TextInput
@@ -909,10 +1547,10 @@ export function OCRoutput({
                                                 key={header.key}
                                                 style={[
                                                     styles.cellStatText,
-                                                    header.width ? { width: Math.max(48, header.width - 6) } : null,
+                                                    header.width ? { width: header.width } : null,
                                                 ]}
                                             >
-                                                {val !== undefined && val !== null ? String(val) : "-"}
+                                                {val !== undefined && val !== null && String(val).trim() !== "" ? String(val) : "-"}
                                             </Text>
                                         );
                                     })}
@@ -923,6 +1561,28 @@ export function OCRoutput({
                             <View style={[styles.tableDataRow, styles.totalsRow]}>
                                 <Text style={styles.cellNameText}>TOTAL</Text>
                                 {activeSportSchema?.tableHeaders?.map((header) => {
+                                    const isNonSummableHeader = [
+                                        'team_name', 'team', 'school',
+                                        'time_or_distance', 'distance',
+                                        'finish_time', 'seed_time', 'time',
+                                        'qts', 'seed', 'qualifying_time', 'split', 'split_time',
+                                        'rank', 'place', 'lane', 'heat', 'event', 'event_name', 'discipline', 'jersey_number'
+                                    ].includes(header.key);
+
+                                    if (isNonSummableHeader) {
+                                        return (
+                                            <Text
+                                                key={header.key}
+                                                style={[
+                                                    styles.cellStatText,
+                                                    header.width ? { width: header.width } : null,
+                                                ]}
+                                            >
+                                                -
+                                            </Text>
+                                        );
+                                    }
+
                                     const isNumericHeader = visibleAthletes.some((a) => {
                                         const v = a[header.key] ?? a.stats?.[header.key] ?? (header.key === "pts" ? a.pts : undefined);
                                         return typeof v === "number" || (!isNaN(Number(v)) && v !== "" && v !== undefined);
@@ -934,7 +1594,7 @@ export function OCRoutput({
                                                 key={header.key}
                                                 style={[
                                                     styles.cellStatText,
-                                                    header.width ? { width: Math.max(48, header.width - 6) } : null,
+                                                    header.width ? { width: header.width } : null,
                                                 ]}
                                             >
                                                 -
@@ -943,7 +1603,7 @@ export function OCRoutput({
                                     }
 
                                     const sumVal = visibleAthletes.reduce((acc, a) => {
-                                        const v = a[header.key] ?? a.stats?.[header.key] ?? (header.key === "pts" ? a.pts : 0);
+                                        const v = a[header.key] ?? a.stats?.[header.key] ?? (header.key === "pts" ? (a.pts ?? a.points ?? 0) : 0);
                                         return acc + (Number(v) || 0);
                                     }, 0);
 
@@ -952,7 +1612,7 @@ export function OCRoutput({
                                             key={header.key}
                                             style={[
                                                 styles.cellStatText,
-                                                header.width ? { width: Math.max(48, header.width - 6) } : null,
+                                                header.width ? { width: header.width } : null,
                                             ]}
                                         >
                                             {sumVal}
@@ -1086,9 +1746,12 @@ export function OCRoutput({
                                 <Text style={styles.metricValue}>{athleteStats.length}</Text>
                             </View>
                             <View style={styles.metricCard}>
-                                <Text style={styles.metricLabel}>TOP RECORDED TIME</Text>
+                                <Text style={styles.metricLabel}>{isTrack ? "TOP MARK / TIME" : "TOP RECORDED TIME"}</Text>
                                 <Text style={styles.metricValue}>
-                                    {athleteStats.find((a) => a.time || a.finish_time)?.time || athleteStats[0]?.time || "RECORDED"}
+                                    {(() => {
+                                        const top = athleteStats.find((a) => a.time_or_distance || a.finish_time || a.time || a.distance);
+                                        return top?.time_or_distance || top?.finish_time || top?.time || top?.distance || "RECORDED";
+                                    })()}
                                 </Text>
                             </View>
                         </View>
@@ -1117,8 +1780,152 @@ export function OCRoutput({
                     )}
                 </View>
 
+                {/* INJURIES & SIDELINED PLAYERS CARD (Team/Ball Sports only) */}
+                {!isIndividualSport && (
+                    <View
+                        style={{
+                            backgroundColor: "#0F192C",
+                            borderWidth: 1,
+                            borderColor: "rgba(255, 255, 255, 0.08)",
+                            borderRadius: 14,
+                            padding: 16,
+                            marginBottom: 16,
+                        }}
+                    >
+                        <View
+                            style={{
+                                flexDirection: "row",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                marginBottom: 12,
+                            }}
+                        >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                <Ionicons name="medical" size={17} color="#FF4D6D" />
+                                <Text style={{ fontSize: 13, fontWeight: "800", color: "#FFFFFF", letterSpacing: 0.8 }}>
+                                    INJURIES & SIDELINED PLAYERS
+                                </Text>
+                            </View>
+                            <TouchableOpacity
+                                onPress={handleAddInjury}
+                                style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    paddingVertical: 5,
+                                    paddingHorizontal: 10,
+                                    backgroundColor: "rgba(255, 77, 109, 0.15)",
+                                    borderWidth: 1,
+                                    borderColor: "#FF4D6D",
+                                    borderRadius: 6,
+                                }}
+                            >
+                                <Ionicons name="add" size={14} color="#FF4D6D" />
+                                <Text style={{ fontSize: 11, fontWeight: "800", color: "#FF4D6D" }}>LOG INJURY</Text>
+                            </TouchableOpacity>
+                        </View>
+
+                        {currentInjuries.length === 0 ? (
+                            <Text
+                                style={{
+                                    fontSize: 12,
+                                    color: "#8E9BAE",
+                                    fontStyle: "italic",
+                                    textAlign: "center",
+                                    paddingVertical: 10,
+                                }}
+                            >
+                                No injuries detected or logged for this game. Tap "Log Injury" if a player was sidelined.
+                            </Text>
+                        ) : (
+                            currentInjuries.map((inj: any, idx: number) => (
+                                <View
+                                    key={inj.id || idx}
+                                    style={{
+                                        backgroundColor: "rgba(255, 255, 255, 0.04)",
+                                        borderWidth: 1,
+                                        borderColor: "rgba(255, 255, 255, 0.07)",
+                                        borderRadius: 8,
+                                        padding: 10,
+                                        marginBottom: 8,
+                                        gap: 6,
+                                    }}
+                                >
+                                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                        <TextInput
+                                            style={{
+                                                flex: 1,
+                                                fontSize: 13,
+                                                fontWeight: "700",
+                                                color: "#FFFFFF",
+                                                backgroundColor: "rgba(255, 255, 255, 0.05)",
+                                                paddingVertical: 5,
+                                                paddingHorizontal: 8,
+                                                borderRadius: 4,
+                                                marginRight: 8,
+                                            }}
+                                            placeholder="Player Name (e.g. Jerom Lastimosa)"
+                                            placeholderTextColor="#64748B"
+                                            value={inj.player_name || ""}
+                                            onChangeText={(t) => handleUpdateInjury(inj.id, "player_name", t)}
+                                        />
+                                        <TouchableOpacity
+                                            onPress={() => handleRemoveInjury(inj.id)}
+                                            style={{ padding: 4 }}
+                                        >
+                                            <Ionicons name="trash-outline" size={16} color="#FF4D6D" />
+                                        </TouchableOpacity>
+                                    </View>
+                                    <View style={{ flexDirection: "row", gap: 8 }}>
+                                        <TextInput
+                                            style={{
+                                                flex: 1,
+                                                fontSize: 11,
+                                                color: "#E2E8F0",
+                                                backgroundColor: "rgba(255, 255, 255, 0.05)",
+                                                paddingVertical: 4,
+                                                paddingHorizontal: 8,
+                                                borderRadius: 4,
+                                            }}
+                                            placeholder="Injury (e.g. Ankle Sprain)"
+                                            placeholderTextColor="#64748B"
+                                            value={inj.injury_type || ""}
+                                            onChangeText={(t) => handleUpdateInjury(inj.id, "injury_type", t)}
+                                        />
+                                        <TextInput
+                                            style={{
+                                                width: 80,
+                                                fontSize: 11,
+                                                color: "#FFB703",
+                                                backgroundColor: "rgba(255, 255, 255, 0.05)",
+                                                paddingVertical: 4,
+                                                paddingHorizontal: 8,
+                                                borderRadius: 4,
+                                            }}
+                                            placeholder="Status"
+                                            placeholderTextColor="#64748B"
+                                            value={inj.status || "Out"}
+                                            onChangeText={(t) => handleUpdateInjury(inj.id, "status", t)}
+                                        />
+                                    </View>
+                                </View>
+                            ))
+                        )}
+                    </View>
+                )}
+
                 {/* ACTION BUTTONS STACK */}
                 <View style={styles.actionStack}>
+                    {/* VIEW ORIGINAL SCORESHEET */}
+                    <TouchableOpacity
+                        style={styles.viewOriginalSheetButton}
+                        onPress={() => setShowScoresheetViewer(true)}
+                        activeOpacity={0.85}
+                    >
+                        <Ionicons name="image-outline" size={18} color="#00E5FF" />
+                        <Text style={styles.viewOriginalSheetButtonText}>VIEW ORIGINAL SCORESHEET</Text>
+                    </TouchableOpacity>
+
                     {/* CONFIRM & SAVE */}
                     <TouchableOpacity
                         style={styles.confirmButton}
@@ -1186,6 +1993,202 @@ export function OCRoutput({
                     </View>
                 </View>
             </Modal>
+
+            {/* EVENT PICKER MODAL (FOR INDIVIDUAL / TIMED SPORTS) */}
+            <Modal
+                visible={showEventPickerModal}
+                transparent={true}
+                animationType="slide"
+                onRequestClose={() => setShowEventPickerModal(false)}
+            >
+                <View style={styles.eventModalOverlay}>
+                    <View style={styles.eventModalContent}>
+                        {/* Header */}
+                        <View style={styles.eventModalHeader}>
+                            <View style={{ flex: 1, paddingRight: 8 }}>
+                                <Text style={styles.eventModalTitle}>SELECT EVENT / DISCIPLINE</Text>
+                                <Text style={styles.eventModalSubtitle}>
+                                    {sportDisplayName} • Select an event to apply to all logged athletes
+                                </Text>
+                            </View>
+                            <TouchableOpacity
+                                onPress={() => setShowEventPickerModal(false)}
+                                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                            >
+                                <Ionicons name="close" size={24} color="#FFFFFF" />
+                            </TouchableOpacity>
+                        </View>
+
+                        {/* Standard Events Scroll List */}
+                        <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={true}>
+                            <View style={styles.eventOptionsGrid}>
+                                {availableEvents.map((ev) => {
+                                    const isSelected = selectedEventName.toLowerCase() === ev.label.toLowerCase() ||
+                                        selectedEventName.toLowerCase() === ev.shortLabel.toLowerCase() ||
+                                        selectedEventName.toLowerCase() === ev.key.toLowerCase();
+                                    return (
+                                        <TouchableOpacity
+                                            key={ev.key}
+                                            style={[
+                                                styles.eventOptionCard,
+                                                isSelected && styles.eventOptionCardSelected,
+                                            ]}
+                                            onPress={() => handleSelectEvent(ev)}
+                                            activeOpacity={0.7}
+                                        >
+                                            <View style={{ flex: 1 }}>
+                                                <Text
+                                                    style={[
+                                                        styles.eventOptionLabel,
+                                                        isSelected && styles.eventOptionLabelSelected,
+                                                    ]}
+                                                >
+                                                    {ev.label}
+                                                </Text>
+                                                {ev.distance_meters > 0 ? (
+                                                    <Text style={styles.eventOptionDistance}>
+                                                        {ev.distance_meters}m {ev.isDistanceEvent ? "Distance" : "Race"}
+                                                    </Text>
+                                                ) : null}
+                                            </View>
+                                            {isSelected ? (
+                                                <Ionicons name="checkmark-circle" size={22} color="#00C8FF" />
+                                            ) : (
+                                                <Ionicons name="radio-button-off" size={20} color="#475569" />
+                                            )}
+                                        </TouchableOpacity>
+                                    );
+                                })}
+                            </View>
+                        </ScrollView>
+
+                        {/* Custom Event Input Box */}
+                        <View style={styles.customEventSection}>
+                            <Text style={styles.customEventHeader}>OR ENTER CUSTOM EVENT:</Text>
+                            <View style={styles.customEventRow}>
+                                <TextInput
+                                    style={styles.customEventInput}
+                                    placeholder="e.g. 4x50m Medley Relay, 60m Hurdles..."
+                                    placeholderTextColor="#64748B"
+                                    value={customEventInput}
+                                    onChangeText={setCustomEventInput}
+                                />
+                                <TouchableOpacity
+                                    style={[
+                                        styles.customEventApplyBtn,
+                                        !customEventInput.trim() && { opacity: 0.5 },
+                                    ]}
+                                    disabled={!customEventInput.trim()}
+                                    onPress={() => {
+                                        if (customEventInput.trim()) {
+                                            handleSelectEvent(customEventInput.trim());
+                                            setCustomEventInput("");
+                                        }
+                                    }}
+                                    activeOpacity={0.8}
+                                >
+                                    <Text style={styles.customEventApplyText}>Apply</Text>
+                                </TouchableOpacity>
+                            </View>
+                        </View>
+                    </View>
+                </View>
+            </Modal>
+            {/* SPORT SELECTOR MODAL */}
+            <Modal
+                visible={showSportSelectorModal}
+                transparent={true}
+                animationType="fade"
+                onRequestClose={() => setShowSportSelectorModal(false)}
+            >
+                <TouchableOpacity
+                    style={{
+                        flex: 1,
+                        backgroundColor: "rgba(0,0,0,0.75)",
+                        justifyContent: "center",
+                        alignItems: "center",
+                        padding: 20,
+                    }}
+                    activeOpacity={1}
+                    onPress={() => setShowSportSelectorModal(false)}
+                >
+                    <TouchableOpacity
+                        style={{
+                            width: "100%",
+                            maxWidth: 360,
+                            backgroundColor: "#0A1120",
+                            borderRadius: 16,
+                            borderColor: "rgba(0, 229, 255, 0.3)",
+                            borderWidth: 1,
+                            padding: 20,
+                        }}
+                        activeOpacity={1}
+                    >
+                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                            <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "800" }}>CHANGE SPORT</Text>
+                            <TouchableOpacity onPress={() => setShowSportSelectorModal(false)}>
+                                <Ionicons name="close" size={20} color="#8E9BAE" />
+                            </TouchableOpacity>
+                        </View>
+                        <Text style={{ color: "#8E9BAE", fontSize: 12, marginBottom: 14 }}>
+                            Select the sport for this scoresheet to apply the correct stats schema and scoreboard.
+                        </Text>
+                        {loadingSports && adminSports.length === 0 ? (
+                            <View style={{ paddingVertical: 20, alignItems: "center" }}>
+                                <ActivityIndicator size="small" color="#00E5FF" />
+                                <Text style={{ color: "#8E9BAE", fontSize: 13, marginTop: 8 }}>Fetching sports configurations...</Text>
+                            </View>
+                        ) : adminSports.length === 0 ? (
+                            <View style={{ paddingVertical: 20, alignItems: "center" }}>
+                                <Text style={{ color: "#8E9BAE", fontSize: 13 }}>No active sports configured by system admin.</Text>
+                            </View>
+                        ) : (
+                            adminSports.map((s) => {
+                                const cleanEffective = detectedEffectiveSport.toUpperCase().replace(/[^A-Z0-9]/g, "");
+                                const cleanOption = s.id.toUpperCase().replace(/[^A-Z0-9]/g, "");
+                                const isSelected = cleanEffective.includes(cleanOption) || cleanOption.includes(cleanEffective);
+                                return (
+                                    <TouchableOpacity
+                                        key={s.id}
+                                        style={{
+                                            flexDirection: "row",
+                                            alignItems: "center",
+                                            justifyContent: "space-between",
+                                            paddingVertical: 11,
+                                            paddingHorizontal: 14,
+                                            borderRadius: 10,
+                                            marginBottom: 8,
+                                            backgroundColor: isSelected ? "rgba(0, 229, 255, 0.15)" : "rgba(255,255,255,0.04)",
+                                            borderColor: isSelected ? "#00E5FF" : "transparent",
+                                            borderWidth: 1,
+                                        }}
+                                        onPress={() => {
+                                            setOverrideSport(s.id);
+                                            setShowSportSelectorModal(false);
+                                        }}
+                                    >
+                                        <View style={{ flexDirection: "row", alignItems: "center" }}>
+                                            <Ionicons name={s.icon as any} size={18} color={isSelected ? "#00E5FF" : "#FFFFFF"} style={{ marginRight: 10 }} />
+                                            <Text style={{ color: isSelected ? "#00E5FF" : "#FFFFFF", fontSize: 14, fontWeight: isSelected ? "700" : "500" }}>
+                                                {s.label}
+                                            </Text>
+                                        </View>
+                                        {isSelected && <Ionicons name="checkmark-circle" size={18} color="#00E5FF" />}
+                                    </TouchableOpacity>
+                                );
+                            })
+                        )}
+                    </TouchableOpacity>
+                </TouchableOpacity>
+            </Modal>
+            {/* FULLSCREEN ZOOMABLE SCORESHEET VIEWER */}
+            <ScoresheetViewerModal
+                visible={showScoresheetViewer}
+                imageUrl={currentScoresheetUrl}
+                title={currentActiveMatch.file_name || rawOCRData?.file_name || "Original Scoresheet"}
+                subtitle={`${sportDisplayName} • ${currentActiveMatch.team_name || "Scoresheet"}`}
+                onClose={() => setShowScoresheetViewer(false)}
+            />
         </View>
     );
 }

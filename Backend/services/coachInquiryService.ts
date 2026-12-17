@@ -1,4 +1,5 @@
 import { db } from '../utils/firebaseAdmin';
+import { serverCache } from '../utils/cache';
 import {
   CoachPublicProfile,
   RecruitmentInquiry,
@@ -82,7 +83,7 @@ export async function getPublicCoachProfile(coachId: string): Promise<CoachPubli
     if (!userDoc.exists) {
       userDoc = await db.collection('Users').doc(canonicalCoachId).get();
     }
-    if (userDoc.exists && userDoc.data()?.role === 'Coach') {
+    if (userDoc.exists && String(userDoc.data()?.role || '').toLowerCase() === 'coach') {
       coachData = {
         coach_id: canonicalCoachId,
         user_id: rawUid,
@@ -110,13 +111,25 @@ export async function getPublicCoachProfile(coachId: string): Promise<CoachPubli
   let professionalDocuments = coachData.professional_documents || coachData.uploaded_documents || [];
   let sportType = coachData.sport_type || '';
   let avatarUrl = coachData.avatar_url || coachData.profile_image || null;
+  let coachStatus = coachData.status || '';
+  let coachAccountStatus = coachData.account_status || '';
+  let rejectionReason = coachData.rejection_reason || null;
 
   const lookupIds = [coachData.user_id, rawUid, canonicalCoachId, coachId].filter(Boolean) as string[];
   for (const uid of lookupIds) {
-    if (fullName && firstName && email && institution && regionalAffiliation && nationalLeague && avatarUrl && sportType && credentials.length) break;
+    const hasStatus = Boolean(coachStatus || coachAccountStatus);
+    if (fullName && firstName && email && institution && regionalAffiliation && nationalLeague && avatarUrl && sportType && credentials.length && hasStatus) break;
     const userDoc = await db.collection('Users').doc(uid).get();
     if (userDoc.exists) {
       const u = userDoc.data()!;
+      const uStatusLower = String(u.status || u.account_status || '').toLowerCase();
+      if (uStatusLower === 'rejected' || uStatusLower === 'declined' || !coachStatus) {
+        coachStatus = u.status || coachStatus;
+      }
+      if (uStatusLower === 'rejected' || uStatusLower === 'declined' || !coachAccountStatus) {
+        coachAccountStatus = u.account_status || coachAccountStatus;
+      }
+      rejectionReason = rejectionReason || u.rejection_reason || null;
       firstName = firstName || u.first_name || '';
       lastName = lastName || u.last_name || '';
       fullName = fullName || u.full_name || '';
@@ -222,6 +235,9 @@ export async function getPublicCoachProfile(coachId: string): Promise<CoachPubli
     certifications: credentials,
     credentials: credentials,
     uploaded_documents: uploadedDocuments,
+    status: coachStatus || undefined,
+    account_status: coachAccountStatus || undefined,
+    rejection_reason: rejectionReason,
     metric_logs: totalMatches,
     system_statistics: {
       total_athletes: totalAthletes,
@@ -259,6 +275,32 @@ export async function submitRecruitmentInquiry(
   const canonicalAthleteId = athleteId.startsWith('ath_') ? athleteId : `ath_${athleteId}`;
   const athleteIds = Array.from(new Set([athleteId, rawAthleteUid, canonicalAthleteId].filter(Boolean)));
   const coachIds = Array.from(new Set([coachId, coachProfile.coach_id, coachProfile.user_id].filter(Boolean)));
+
+  // Cross-sport validation check: Athlete primary sport must match coach sport
+  let athleteSport = '';
+  const [athProfDoc, athUserDoc] = await Promise.all([
+    db.collection('Athlete_Profiles').doc(rawAthleteUid).get().catch(() => null),
+    db.collection('Users').doc(rawAthleteUid).get().catch(() => null),
+  ]);
+  if (athProfDoc && athProfDoc.exists) {
+    const d = athProfDoc.data();
+    athleteSport = d?.sport_type || d?.sport_category || d?.sports_type || d?.category || '';
+  }
+  if (!athleteSport && athUserDoc && athUserDoc.exists) {
+    const d = athUserDoc.data();
+    athleteSport = d?.sport_type || d?.sport_category || d?.category || '';
+  }
+
+  const normSport = (s: string) => s.toLowerCase().replace(/&/g, 'and').replace(/\s+/g, '').trim();
+  const aSport = normSport(athleteSport);
+  const cSport = normSport(coachProfile.sport_type || (coachProfile as any).sport || (coachProfile as any).sports_focus || '');
+
+  if (aSport && cSport && cSport !== 'all' && aSport !== cSport && !aSport.includes(cSport) && !cSport.includes(aSport)) {
+    throw new ServiceError(
+      'Cannot Inquire with Different Sport. Change your sport in profile page to proceed.',
+      400
+    );
+  }
 
   // 2. Rate Limit Check: Max 10 requests/day per athlete
   const oneDayAgoMs = Date.now() - 24 * 60 * 60 * 1000;
@@ -307,15 +349,24 @@ export async function submitRecruitmentInquiry(
   // 5. Create new inquiry document in Scouting_Registry
   const scoutId = `inq_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const now = new Date().toISOString();
+  const rawCoachUid = coachId.replace(/^coach_/, '');
+  const canonicalCoachId = coachId.startsWith('coach_') ? coachId : `coach_${rawCoachUid}`;
 
-  const inquiry: RecruitmentInquiry = {
+  const inquiry: any = {
     scout_id: scoutId,
     inquiry_id: scoutId,
     athlete_id: athleteId,
     coach_scout_id: coachId,
+    coach_id: canonicalCoachId,
+    raw_coach_id: rawCoachUid,
+    coach_name: coachProfile.full_name,
+    current_institution: coachProfile.current_institution,
+    sport_type: coachProfile.sport_type,
     initiated_by: athleteId, // Athlete sent the inquiry
     offer_message: message ? message.trim() : null,
+    message: message ? message.trim() : null,
     offer_status: 'Sent', // Default status matches manuscript
+    status: 'Sent',
     decline_reason: null,
     date_initiated: now,
     updated_at: now,
@@ -350,14 +401,6 @@ export async function submitRecruitmentInquiry(
     },
   }).catch(() => {});
 
-  // Emit push notification to coach with the full message
-  eventBus.emit(EVENTS.PUSH_NOTIFICATION, {
-    recipient_id: coachProfile.user_id,
-    type: 'RECRUITMENT_INQUIRY',
-    title: 'New Recruitment Inquiry Received',
-    message: `${athleteName} sent you a recruitment inquiry. Message: "${message ? message.trim() : 'No message attached'}"`,
-  });
-
   // Dispatch email notification to coach asynchronously
   if (coachProfile.email) {
     sendRecruitmentInquiryEmailService(
@@ -379,15 +422,23 @@ export async function getAthleteInquiries(athleteId: string): Promise<EnrichedIn
   const rawId = athleteId.replace(/^ath_/, '');
   const possibleAthleteIds = Array.from(new Set([athleteId, `ath_${rawId}`, rawId]));
 
-  const snapshot = await db
-    .collection('Scouting_Registry')
-    .where('athlete_id', 'in', possibleAthleteIds)
-    .get();
+  // Direct index query using athlete_id and athleteId
+  const [snapshotSnake, snapshotCamel] = await Promise.all([
+    db.collection('Scouting_Registry').where('athlete_id', 'in', possibleAthleteIds).get(),
+    db.collection('Scouting_Registry').where('athleteId', 'in', possibleAthleteIds).get().catch(() => null),
+  ]);
 
-  const inquiries: RecruitmentInquiry[] = [];
-  snapshot.forEach((doc) => {
-    inquiries.push(doc.data() as RecruitmentInquiry);
-  });
+  const docMap = new Map<string, RecruitmentInquiry>();
+  snapshotSnake.forEach((doc) => docMap.set(doc.id, doc.data() as RecruitmentInquiry));
+  if (snapshotCamel) {
+    snapshotCamel.forEach((doc) => docMap.set(doc.id, doc.data() as RecruitmentInquiry));
+  }
+
+  if (docMap.size === 0) {
+    return [];
+  }
+
+  const inquiries = Array.from(docMap.values());
 
   // Enrich with coach information in parallel
   const coachIds = Array.from(new Set(inquiries.map((inq) => inq.coach_scout_id).filter(Boolean)));
@@ -423,6 +474,110 @@ export async function getAthleteInquiries(athleteId: string): Promise<EnrichedIn
 }
 
 /**
+ * Retrieve incoming recruitment inquiries and sent proposals for a Coach.
+ * Guarantees resolution for both raw Auth UIDs and canonical 'coach_' prefixed IDs,
+ * supporting third-party OAuth (Google/Facebook) and standard email/password logins.
+ */
+export async function getCoachInquiries(coachId: string): Promise<any[]> {
+  const rawId = coachId.replace(/^coach_/, '');
+  const canonicalCoachId = coachId.startsWith('coach_') ? coachId : `coach_${rawId}`;
+  const possibleCoachIds = Array.from(new Set([coachId, canonicalCoachId, rawId].filter(Boolean)));
+
+  // Query canonical Scouting_Registry across coachId, coach_scout_id, and coach_id
+  const [snapScout, snapCoachId, snapSnakeCoachId] = await Promise.all([
+    db.collection('Scouting_Registry').where('coach_scout_id', 'in', possibleCoachIds).get().catch(() => null),
+    db.collection('Scouting_Registry').where('coachId', 'in', possibleCoachIds).get().catch(() => null),
+    db.collection('Scouting_Registry').where('coach_id', 'in', possibleCoachIds).get().catch(() => null),
+  ]);
+
+  const docMap = new Map<string, any>();
+  [snapScout, snapCoachId, snapSnakeCoachId].forEach((snap) => {
+    if (snap && !snap.empty) {
+      snap.forEach((d) => {
+        if (!docMap.has(d.id)) {
+          docMap.set(d.id, { id: d.id, scout_id: d.id, ...d.data() });
+        }
+      });
+    }
+  });
+
+  if (docMap.size === 0) {
+    return [];
+  }
+
+  const rawInquiries = Array.from(docMap.values());
+
+  // Enrich with athlete details (first_name, last_name, avatar_url, sport_type, position, etc.)
+  const athleteIds = Array.from(new Set(rawInquiries.map((inq) => inq.athlete_id || inq.athleteId).filter(Boolean)));
+  const athleteMap = new Map<string, any>();
+
+  await Promise.all(
+    athleteIds.map(async (athId) => {
+      const rawAth = String(athId).replace(/^ath_/, '');
+      const [uDoc, aDoc] = await Promise.all([
+        db.collection('Users').doc(rawAth).get().catch(() => null),
+        db.collection('Athlete_Profiles').doc(`ath_${rawAth}`).get().catch(() => null),
+      ]);
+      const uData = uDoc && uDoc.exists ? uDoc.data() : {};
+      const aData = aDoc && aDoc.exists ? aDoc.data() : {};
+      const firstName = uData?.first_name || aData?.first_name || 'Athlete';
+      const lastName = uData?.last_name || aData?.last_name || '';
+      const fullName = uData?.full_name || aData?.full_name || `${firstName} ${lastName}`.trim();
+      athleteMap.set(athId, {
+        athlete_id: athId,
+        user_id: rawAth,
+        first_name: firstName,
+        last_name: lastName,
+        full_name: fullName,
+        email: uData?.email || aData?.email || '',
+        avatar_url: aData?.avatar_url || uData?.avatar_url || '',
+        sport_type: aData?.sport_type || uData?.sport_type || 'Basketball',
+        position: aData?.position || 'Player',
+        province: aData?.province || uData?.province || 'Camarines Sur',
+        current_institution: aData?.current_institution || uData?.current_institution || 'Varsity',
+      });
+    })
+  );
+
+  const enriched = rawInquiries.map((inq) => {
+    const athId = inq.athlete_id || inq.athleteId;
+    const ath = athleteMap.get(athId) || {};
+    const athleteName = ath.full_name || inq.athlete_name || 'Athlete';
+    const sport = inq.sport_type || inq.sport_category || ath.sport_type || 'Basketball';
+    const isSentByCoach = inq.initiated_by === coachId || inq.initiated_by === rawId || inq.initiated_by === canonicalCoachId;
+
+    return {
+      ...inq,
+      inquiry_id: inq.scout_id || inq.inquiry_id || inq.id,
+      scout_id: inq.scout_id || inq.inquiry_id || inq.id,
+      coachId: canonicalCoachId,
+      coach_id: canonicalCoachId,
+      coach_scout_id: inq.coach_scout_id || canonicalCoachId,
+      athlete_id: athId,
+      athleteId: athId,
+      athlete_name: athleteName,
+      athlete_details: ath,
+      sport_category: sport,
+      sport_type: sport,
+      is_sender: isSentByCoach,
+      sender_role: isSentByCoach ? 'Coach' : 'Athlete',
+      title: isSentByCoach ? `Recruitment Proposal to ${athleteName}` : `Inquiry from ${athleteName}`,
+      headline: isSentByCoach ? `Proposal Sent to ${athleteName}` : `New Inquiry from ${athleteName}`,
+      message: inq.offer_message || inq.message || (isSentByCoach ? `Recruitment offer submitted.` : `${athleteName} is interested in joining your team.`),
+      message_body: inq.offer_message || inq.message || (isSentByCoach ? `Recruitment offer submitted.` : `${athleteName} is interested in joining your team.`),
+      status: (inq.offer_status || inq.status || 'Sent').toUpperCase(),
+      offer_status: (inq.offer_status || inq.status || 'Sent').toUpperCase(),
+      date_initiated: inq.date_initiated || inq.created_at || inq.updated_at || new Date().toISOString(),
+      actionable: !isSentByCoach,
+    };
+  });
+
+  return enriched.sort(
+    (a, b) => new Date(b.date_initiated || b.updated_at).getTime() - new Date(a.date_initiated || a.updated_at).getTime()
+  );
+}
+
+/**
  * Response to a recruitment inquiry (Coach or Athlete).
  */
 export async function respondToRecruitmentInquiry(
@@ -434,13 +589,32 @@ export async function respondToRecruitmentInquiry(
   let docRef = db.collection('Scouting_Registry').doc(inquiryId);
   let doc = await docRef.get();
   if (!doc.exists) {
+    // If a notification ID was passed, look up the real scout inquiry ID
+    if (inquiryId.startsWith('notif_')) {
+      const notifDoc = await db.collection('Notifications').doc(inquiryId).get();
+      if (notifDoc.exists) {
+        const notifData = notifDoc.data() || {};
+        const realScoutId = notifData.metadata?.scout_id || notifData.inquiry_id || notifData.scout_id;
+        if (realScoutId && realScoutId !== inquiryId) {
+          return respondToRecruitmentInquiry(realScoutId, userId, responseStatus, declineReason);
+        }
+      }
+    }
+
     const fallbackRef = db.collection('Recruitment_Inquiries').doc(inquiryId);
     const fallbackDoc = await fallbackRef.get();
     if (fallbackDoc.exists) {
       docRef = fallbackRef;
       doc = fallbackDoc;
     } else {
-      throw new ServiceError(`Inquiry '${inquiryId}' not found.`, 404);
+      const inqRef = db.collection('inquiries').doc(inquiryId);
+      const inqDoc = await inqRef.get();
+      if (inqDoc.exists) {
+        docRef = inqRef;
+        doc = inqDoc;
+      } else {
+        throw new ServiceError(`Inquiry '${inquiryId}' not found.`, 404);
+      }
     }
   }
 
@@ -454,6 +628,31 @@ export async function respondToRecruitmentInquiry(
   };
 
   await docRef.set(updates, { merge: true });
+
+  // Sync status to any related notification documents in Firestore
+  try {
+    const notifsSnap = await db.collection('Notifications')
+      .where('metadata.scout_id', '==', inquiryId)
+      .get()
+      .catch(() => null);
+    if (notifsSnap && !notifsSnap.empty) {
+      const batch = db.batch();
+      notifsSnap.forEach((d) => {
+        batch.set(d.ref, {
+          status: responseStatus.toUpperCase(),
+          offer_status: responseStatus.toUpperCase(),
+          is_read: true,
+          updated_at: now,
+        }, { merge: true });
+      });
+      await batch.commit().catch(() => null);
+    }
+    const rawAth = String(inqData.athlete_id || '').replace(/^ath_/, '');
+    const rawCoach = String(inqData.coach_scout_id || inqData.coach_id || '').replace(/^coach_/, '');
+    serverCache.invalidateTags([`notifs_${rawAth}`, `notifs_${rawCoach}`, `notifs_list_${rawAth}`, `notifs_list_${rawCoach}`]);
+  } catch (notifSyncErr) {
+    console.warn('Failed syncing notification status:', notifSyncErr);
+  }
 
   // If accepted, update Coach's athletes_managed array and trigger real-time notification
   if (responseStatus === 'Accepted') {
@@ -490,15 +689,20 @@ export async function respondToRecruitmentInquiry(
     if (coachId) {
       const canonicalCoachId = String(coachId).startsWith('coach_') ? coachId : `coach_${coachId}`;
       const rawCoachId = String(coachId).replace(/^coach_/, '');
+      const canonicalAthId = athleteId.startsWith('ath_') ? athleteId : `ath_${athleteId}`;
 
       const updateCoachDoc = async (ref: FirebaseFirestore.DocumentReference) => {
         const snap = await ref.get().catch(() => null);
         if (snap && snap.exists) {
-          const currentManaged: any[] = Array.isArray(snap.data()?.athletes_managed) ? snap.data()!.athletes_managed : [];
-          const exists = currentManaged.some((m: any) => (m.athlete_id && m.athlete_id === athleteId) || m === athleteId || (m.user_id && m.user_id === rawAthUid));
+          const data = snap.data() || {};
+          const currentAthletesManaged: any[] = Array.isArray(data.athletes_managed) ? data.athletes_managed : [];
+          const currentAthleteManaged: any[] = Array.isArray(data.athlete_managed) ? data.athlete_managed : [];
+          const exists = currentAthletesManaged.some((m: any) => (m.athlete_id && (m.athlete_id === athleteId || m.athlete_id === canonicalAthId)) || m === athleteId || (m.user_id && m.user_id === rawAthUid) || m === canonicalAthId) ||
+                         currentAthleteManaged.some((m: any) => m === canonicalAthId || m === athleteId || m === rawAthUid);
           if (!exists) {
             await ref.set({
-              athletes_managed: [...currentManaged, athleteEntry],
+              athletes_managed: [...currentAthletesManaged, athleteEntry],
+              athlete_managed: Array.from(new Set([...currentAthleteManaged, canonicalAthId])),
               updated_at: now,
             }, { merge: true }).catch(() => null);
           }
@@ -522,7 +726,31 @@ export async function respondToRecruitmentInquiry(
         .catch(() => null);
 
       if (teamsSnap && !teamsSnap.empty) {
-        const teamDoc = teamsSnap.docs[0];
+        // Find best target team:
+        // 1. Specified team in inqData
+        // 2. Matching sport type (prefer active varsity team over mock/varsity placeholder)
+        // 3. Fallback
+        let targetTeamDoc = inqData.team_id
+          ? teamsSnap.docs.find((d) => d.id === inqData.team_id || d.data().team_id === inqData.team_id)
+          : null;
+
+        if (!targetTeamDoc) {
+          const matchingSportDocs = teamsSnap.docs.filter((d) => {
+            const tSport = String(d.data().sport_type || '').toUpperCase();
+            const aSport = String(sportType || '').toUpperCase();
+            return tSport.includes(aSport) || aSport.includes(tSport);
+          });
+          if (matchingSportDocs.length > 0) {
+            targetTeamDoc = matchingSportDocs.find((d) => {
+              const name = String(d.data().team_name || '').toLowerCase();
+              return !name.includes('atleta varsity') && Array.isArray(d.data().roster_list) && d.data().roster_list.length > 0;
+            }) || matchingSportDocs[0];
+          } else {
+            targetTeamDoc = teamsSnap.docs[0];
+          }
+        }
+
+        const teamDoc = targetTeamDoc;
         coachTeamId = teamDoc.id;
         const teamData = teamDoc.data();
         coachTeamName = teamData.team_name || teamData.name || '';
@@ -531,12 +759,18 @@ export async function respondToRecruitmentInquiry(
         const currentRoster: any[] = Array.isArray(teamData.roster_list) ? teamData.roster_list : [];
         const inRoster = currentRoster.some((r: any) => {
           const rId = typeof r === 'string' ? r : (r.athlete_id || r.user_id || r.id);
-          return rId === athleteId || rId === rawAthUid || rId === `ath_${rawAthUid}`;
+          return rId === athleteId || rId === rawAthUid || rId === canonicalAthId;
         });
         if (!inRoster) {
+          const formattedAthleteEntry = {
+            ...athleteEntry,
+            athlete_id: canonicalAthId,
+            user_id: rawAthUid,
+          };
           await teamDoc.ref.set({
-            roster_list: [...currentRoster, athleteEntry],
-            roster_athletes: Array.isArray(teamData.roster_athletes) ? [...teamData.roster_athletes, athleteId] : [athleteId],
+            roster_list: [...currentRoster, formattedAthleteEntry],
+            roster_athletes: Array.from(new Set([...(teamData.roster_athletes || []), canonicalAthId, rawAthUid])),
+            athlete_count: currentRoster.length + 1,
             updated_at: now,
           }, { merge: true }).catch(() => null);
         }
@@ -638,4 +872,72 @@ export async function respondToRecruitmentInquiry(
 }
 
 export const respondToInquiry = respondToRecruitmentInquiry;
+
+/**
+ * Retrieve the distinct list of sports offered by currently registered and active/approved coaches.
+ * Dynamic filtering across coach profiles and coach users in Firestore.
+ */
+export async function getActiveCoachSportsService(): Promise<string[]> {
+  try {
+    const [coachProfilesSnap, usersSnap] = await Promise.all([
+      db.collection('Coach_Profiles').get().catch(() => null),
+      db.collection('Users').where('role', 'in', ['Coach', 'coach', 'COACH']).get().catch(() => null),
+    ]);
+
+    const activeSportsSet = new Set<string>();
+
+    const checkAndAddSport = (data: any) => {
+      if (!data) return;
+      const status = String(data.status || '').toLowerCase();
+      const accStatus = String(data.account_status || '').toLowerCase();
+      const isApproved = Boolean(data.is_approved || data.isApproved);
+      const isVerified = Boolean(data.is_verified || data.isVerified);
+
+      // Exclude suspended, rejected, or disabled accounts
+      if (
+        status === 'rejected' ||
+        status === 'disabled' ||
+        status === 'banned' ||
+        status === 'inactive' ||
+        accStatus === 'inactive' ||
+        accStatus === 'disabled'
+      ) {
+        return;
+      }
+
+      // Check active / verified / approved gating
+      const isActive =
+        status === 'approved' ||
+        status === 'verified' ||
+        accStatus === 'active' ||
+        isApproved ||
+        isVerified;
+
+      if (!isActive) return;
+
+      const rawSport = String(data.sport_type || data.sports_focus || data.sport || '').trim();
+      if (!rawSport) return;
+
+      // Standardize sport naming (e.g. "Track & Field" -> "TRACK AND FIELD")
+      let normalized = rawSport.toUpperCase().replace(/&/g, 'AND').replace(/\s+/g, ' ').trim();
+      if (normalized && normalized !== 'ALL') {
+        activeSportsSet.add(normalized);
+      }
+    };
+
+    if (coachProfilesSnap && !coachProfilesSnap.empty) {
+      coachProfilesSnap.docs.forEach((doc) => checkAndAddSport(doc.data()));
+    }
+
+    if (usersSnap && !usersSnap.empty) {
+      usersSnap.docs.forEach((doc) => checkAndAddSport(doc.data()));
+    }
+
+    return Array.from(activeSportsSet).sort();
+  } catch (error) {
+    console.error('getActiveCoachSportsService error:', error);
+    return [];
+  }
+}
+
 

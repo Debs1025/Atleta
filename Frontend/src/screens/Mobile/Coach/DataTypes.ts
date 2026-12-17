@@ -20,6 +20,8 @@ export interface CoachProfileState {
   last_name: string;
   full_name: string;
   email: string;
+  contact_number?: string;
+  phoneNumber?: string;
   role_title: string; // e.g., "BASKETBALL COACH"
   sports_focus: 'BASKETBALL' | 'SWIMMING' | 'TRACK AND FIELD' | 'VOLLEYBALL' | 'PICKLEBALL' | string;
   avatar_url?: string;
@@ -48,6 +50,8 @@ export const DEFAULT_COACH_PROFILE: CoachProfileState = {
   last_name: "",
   full_name: "Coach",
   email: "",
+  contact_number: "",
+  phoneNumber: "",
   role_title: "COACH",
   sports_focus: "BASKETBALL",
   current_institution: "",
@@ -89,6 +93,7 @@ export interface RosterAthlete {
   jersey_number: string;
   sport_type: string;
   is_eligibility_verified: boolean;
+  event_type?: string;
   event_distance?: string;
   stroke_style?: string;
   avatar_url?: string;
@@ -107,6 +112,18 @@ export interface RosterAthlete {
   workload_analytics?: any;
   eligibility_documents?: any;
   documents?: any;
+  player_status?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
+  playerStatus?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
+  injury_notes?: string;
+  injuryNotes?: string;
+  excel_tags?: string[];
+  excelTags?: string[];
+  specialties?: string[];
+  team_id?: string;
+  team_name?: string;
+  team_ids?: string[];
+  team_names?: string[];
+  teams?: { team_id: string; team_name: string }[];
 }
 
 export interface Team {
@@ -135,6 +152,7 @@ export interface AthleteItem {
   grad_class: string; // e.g. "Class of 2025"
   primary_position: string; // e.g. "Point Guard"
   jersey_number?: string;
+  event_type?: string;
   event_distance?: string;
   stroke_style?: string;
   is_verified: boolean;
@@ -219,6 +237,8 @@ export interface AthletePerformanceProfile {
   athlete_id: string;
   user_id: string;
   full_name: string;
+  avatar_url?: string;
+  profile_image?: string;
   birthdate: string; // e.g. "March 12, 2006"
   position_or_event: string; // e.g. "Point Guard", "200m Swimmer"
   location_province: string; // e.g. "Camaligan, PHI"
@@ -292,10 +312,22 @@ export interface AthletePerformanceProfile {
     residency_verified: boolean;
   };
   workload_analytics: WorkloadTargetState;
+  player_status?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
+  playerStatus?: 'Active' | 'Injured' | 'Prone to Injury' | 'Recovering' | 'Day-to-Day' | string;
+  injury_notes?: string;
+  injuryNotes?: string;
+  excel_tags?: string[];
+  excelTags?: string[];
+  specialties?: string[];
 }
 
 export interface MatchHistoryItem {
   match_id: string;
+  team_id?: string;
+  coach_id?: string;
+  logged_by_coach_id?: string;
+  assigned_coaches?: string[];
+  coaching_staff?: string[];
   sport_category: 'BASKETBALL' | 'SWIMMING' | 'TRACK AND FIELD' | 'VOLLEYBALL' | 'PICKLEBALL' | string;
   event_or_opponent: string; // e.g. "vs. BLUE EAGLES", "100m Freestyle", "200M DASH (REGIONAL)"
   date_formatted: string; // e.g. "OCT 24", "SEPT 29"
@@ -303,25 +335,27 @@ export interface MatchHistoryItem {
   result_badge_text: string; // e.g. "RESULT W", "RESULT 1ST", "RESULT 3rd"
   score_or_time_summary: string; // e.g. "98 - 92", "54.12s - 1st Place", "23.45s - 1st Place"
   is_official: boolean;
+  match_date?: string;
   full_date?: string; // e.g. "May 24, 2024"
+  game_name?: string;
+  match_name?: string;
   game_type?: string; // e.g. "TUNE UP GAME", "FINALS"
+  location?: string;
   entries_count?: number;
   home_team?: string;
   away_team?: string;
   home_score?: number;
   away_score?: number;
+  athlete_ids?: string[];
+  roster_athletes?: string[];
   leaderboard_entries?: {
     rank: number;
     name: string;
     detail?: string;
     time_or_score: string;
   }[];
-  player_stats?: {
-    name: string;
-    pts: number;
-    ast: number;
-    reb: number;
-  }[];
+  player_stats?: any[];
+  playerStats?: any[];
   coach_notes?: string[];
 }
 

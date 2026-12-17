@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   View,
   Text,
+  Image,
   TouchableOpacity,
   ScrollView,
   TextInput,
@@ -10,6 +11,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDiscovery } from './DiscoveryContext';
 import { styles } from './styles/ranking';
+import { AtletaAvatar } from '../../../../components/AtletaAvatar';
 import {
   AthleteDiscoveryItem,
   SportCategoryFilter,
@@ -17,6 +19,8 @@ import {
   SPORT_METRICS,
   RankingSortMetric,
   getDefaultMetricForSport,
+  athleteHasSport,
+  resolveAthleteForSport,
 } from './discoveryTypes';
 import { AdvancedFilterModal } from './AdvancedFilterModal';
 import { getSportsOfflineFirst } from '../../../../services/firebaseClient';
@@ -58,7 +62,21 @@ export const RankingPage: React.FC<RankingProps> = ({
     setAdvancedFilters,
     resetAdvancedFilters,
     activeFilterCount,
+    scoutingProposals,
   } = useDiscovery();
+
+  const scoutList = useMemo(() => {
+    const list = new Set<string>();
+    (scoutingProposals || []).forEach((p) => {
+      const raw = String(p.athlete_id || (p as any).id || '').trim();
+      if (raw) {
+        list.add(raw);
+        list.add(raw.replace(/^ath_/, ''));
+        list.add(`ath_${raw.replace(/^ath_/, '')}`);
+      }
+    });
+    return list;
+  }, [scoutingProposals]);
 
   const sourceAthletes = (rankingAthletes && rankingAthletes.length > 0) ? rankingAthletes : athletes;
 
@@ -139,23 +157,12 @@ export const RankingPage: React.FC<RankingProps> = ({
 
   const normSport = (s: string) => (s || '').toUpperCase().replace(/&/g, 'AND').replace(/\s+/g, '').trim();
 
-  // Dynamic ranking and filtering logic across ALL athletes (including those with coaches)
+  // Dynamic ranking and filtering logic across ALL athletes (supports multi-sport athletes)
   const allRankedAthletes = useMemo(() => {
-    const selNorm = normSport(selectedSport);
-
     return sourceAthletes
-      .filter((a) => {
-        const athNorm = normSport(a.sport_category);
-        let sportMatches = false;
-        if (selNorm.includes('SWIM')) sportMatches = athNorm.includes('SWIM');
-        else if (selNorm.includes('TRACK') || selNorm.includes('FIELD')) sportMatches = athNorm.includes('TRACK') || athNorm.includes('FIELD');
-        else if (selNorm.includes('BASKET')) sportMatches = athNorm.includes('BASKET') || !athNorm;
-        else sportMatches = athNorm === selNorm;
-
-        if (!sportMatches) return false;
-
-        return matchesAthleteFilters(a, advancedFilters, localSearch);
-      })
+      .filter((a) => athleteHasSport(a, selectedSport))
+      .map((a) => resolveAthleteForSport(a, selectedSport))
+      .filter((a) => matchesAthleteFilters(a, advancedFilters, localSearch))
       .sort((a, b) => {
         if (effectiveMetric === 'PPG') {
           const diff = Number(b.stats?.ppg || 0) - Number(a.stats?.ppg || 0);
@@ -183,25 +190,25 @@ export const RankingPage: React.FC<RankingProps> = ({
           return Number(b.stats?.ppg || 0) - Number(a.stats?.ppg || 0);
         }
         if (effectiveMetric === 'TIME_50M') {
-          return parseTimeToSeconds(a.stats?.times_50m_free) - parseTimeToSeconds(b.stats?.times_50m_free);
+          return parseTimeToSeconds(a.stats?.times_50m_free || a.stats?.pb_50m_free || a.averages?.pb_50m_free) - parseTimeToSeconds(b.stats?.times_50m_free || b.stats?.pb_50m_free || b.averages?.pb_50m_free);
         }
         if (effectiveMetric === 'TIME_100M') {
-          return parseTimeToSeconds(a.stats?.times_100m) - parseTimeToSeconds(b.stats?.times_100m);
+          return parseTimeToSeconds(a.stats?.times_100m || a.stats?.pb_100m || a.stats?.pb_100m_free || a.averages?.pb_100m || a.averages?.pb_100m_free) - parseTimeToSeconds(b.stats?.times_100m || b.stats?.pb_100m || b.stats?.pb_100m_free || b.averages?.pb_100m || b.averages?.pb_100m_free);
         }
         if (effectiveMetric === 'TIME_200M') {
-          return parseTimeToSeconds(a.stats?.times_200m) - parseTimeToSeconds(b.stats?.times_200m);
+          return parseTimeToSeconds(a.stats?.times_200m || a.stats?.pb_200m || a.averages?.pb_200m) - parseTimeToSeconds(b.stats?.times_200m || b.stats?.pb_200m || b.averages?.pb_200m);
         }
         if (effectiveMetric === 'TIME_400M') {
-          return parseTimeToSeconds(a.stats?.times_400m) - parseTimeToSeconds(b.stats?.times_400m);
+          return parseTimeToSeconds(a.stats?.times_400m || a.stats?.pb_400m || a.averages?.pb_400m) - parseTimeToSeconds(b.stats?.times_400m || b.stats?.pb_400m || b.averages?.pb_400m);
         }
         if (effectiveMetric === 'SPIKE_KILLS') {
-          return Number(b.stats?.spike_kills || 0) - Number(a.stats?.spike_kills || 0);
+          return Number(b.stats?.kills ?? b.stats?.spike_kills ?? b.stats?.ppg ?? 0) - Number(a.stats?.kills ?? a.stats?.spike_kills ?? a.stats?.ppg ?? 0);
         }
         if (effectiveMetric === 'BLOCK_POINTS') {
-          return Number(b.stats?.block_points || 0) - Number(a.stats?.block_points || 0);
+          return Number(b.stats?.blocks ?? b.stats?.block_points ?? b.averages?.bpg ?? 0) - Number(a.stats?.blocks ?? a.stats?.block_points ?? a.averages?.bpg ?? 0);
         }
         if (effectiveMetric === 'SERVICE_ACES') {
-          return Number(b.stats?.service_aces || 0) - Number(a.stats?.service_aces || 0);
+          return Number(b.stats?.aces ?? b.stats?.service_aces ?? b.stats?.ast ?? 0) - Number(a.stats?.aces ?? a.stats?.service_aces ?? a.stats?.ast ?? 0);
         }
         if (effectiveMetric === 'POINTS_SCORED') {
           return Number(b.stats?.points_scored || 0) - Number(a.stats?.points_scored || 0);
@@ -235,6 +242,7 @@ export const RankingPage: React.FC<RankingProps> = ({
   };
 
   const getMetricDisplayValue = (athlete: AthleteDiscoveryItem): { main: string; sub: string } => {
+    const ath = athlete as any;
     switch (effectiveMetric) {
       case 'PPG':
         return {
@@ -254,27 +262,41 @@ export const RankingPage: React.FC<RankingProps> = ({
       case 'FG_PCT':
         return {
           main: `${athlete.stats?.fg_pct ?? 0}% FG`,
-          sub: `${athlete.stats?.ppg ?? 0} PPG • ${athlete.efficiency_pct ?? 75}% EFF`,
+          sub: `${athlete.stats?.ppg ?? 0} PPG • ${athlete.efficiency_pct ?? 0}% EFF`,
         };
-      case 'EFF':
+      case 'EFF': {
+        const sc = String(athlete.sport_category || '').toUpperCase();
+        let subText = `${athlete.calculated_per ?? 0} PER`;
+        if (sc.includes('VOLLEY')) {
+          const vDigs = athlete.stats?.digs ?? athlete.stats?.rpg ?? 0;
+          const vKills = athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0;
+          subText = `${vDigs} DIGS • ${vKills} KILLS`;
+        } else if (sc.includes('SWIM')) {
+          const t50 = athlete.stats?.times_50m_free || athlete.stats?.pb_50m_free || athlete.averages?.pb_50m_free;
+          subText = t50 ? `${t50} 50M` : 'SWIMMING';
+        } else if (sc.includes('TRACK') || sc.includes('FIELD')) {
+          const t100 = athlete.stats?.times_100m || athlete.stats?.pb_100m || athlete.averages?.pb_100m;
+          subText = t100 ? `${t100} 100M` : 'TRACK';
+        }
         return {
-          main: `${athlete.efficiency_pct ?? 75}% EFF`,
-          sub: `${athlete.calculated_per ?? 25} PER`,
+          main: `${athlete.efficiency_pct ?? 0}% EFF`,
+          sub: subText,
         };
+      }
       case 'SPIKE_KILLS':
         return {
-          main: `${athlete.stats?.spike_kills ?? 0} KILLS`,
-          sub: `${athlete.stats?.block_points ?? 0} BLOCKS • ${athlete.stats?.service_aces ?? 0} ACES`,
+          main: `${athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0} KILLS`,
+          sub: `${athlete.stats?.blocks ?? athlete.stats?.block_points ?? athlete.averages?.bpg ?? 0} BLOCKS • ${athlete.stats?.aces ?? athlete.stats?.service_aces ?? athlete.stats?.ast ?? 0} ACES`,
         };
       case 'BLOCK_POINTS':
         return {
-          main: `${athlete.stats?.block_points ?? 0} BLOCKS`,
-          sub: `${athlete.stats?.spike_kills ?? 0} KILLS • ${athlete.stats?.service_aces ?? 0} ACES`,
+          main: `${athlete.stats?.blocks ?? athlete.stats?.block_points ?? athlete.averages?.bpg ?? 0} BLOCKS`,
+          sub: `${athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0} KILLS • ${athlete.stats?.aces ?? athlete.stats?.service_aces ?? athlete.stats?.ast ?? 0} ACES`,
         };
       case 'SERVICE_ACES':
         return {
-          main: `${athlete.stats?.service_aces ?? 0} ACES`,
-          sub: `${athlete.stats?.spike_kills ?? 0} KILLS • ${athlete.stats?.block_points ?? 0} BLOCKS`,
+          main: `${athlete.stats?.aces ?? athlete.stats?.service_aces ?? athlete.stats?.ast ?? 0} ACES`,
+          sub: `${athlete.stats?.kills ?? athlete.stats?.spike_kills ?? athlete.stats?.ppg ?? 0} KILLS • ${athlete.stats?.blocks ?? athlete.stats?.block_points ?? athlete.averages?.bpg ?? 0} BLOCKS`,
         };
       case 'POINTS_SCORED':
         return {
@@ -293,29 +315,29 @@ export const RankingPage: React.FC<RankingProps> = ({
         };
       case 'TIME_50M':
         return {
-          main: athlete.stats?.times_50m_free || '24.8s',
-          sub: `${athlete.efficiency_pct ?? 85}% EFF`,
+          main: athlete.stats?.times_50m_free || (athlete as any).averages?.pb_50m_free || '-',
+          sub: athlete.efficiency_pct !== undefined && athlete.efficiency_pct !== null ? `${athlete.efficiency_pct}% EFF` : '-',
         };
       case 'TIME_100M':
         return {
-          main: athlete.stats?.times_100m || '10.9s',
-          sub: `${athlete.efficiency_pct ?? 85}% EFF`,
+          main: athlete.stats?.times_100m || (athlete as any).averages?.pb_100m || (athlete as any).averages?.pb_100m_free || '-',
+          sub: athlete.efficiency_pct !== undefined && athlete.efficiency_pct !== null ? `${athlete.efficiency_pct}% EFF` : '-',
         };
       case 'TIME_200M':
         return {
-          main: athlete.stats?.times_200m || '22.4s',
-          sub: `${athlete.efficiency_pct ?? 85}% EFF`,
+          main: athlete.stats?.times_200m || (athlete as any).averages?.pb_200m || '-',
+          sub: athlete.efficiency_pct !== undefined && athlete.efficiency_pct !== null ? `${athlete.efficiency_pct}% EFF` : '-',
         };
       case 'TIME_400M':
         return {
-          main: athlete.stats?.times_400m || '49.8s',
-          sub: `${athlete.efficiency_pct ?? 85}% EFF`,
+          main: athlete.stats?.times_400m || (athlete as any).averages?.pb_400m || '-',
+          sub: athlete.efficiency_pct !== undefined && athlete.efficiency_pct !== null ? `${athlete.efficiency_pct}% EFF` : '-',
         };
       case 'PER':
       default:
         return {
-          main: `${athlete.calculated_per ?? 25} PER`,
-          sub: `${athlete.efficiency_pct ?? 75}% EFF`,
+          main: athlete.calculated_per !== undefined && athlete.calculated_per !== null ? `${athlete.calculated_per} PER` : '-',
+          sub: athlete.efficiency_pct !== undefined && athlete.efficiency_pct !== null ? `${athlete.efficiency_pct}% EFF` : '-',
         };
     }
   };
@@ -448,24 +470,48 @@ export const RankingPage: React.FC<RankingProps> = ({
                   </View>
 
                   <View style={styles.athleteInfo}>
-                    <View style={styles.avatarCircle}>
-                      <Ionicons
-                        name={isTop1 ? 'trophy' : isTop2 ? 'medal' : isTop3 ? 'ribbon' : 'person'}
-                        size={16}
-                        color={isTop1 ? '#FFD700' : isTop2 ? '#E2E8F0' : isTop3 ? '#CD7F32' : '#00C8FF'}
-                      />
-                    </View>
+                    <AtletaAvatar
+                      url={athlete.avatar_url || (athlete as any).profile_image || (athlete as any).profile_picture || (athlete as any).photo_url}
+                      name={athlete.full_name || 'Athlete'}
+                      size={38}
+                    />
                     <View style={{ flex: 1 }}>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <Text style={styles.athleteName} numberOfLines={1}>
                           {athlete.full_name || 'Athlete'}
                         </Text>
-                        {athlete.is_scouted && (
-                          <View style={{ backgroundColor: 'rgba(0, 200, 255, 0.15)', borderColor: '#00C8FF', borderWidth: 1, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
-                            <Text style={{ color: '#00C8FF', fontSize: 9, fontWeight: '800' }}>SCOUTED</Text>
-                          </View>
-                        )}
-                        {athlete.has_coach && !athlete.is_scouted && (
+                        {(() => {
+                          const athleteRawId = athlete.athlete_id || (athlete as any).user_id || '';
+                          const athleteNormId = athleteRawId.replace(/^ath_/, '');
+                          const isAthleteScouted = Boolean(
+                            scoutList.has(athleteRawId) ||
+                            scoutList.has(athleteNormId) ||
+                            athlete.is_scouted
+                          );
+                          const isAccepted = athlete.scout_status === 'ACCEPTED';
+                          const statusLabel = isAccepted
+                            ? 'ACCEPTED'
+                            : isAthleteScouted
+                              ? 'SCOUTED'
+                              : (athlete.recruitment_status && athlete.recruitment_status.toLowerCase() !== 'unassigned'
+                                  ? athlete.recruitment_status.toUpperCase()
+                                  : 'AVAILABLE');
+
+                          return isAccepted ? (
+                            <View style={{ backgroundColor: 'rgba(16, 185, 129, 0.15)', borderColor: '#10B981', borderWidth: 1, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
+                              <Text style={{ color: '#10B981', fontSize: 9, fontWeight: '800' }}>{statusLabel}</Text>
+                            </View>
+                          ) : isAthleteScouted ? (
+                            <View style={{ backgroundColor: 'rgba(0, 200, 255, 0.15)', borderColor: '#00C8FF', borderWidth: 1, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
+                              <Text style={{ color: '#00C8FF', fontSize: 9, fontWeight: '800' }}>{statusLabel}</Text>
+                            </View>
+                          ) : (
+                            <View style={{ backgroundColor: 'rgba(148, 163, 184, 0.12)', borderColor: 'rgba(148, 163, 184, 0.3)', borderWidth: 1, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
+                              <Text style={{ color: '#94A3B8', fontSize: 9, fontWeight: '800' }}>{statusLabel}</Text>
+                            </View>
+                          );
+                        })()}
+                        {athlete.has_coach && (
                           <View style={styles.coachBadge}>
                             <Ionicons name="shield-checkmark" size={10} color="#10B981" />
                             <Text style={styles.coachBadgeText}>COACHED</Text>
@@ -473,9 +519,7 @@ export const RankingPage: React.FC<RankingProps> = ({
                         )}
                       </View>
                       <Text style={styles.athleteLocation} numberOfLines={1}>
-                        {athlete.position_tag || 'Player'}
-                        {athlete.jersey_number ? ` • #${athlete.jersey_number}` : ''}
-                        {athlete.team_name ? ` • Team: ${athlete.team_name}` : athlete.coach_name ? ` • Coach ${athlete.coach_name}` : ` • ${athlete.province || 'Camarines Sur'}`}
+                        {athlete.team_name ? `Team: ${athlete.team_name}` : athlete.coach_name ? `Coach ${athlete.coach_name}` : (athlete.province || 'Camarines Sur')}
                       </Text>
                     </View>
                   </View>

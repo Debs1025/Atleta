@@ -7,6 +7,7 @@ import { HomeAnalyticsPage, AthleteProfile, EligibleDocument } from "./HomeAnaly
 import { AthleteProfilePage } from "../Profile/AthleteProfilePage";
 import { NotificationPage, NotificationItem } from "./Notification";
 import { Teams } from "../Teams/Teams";
+import { CoachesProvider } from "../Teams/CoachesContext";
 import { TeamProfileScreen } from "./TeamProfile";
 import { CoachProfileScreen } from "./CoachProfile";
 import { requestAuthenticatedJson } from "../../Authentication/authShared";
@@ -16,8 +17,15 @@ import { doc, setDoc, getDoc } from "firebase/firestore";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AtletaAnimatedLogo } from "../../../../components/AtletaAnimatedLogo";
 import { Ionicons } from "@expo/vector-icons";
+import { useAccount } from "../../../../context/AccountContext";
 
 const OFFLINE_ATHLETE_PROFILE_CACHE_KEY = "atleta_offline_athlete_profile_cache";
+
+// Micro-caches to prevent redundant direct Firestore getDoc calls on every tab navigation
+const directAthleteDocCache = new Map<string, { dData: any; uData: any; timestamp: number }>();
+const directTeamDocCache = new Map<string, { data: any; timestamp: number }>();
+const directCoachDocCache = new Map<string, { data: any; timestamp: number }>();
+const FIRESTORE_LOOKUP_TTL_MS = 60000; // 60s microcache
 
 const DEFAULT_ELIGIBLE_DOCS: EligibleDocument[] = [];
 
@@ -75,7 +83,7 @@ interface AthleteHomePageProps {
   onLogout?: () => void;
 }
 
-export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
+function AthleteHomePageContent({ onLogout }: AthleteHomePageProps) {
   const [activeTab, setActiveTab] = useState<TabType>("HOME");
   const [dashboardScreen, setDashboardScreen] = useState<
     "HOME_MAIN" | "TEAM_PROFILE" | "COACH_PROFILE"
@@ -87,6 +95,33 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [hideParentBars, setHideParentBars] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const { account, updateAccount } = useAccount();
+
+  useEffect(() => {
+    if (account) {
+      setProfile((prev) => ({
+        ...prev,
+        athlete_id: account.uid || prev.athlete_id,
+        first_name: (account.first_name || prev.first_name || "").toUpperCase(),
+        last_name: (account.last_name || prev.last_name || "").toUpperCase(),
+        birthdate: account.birthdate || prev.birthdate,
+        gender: (account.gender || prev.gender || "MALE").toUpperCase(),
+        province: (account.province || prev.province || "CAMARINES SUR").replace(/,\s*PH(ILIPPINES)?$/i, "").trim().toUpperCase(),
+        category: (account.category || prev.category || "BASKETBALL").toUpperCase() as any,
+        sports: Array.isArray(account.sports) && account.sports.length > 0 ? account.sports : prev.sports,
+        stats_by_sport: account.stats_by_sport || prev.stats_by_sport,
+        avatar_url: account.avatar_url || prev.avatar_url,
+        height_cm: account.height_cm !== undefined && account.height_cm !== null ? Number(account.height_cm) : prev.height_cm,
+        weight_kg: account.weight_kg !== undefined && account.weight_kg !== null ? Number(account.weight_kg) : prev.weight_kg,
+        wingspan_cm: account.wingspan_cm !== undefined && account.wingspan_cm !== null ? Number(account.wingspan_cm) : prev.wingspan_cm,
+        vertical_cm: account.vertical_cm !== undefined && account.vertical_cm !== null ? Number(account.vertical_cm) : prev.vertical_cm,
+        vertical_leap_in: account.vertical_leap_in !== undefined && account.vertical_leap_in !== null ? Number(account.vertical_leap_in) : prev.vertical_leap_in,
+        eligible_documents: (account.eligible_documents && account.eligible_documents.length > 0)
+          ? account.eligible_documents
+          : prev.eligible_documents,
+      }));
+    }
+  }, [account]);
 
   useEffect(() => {
     if (activeTab !== "HOME") {
@@ -119,9 +154,9 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
 
       if (homeData || profileRes || statsRes || workloadRes || teamRes) {
         const raw = {
+          ...(statsRes || {}),
           ...(profileRes || {}),
           ...(homeData || {}),
-          ...(statsRes || {}),
           stats: {
             ...(homeData?.stats || {}),
             ...(profileRes?.stats || {}),
@@ -178,13 +213,60 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
 
         const weeklyLogsGrouped = Array.from(groupedByDateMap.values()).slice(0, 7);
 
+        const acwrRaw = Number(
+          rawWorkload.acwr_ratio ??
+          rawWorkload.calculated_acwr ??
+          rawWorkload.acwr ??
+          0
+        );
+        const acute7 = Number(
+          rawWorkload.acute_load_7d ??
+          rawWorkload.current_7day_acute_load ??
+          rawWorkload.acute_load ??
+          rawWorkload.acute_load_7day_avg ??
+          0
+        );
+        const chronic28 = Number(
+          rawWorkload.chronic_load_28d ??
+          rawWorkload.current_28day_chronic_load ??
+          rawWorkload.chronic_load ??
+          rawWorkload.chronic_load_28day_avg ??
+          0
+        );
+        const computedAcwr = acwrRaw > 0
+          ? acwrRaw
+          : (chronic28 > 0 && acute7 > 0 ? Number((acute7 / chronic28).toFixed(2)) : 0);
+
         const workloadAnalyticsObj = {
-          acute_load_7day_avg: rawWorkload.acute_load_7d || rawWorkload.acute_load || rawWorkload.acute_load_7day_avg || 0,
-          chronic_load_28day_avg: rawWorkload.chronic_load_28d || rawWorkload.chronic_load || rawWorkload.chronic_load_28day_avg || 380,
+          ...rawWorkload,
+          acute_load_7day_avg: acute7,
+          chronic_load_28day_avg: chronic28,
+          current_7day_acute_load: acute7,
+          current_28day_chronic_load: chronic28,
+          calculated_acwr: computedAcwr,
+          acwr_ratio: computedAcwr,
+          workout_score: Number(rawWorkload.workout_score ?? rawWorkload.latest_daily_load ?? acute7 ?? 0),
+          fatigue_meter: Number(rawWorkload.fatigue_meter ?? computedAcwr ?? 0),
+          routine_score: Number(rawWorkload.routine_score ?? rawWorkload.monotony ?? 0),
+          body_stress_pts: Number(rawWorkload.body_stress_pts ?? rawWorkload.strain ?? 0),
+          target_7day_effort_pts: Number(rawWorkload.target_7day_effort_pts ?? rawWorkload.weekly_target ?? 0),
+          target_intensity: Number(rawWorkload.target_intensity ?? rawWorkload.target_srpe ?? 0),
           weekly_logs: weeklyLogsGrouped,
         };
 
-        const sportCategory = (raw.sport_category || raw.sport_type || raw.category || raw.sport || "BASKETBALL").toUpperCase();
+        const sportCategory = (
+          profileRes?.sport_type ||
+          profileRes?.category ||
+          homeData?.sport_type ||
+          homeData?.sport_category ||
+          homeData?.category ||
+          raw.sport_type ||
+          raw.category ||
+          raw.sport_category ||
+          raw.sport ||
+          account?.category ||
+          "BASKETBALL"
+        ).toUpperCase();
         const isSwim = sportCategory.includes("SWIM");
         const isTrack = sportCategory.includes("TRACK") || sportCategory.includes("FIELD");
 
@@ -244,23 +326,30 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
         let dData: any = null;
         let uData: any = null;
         if (cleanId) {
-          try {
-            const [d1, d2, uDocSnap] = await Promise.all([
-              getDoc(doc(db, "Athlete_Profiles", `ath_${cleanId}`)).catch(() => null),
-              getDoc(doc(db, "Athlete_Profiles", cleanId)).catch(() => null),
-              getDoc(doc(db, "Users", cleanId)).catch(() => null),
-            ]);
-            dData = (d1 && d1.exists()) ? d1.data() : (d2 && d2.exists()) ? d2.data() : null;
-            uData = (uDocSnap && uDocSnap.exists()) ? uDocSnap.data() : null;
+          const cachedAthleteDocs = directAthleteDocCache.get(cleanId);
+          if (cachedAthleteDocs && Date.now() - cachedAthleteDocs.timestamp < FIRESTORE_LOOKUP_TTL_MS) {
+            dData = cachedAthleteDocs.dData;
+            uData = cachedAthleteDocs.uData;
+          } else {
+            try {
+              const [d1, d2, uDocSnap] = await Promise.all([
+                getDoc(doc(db, "Athlete_Profiles", `ath_${cleanId}`)).catch(() => null),
+                getDoc(doc(db, "Athlete_Profiles", cleanId)).catch(() => null),
+                getDoc(doc(db, "Users", cleanId)).catch(() => null),
+              ]);
+              dData = (d1 && d1.exists()) ? d1.data() : (d2 && d2.exists()) ? d2.data() : null;
+              uData = (uDocSnap && uDocSnap.exists()) ? uDocSnap.data() : null;
+              directAthleteDocCache.set(cleanId, { dData, uData, timestamp: Date.now() });
+            } catch (_) {}
+          }
 
-            if (docList.length === 0) {
-              if (dData?.eligible_documents && Array.isArray(dData.eligible_documents) && dData.eligible_documents.length > 0) {
-                docList = dData.eligible_documents;
-              } else if (dData?.documents && Array.isArray(dData.documents) && dData.documents.length > 0) {
-                docList = dData.documents;
-              }
+          if (docList.length === 0) {
+            if (dData?.eligible_documents && Array.isArray(dData.eligible_documents) && dData.eligible_documents.length > 0) {
+              docList = dData.eligible_documents;
+            } else if (dData?.documents && Array.isArray(dData.documents) && dData.documents.length > 0) {
+              docList = dData.documents;
             }
-          } catch (_) {}
+          }
         }
 
         // Dynamically resolve athlete's assigned team ID from Firestore profile
@@ -282,13 +371,19 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
         // Query Firestore Teams collection dynamically for the live team document
         let dynamicTeamData: any = null;
         if (athleteTeamId) {
-          try {
-            const teamDocSnap = await getDoc(doc(db, "Teams", athleteTeamId)).catch(() => null);
-            if (teamDocSnap && teamDocSnap.exists()) {
-              dynamicTeamData = teamDocSnap.data();
+          const cachedTeam = directTeamDocCache.get(athleteTeamId);
+          if (cachedTeam && Date.now() - cachedTeam.timestamp < FIRESTORE_LOOKUP_TTL_MS) {
+            dynamicTeamData = cachedTeam.data;
+          } else {
+            try {
+              const teamDocSnap = await getDoc(doc(db, "Teams", athleteTeamId)).catch(() => null);
+              if (teamDocSnap && teamDocSnap.exists()) {
+                dynamicTeamData = teamDocSnap.data();
+                directTeamDocCache.set(athleteTeamId, { data: dynamicTeamData, timestamp: Date.now() });
+              }
+            } catch (tErr) {
+              console.warn("Dynamic team fetch notice:", tErr);
             }
-          } catch (tErr) {
-            console.warn("Dynamic team fetch notice:", tErr);
           }
         }
 
@@ -366,22 +461,31 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
           "";
 
         if (coachId) {
-          try {
-            const rawCid = String(coachId).replace(/^coach_/, "");
-            const canonicalCid = String(coachId).startsWith("coach_") ? coachId : `coach_${rawCid}`;
-            const [cDoc, uDocCoach] = await Promise.all([
-              getDoc(doc(db, "Coach_Profiles", canonicalCid)).catch(() => null),
-              getDoc(doc(db, "Users", rawCid)).catch(() => null),
-            ]);
-            const liveCoach = (cDoc && cDoc.exists()) ? cDoc.data() : (uDocCoach && uDocCoach.exists()) ? uDocCoach.data() : null;
-            if (liveCoach) {
-              coachName = (liveCoach.full_name || `${liveCoach.first_name || ""} ${liveCoach.last_name || ""}`.trim() || coachName).toUpperCase();
-              coachRole = liveCoach.role_title || liveCoach.current_institution || coachRole;
-              coachExp = liveCoach.years_experience || liveCoach.years_of_experience ? `${liveCoach.years_experience || liveCoach.years_of_experience} Years` : coachExp;
-              coachQuote = liveCoach.coachingPhilosophy || liveCoach.coaching_philosophy || liveCoach.philosophy || liveCoach.quote || coachQuote;
-              coachAvatar = liveCoach.avatar_url || liveCoach.profile_image || coachAvatar;
-            }
-          } catch (_) {}
+          const rawCid = String(coachId).replace(/^coach_/, "");
+          const canonicalCid = String(coachId).startsWith("coach_") ? coachId : `coach_${rawCid}`;
+          const cachedCoach = directCoachDocCache.get(canonicalCid);
+          let liveCoach = (cachedCoach && Date.now() - cachedCoach.timestamp < FIRESTORE_LOOKUP_TTL_MS) ? cachedCoach.data : null;
+
+          if (!liveCoach) {
+            try {
+              const [cDoc, uDocCoach] = await Promise.all([
+                getDoc(doc(db, "Coach_Profiles", canonicalCid)).catch(() => null),
+                getDoc(doc(db, "Users", rawCid)).catch(() => null),
+              ]);
+              liveCoach = (cDoc && cDoc.exists()) ? cDoc.data() : (uDocCoach && uDocCoach.exists()) ? uDocCoach.data() : null;
+              if (liveCoach) {
+                directCoachDocCache.set(canonicalCid, { data: liveCoach, timestamp: Date.now() });
+              }
+            } catch (_) {}
+          }
+
+          if (liveCoach) {
+            coachName = (liveCoach.full_name || `${liveCoach.first_name || ""} ${liveCoach.last_name || ""}`.trim() || coachName).toUpperCase();
+            coachRole = liveCoach.role_title || liveCoach.current_institution || coachRole;
+            coachExp = liveCoach.years_experience || liveCoach.years_of_experience ? `${liveCoach.years_experience || liveCoach.years_of_experience} Years` : coachExp;
+            coachQuote = liveCoach.coachingPhilosophy || liveCoach.coaching_philosophy || liveCoach.philosophy || liveCoach.quote || coachQuote;
+            coachAvatar = liveCoach.avatar_url || liveCoach.profile_image || coachAvatar;
+          }
         }
 
         const resolvedProvince = (raw.province || raw.location || raw.user?.province || raw.regional_affiliation || "").replace(/,\s*PH(ILIPPINES)?$/i, "").trim().toUpperCase() || "CAMARINES SUR";
@@ -394,9 +498,14 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
           gender: (raw.gender || raw.user?.gender || "").toUpperCase(),
           province: resolvedProvince,
           category: sportCategory as any,
+          sport_type: sportCategory,
           height_cm: Number(phys.height_cm ?? phys.height ?? raw.height_cm ?? raw.height ?? 0),
           weight_kg: Number(phys.weight_kg ?? phys.weight ?? raw.weight_kg ?? raw.weight ?? 0),
           wingspan_cm: Number(phys.wingspan_cm ?? phys.wingspan ?? raw.wingspan_cm ?? raw.wingspan ?? 0),
+          vertical_cm: Number(phys.vertical_cm ?? phys.vertical_jump_cm ?? raw.vertical_cm ?? raw.vertical_jump_cm ?? 0),
+          vertical_leap_in: Number(phys.vertical_leap_in ?? raw.vertical_leap_in ?? raw.vertical_leap ?? (phys.vertical_cm ? Math.round(Number(phys.vertical_cm) / 2.54) : 0)),
+          stats: raw.stats || {},
+          averages: raw.averages || {},
           recruitment_status: raw.recruitment_status || "AVAILABLE",
           leaderboard_rank: raw.leaderboard_rank || "N/A",
           current_affiliation: {
@@ -475,21 +584,27 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
               0
             ),
             last_5_games_scores: (() => {
-              const allScores = [
-                ...(Array.isArray(homeData?.last_5_games_scores) ? homeData.last_5_games_scores : []),
-                ...(Array.isArray(homeData?.five_game_trend) ? homeData.five_game_trend : []),
-                ...(Array.isArray(homeRes?.last_5_games_scores) ? homeRes.last_5_games_scores : []),
-                ...(Array.isArray(homeRes?.five_game_trend) ? homeRes.five_game_trend : []),
-                ...(Array.isArray(statsRes?.last_5_games_scores) ? statsRes.last_5_games_scores : []),
-                ...(Array.isArray(raw.stats?.last_5_games_scores) ? raw.stats.last_5_games_scores : []),
-                ...(Array.isArray(raw.averages?.last_5_games_scores) ? raw.averages.last_5_games_scores : []),
-                ...(Array.isArray(raw.scoring_trends_last_10) ? raw.scoring_trends_last_10 : []),
-                ...(Array.isArray(raw.five_game_trend) ? raw.five_game_trend : []),
-                ...(Array.isArray(stats.last_games) ? stats.last_games : []),
-                ...(Array.isArray(stats.recent_scores) ? stats.recent_scores : []),
-              ].map(Number).filter((s) => typeof s === "number" && !isNaN(s) && s > 0);
+              const candidates = [
+                homeData?.last_5_games_scores,
+                homeData?.five_game_trend,
+                homeRes?.last_5_games_scores,
+                homeRes?.five_game_trend,
+                statsRes?.last_5_games_scores,
+                statsRes?.recent_scores,
+              ];
 
-              return allScores.length > 0 ? allScores.slice(-5) : [];
+              for (const candidate of candidates) {
+                if (Array.isArray(candidate) && candidate.length > 0) {
+                  const cleaned = candidate
+                    .map(Number)
+                    .filter((s) => typeof s === "number" && !isNaN(s) && s >= 0);
+                  if (cleaned.length > 0) {
+                    return cleaned.slice(-10);
+                  }
+                }
+              }
+
+              return [];
             })(),
             // Swimming
             best_time_formatted: finishTime,
@@ -512,7 +627,42 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
             : (profile?.eligible_documents && profile.eligible_documents.length > 0)
               ? profile.eligible_documents
               : [],
+          past_teams: (homeData?.past_teams && homeData.past_teams.length > 0)
+            ? homeData.past_teams
+            : (profileRes?.past_teams && profileRes.past_teams.length > 0)
+              ? profileRes.past_teams
+              : (raw.past_teams || []),
+          advanced_coach_stats:
+            homeData?.advanced_coach_stats ||
+            profileRes?.advanced_coach_stats ||
+            statsRes?.advanced_coach_stats ||
+            raw.advanced_coach_stats ||
+            undefined,
+          match_progression:
+            homeData?.match_progression ||
+            profileRes?.match_progression ||
+            statsRes?.match_progression ||
+            raw.match_progression ||
+            undefined,
           auth_provider: raw.provider || raw.auth_provider || raw.user?.provider || "password",
+          sports: Array.isArray(homeData?.sports) && homeData.sports.length > 0
+            ? homeData.sports
+            : Array.isArray(profileRes?.sports) && profileRes.sports.length > 0
+              ? profileRes.sports
+              : Array.isArray(dData?.sports) && dData.sports.length > 0
+                ? dData.sports
+                : Array.isArray(uData?.sports) && uData.sports.length > 0
+                  ? uData.sports
+                  : Array.isArray(raw.sports) && raw.sports.length > 0
+                    ? raw.sports
+                    : undefined,
+          stats_by_sport:
+            homeData?.stats_by_sport ||
+            profileRes?.stats_by_sport ||
+            dData?.stats_by_sport ||
+            uData?.stats_by_sport ||
+            raw.stats_by_sport ||
+            undefined,
         };
         setProfile(mappedProfile);
       }
@@ -569,7 +719,8 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
         const rawType = n.type || "ACTION_REQUIRED";
         const isRecruitment = rawType.includes("INQUIRY") || rawType.includes("RECRUITMENT");
 
-        if (isRecruitment && processedInquiryIds.size > 0) {
+        const specificScoutId = n.metadata?.scout_id || n.scout_id;
+        if (isRecruitment && specificScoutId && processedInquiryIds.has(specificScoutId)) {
           return;
         }
 
@@ -581,6 +732,9 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
         const teamName = n.metadata?.current_institution || n.metadata?.team_name || "Varsity Program";
         const sportName = (n.metadata?.sport_type || "Basketball").toUpperCase();
 
+        const rawTitleLower = String(n.title || "").toLowerCase();
+        const rawMsgLower = String(n.message || n.message_body || "").toLowerCase();
+        const isRosterUpdate = rawTitleLower.includes("roster") || rawMsgLower.includes("active roster") || rawMsgLower.includes("past teams");
         items.push({
           id: notifId,
           type: isRecruitment ? "RECRUITMENT_INQUIRY" : "ACTION_REQUIRED",
@@ -592,7 +746,7 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
           } : undefined,
           title: n.title || (isRecruitment ? `Recruitment Inquiry from Coach ${coachName}` : "Action Required"),
           message_body: n.message || n.message_body || (isRecruitment ? `Coach ${coachName} sent you a recruitment inquiry.` : ""),
-          action_label: isRecruitment ? "View Inquiry" : "Upload Now ->",
+          action_label: isRecruitment ? "View Inquiry" : isRosterUpdate ? "View Past Teams" : "Upload Now",
           inquiry_details: isRecruitment ? {
             inquiry_id: n.metadata?.scout_id || notifId,
             coach_id: n.metadata?.coach_id || n.sender_id || "",
@@ -670,29 +824,31 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
     setProfile(updatedProfile);
     AsyncStorage.setItem(OFFLINE_ATHLETE_PROFILE_CACHE_KEY, JSON.stringify(updatedProfile)).catch(() => null);
 
-    const athleteUid = updatedProfile.athlete_id || (updatedProfile as any).user_id;
-    if (athleteUid) {
-      try {
-        const cleanId = String(athleteUid).replace(/^ath_/, "");
-        const canonicalId = String(athleteUid).startsWith("ath_") ? athleteUid : `ath_${cleanId}`;
-        const payload = sanitizeFirestoreData({
-          first_name: updatedProfile.first_name,
-          last_name: updatedProfile.last_name,
-          birthdate: updatedProfile.birthdate,
-          gender: updatedProfile.gender,
-          province: updatedProfile.province,
-          category: updatedProfile.category,
-          height_cm: updatedProfile.height_cm,
-          weight_kg: updatedProfile.weight_kg,
-          wingspan_cm: updatedProfile.wingspan_cm,
-          avatar_url: updatedProfile.avatar_url,
-          eligible_documents: updatedProfile.eligible_documents,
-          updated_at: new Date().toISOString(),
-        });
-        setDoc(doc(db, "Athlete_Profiles", canonicalId), payload, { merge: true }).catch(() => null);
-      } catch (err) {
-        console.warn("AthleteHomePage handleUpdateProfile setDoc error:", err);
-      }
+    const athleteUid = updatedProfile.athlete_id || (updatedProfile as any).user_id || account?.uid;
+    const cleanId = athleteUid ? String(athleteUid).replace(/^ath_/, "") : "";
+
+    // Update AccountContext locally without firing duplicate REST PATCHes or duplicate Firestore writes
+    updateAccount(
+      {
+        first_name: updatedProfile.first_name,
+        last_name: updatedProfile.last_name,
+        birthdate: updatedProfile.birthdate,
+        gender: updatedProfile.gender,
+        province: updatedProfile.province,
+        category: updatedProfile.category,
+        sport_type: updatedProfile.category,
+        height_cm: updatedProfile.height_cm,
+        weight_kg: updatedProfile.weight_kg,
+        wingspan_cm: updatedProfile.wingspan_cm,
+        vertical_cm: updatedProfile.vertical_cm,
+        avatar_url: updatedProfile.avatar_url,
+        eligible_documents: updatedProfile.eligible_documents,
+      },
+      { skipApiSync: true }
+    ).catch(() => null);
+
+    if (cleanId) {
+      directAthleteDocCache.delete(cleanId);
     }
   };
 
@@ -976,6 +1132,14 @@ export function AthleteHomePage({ onLogout }: AthleteHomePageProps) {
       </View>
       )}
     </View>
+  );
+}
+
+export function AthleteHomePage(props: AthleteHomePageProps) {
+  return (
+    <CoachesProvider>
+      <AthleteHomePageContent {...props} />
+    </CoachesProvider>
   );
 }
 

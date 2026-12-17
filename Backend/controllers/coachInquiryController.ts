@@ -6,7 +6,9 @@ import {
   getPublicCoachProfile,
   submitRecruitmentInquiry,
   getAthleteInquiries,
+  getCoachInquiries,
   respondToRecruitmentInquiry,
+  getActiveCoachSportsService,
   ServiceError,
 } from '../services/coachInquiryService';
 import { dispatchRecruitmentProposal } from '../services/scoutingService';
@@ -42,6 +44,16 @@ export async function getCoachProfileHandler(req: AuthRequest, res: Response): P
   } catch (error: any) {
     console.error('getCoachProfileHandler error:', error);
     res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
+  }
+}
+
+export async function getActiveCoachSportsHandler(req: any, res: Response): Promise<void> {
+  try {
+    const sports = await getActiveCoachSportsService();
+    res.status(200).json({ success: true, sports });
+  } catch (error: any) {
+    console.error('getActiveCoachSportsHandler error:', error);
+    res.status(500).json({ error: 'Failed to fetch active coach sports', details: error?.message || String(error) });
   }
 }
 
@@ -89,20 +101,47 @@ export async function submitInquiryHandler(req: AuthRequest, res: Response): Pro
 
 export async function getAthleteInquiriesHandler(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const athleteId = req.user!.uid;
+    const userId = req.user!.uid;
+    const userRole = (req.user as any)?.role;
+    const isCoach = userRole === 'Coach' || String(userId).startsWith('coach_');
     const startTime = Date.now();
 
-    const inquiries = await getAthleteInquiries(athleteId);
+    const inquiries = isCoach
+      ? await getCoachInquiries(userId)
+      : await getAthleteInquiries(userId);
+
     const responseTimeMs = Date.now() - startTime;
 
     res.set('X-Response-Time-Ms', String(responseTimeMs));
     res.status(200).json({
-      athlete_id: athleteId,
+      user_id: userId,
+      athlete_id: userId,
+      coach_id: userId,
       total_inquiries: inquiries.length,
       inquiries,
     });
   } catch (error: any) {
     console.error('getAthleteInquiriesHandler error:', error);
+    res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
+  }
+}
+
+export async function getCoachInquiriesHandler(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const coachId = req.user!.uid;
+    const startTime = Date.now();
+
+    const inquiries = await getCoachInquiries(coachId);
+    const responseTimeMs = Date.now() - startTime;
+
+    res.set('X-Response-Time-Ms', String(responseTimeMs));
+    res.status(200).json({
+      coach_id: coachId,
+      total_inquiries: inquiries.length,
+      inquiries,
+    });
+  } catch (error: any) {
+    console.error('getCoachInquiriesHandler error:', error);
     res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
   }
 }
@@ -140,7 +179,8 @@ export async function respondToInquiryHandler(req: AuthRequest, res: Response): 
 
 export async function getCoachSettingsHandler(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const coachId = `coach_${req.user!.uid}`;
+    const rawUid = String(req.user?.uid || '').replace(/^coach_/, '');
+    const coachId = `coach_${rawUid}`;
     const settings = await getCoachSettings(coachId);
     res.status(200).json(settings);
   } catch (error: any) {
@@ -151,7 +191,8 @@ export async function getCoachSettingsHandler(req: AuthRequest, res: Response): 
 
 export async function updateCoachSettingsHandler(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const coachId = `coach_${req.user!.uid}`;
+    const rawUid = String(req.user?.uid || '').replace(/^coach_/, '');
+    const coachId = `coach_${rawUid}`;
     const errors = validateUpdateCoachSettings(req.body);
     if (errors.length > 0) {
       res.status(400).json({ errors });
@@ -172,9 +213,9 @@ export async function updateCoachSettingsHandler(req: AuthRequest, res: Response
 
 export async function updateCoachProfileHandler(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const userId = req.user!.uid;
-    const coachId = `coach_${userId}`;
-    const updatedProfile = await updateCoachProfile(coachId, userId, req.body);
+    const rawUserId = String(req.user?.uid || '').replace(/^coach_/, '');
+    const coachId = `coach_${rawUserId}`;
+    const updatedProfile = await updateCoachProfile(coachId, rawUserId, req.body);
 
     res.status(200).json({
       message: 'Coach profile updated successfully.',
@@ -182,6 +223,10 @@ export async function updateCoachProfileHandler(req: AuthRequest, res: Response)
       ...updatedProfile,
     });
   } catch (error: any) {
+    if (error instanceof ServiceError || (error.statusCode && error.statusCode < 500) || (error.status && error.status < 500)) {
+      res.status(error.statusCode || error.status || 400).json({ error: error.message });
+      return;
+    }
     console.error('updateCoachProfileHandler error:', error);
     res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
   }
@@ -253,7 +298,8 @@ export async function resubmitCoachCredentialsHandler(req: AuthRequest, res: Res
   try {
     const body = (req.body || {}) as Record<string, any>;
     const userId = req.user?.uid || body.user_id || body.userId;
-    const coachId = body.coach_id || body.coachId || (userId ? `coach_${userId}` : undefined);
+    const rawUserId = userId ? String(userId).replace(/^coach_/, '') : undefined;
+    const coachId = body.coach_id || body.coachId || (rawUserId ? `coach_${rawUserId}` : undefined);
     const email = body.email;
 
     let documents: string[] = [];

@@ -28,6 +28,7 @@ import {
 import * as SecureStore from "expo-secure-store";
 import { type DocumentPickerAsset } from "expo-document-picker";
 import { useController, type Control, type FieldValues, type Path } from "react-hook-form";
+import { CacheManager } from "../../../utils/cacheManager";
 import { z } from "zod";
 import * as WebBrowser from "expo-web-browser";
 import * as Linking from "expo-linking";
@@ -45,7 +46,7 @@ const runtime = globalThis as typeof globalThis & {
 const isExpoExecution = Constants.executionEnvironment === ExecutionEnvironment.StoreClient || Constants.appOwnership === "expo";
 const expoHostUri = Constants.expoConfig?.hostUri || (Constants as any)?.manifest2?.extra?.expoGo?.debuggerHost || (Constants as any)?.manifest?.debuggerHost || "";
 const isTunnel = expoHostUri.includes("exp.direct") || expoHostUri.includes("ngrok") || !expoHostUri;
-export const DEPLOYED_BACKEND_URL = process.env?.EXPO_PUBLIC_ATLETA_API || "";
+export const DEPLOYED_BACKEND_URL = "https://atleta-backend.vercel.app";
 
 const rawConfiguredApi = (
   (typeof process !== "undefined" ? process.env?.EXPO_PUBLIC_ATLETA_API || process.env?.EXPO_PUBLIC_API_URL : undefined) ||
@@ -70,6 +71,11 @@ export const AUTH_TOKEN_KEY = (
   runtime.process?.env?.EXPO_PUBLIC_AUTH_TOKEN_KEY ||
   "atleta_auth_token"
 ).trim().replace(/[^a-zA-Z0-9._-]/g, "_") || "atleta_auth_token";
+
+export const AUTH_REFRESH_TOKEN_KEY = (
+  runtime.process?.env?.EXPO_PUBLIC_AUTH_REFRESH_TOKEN_KEY ||
+  "atleta_auth_refresh_token"
+).trim().replace(/[^a-zA-Z0-9._-]/g, "_") || "atleta_auth_refresh_token";
 
 export const AUTH_ROLE_KEY = (
   runtime.process?.env?.EXPO_PUBLIC_AUTH_ROLE_KEY ||
@@ -165,7 +171,9 @@ export const athleteSignupSchema = z.object({
   sport_type: z.string().trim().min(1, "Select a sport type.").max(100, "Sport name is too long."),
   terms_accepted: z.boolean().refine((val) => val === true, {
     message: "You must agree to the Terms of Service and Privacy Protocol."
-  })
+  }),
+  avatar_url: z.string().optional().nullable(),
+  profile_image: z.string().optional().nullable()
 });
 
 export const coachSignupSchema = z.object({
@@ -175,7 +183,7 @@ export const coachSignupSchema = z.object({
   email: emailSchema,
   password: passwordSchema,
   contact_number: contactSchema,
-  certification_license_num: z.string().trim().min(1, "Certification license number is required.").max(100, "License number is too long."),
+  certification_license_num: z.string().trim().min(1, "Coach license number is required.").max(100, "License number is too long."),
   years_of_experience: z.preprocess(
     (val) => (val === "" || val === null || val === undefined ? 0 : Number(val)),
     z.number().int().min(0, "Years of experience must be at least 0.").max(60, "Years of experience cannot exceed 60.")
@@ -186,15 +194,19 @@ export const coachSignupSchema = z.object({
   eligible_documents: z
     .object({
       name: z.string().optional(),
-      uri: z.string(),
+      uri: z.string().min(1, "Please upload your coach license document."),
       mimeType: z.string().optional().nullable(),
       size: z.number().optional().nullable()
     })
     .nullable()
-    .optional(),
+    .refine((val) => Boolean(val && val.uri), {
+      message: "Coach license or certification document is required before signing up."
+    }),
   terms_accepted: z.boolean().refine((val) => val === true, {
     message: "You must agree to the Terms of Service and Privacy Protocol."
-  })
+  }),
+  avatar_url: z.string().optional().nullable(),
+  profile_image: z.string().optional().nullable()
 });
 
 export const loginSchema = z.object({
@@ -248,10 +260,33 @@ export function getAuthErrorMessage(error: unknown, fallback: string) {
   return authErrorMessage(status, fallback);
 }
 
+// Keeps an in-memory copy of the bearer token to avoid repeated Android SecureStore IPC decryption on every request
+let inMemoryAuthToken: string | null | undefined = undefined;
+
 // This lets users to stay logged in when reopenning the app
 export async function storeAuthToken(token: string) {
+  inMemoryAuthToken = token;
   clearAuthMicroCache();
   await SecureStore.setItemAsync(AUTH_TOKEN_KEY, token);
+}
+
+export async function storeAuthRefreshToken(refreshToken: string) {
+  await SecureStore.setItemAsync(AUTH_REFRESH_TOKEN_KEY, refreshToken);
+}
+
+export async function getStoredAuthRefreshToken(): Promise<string | null> {
+  return await SecureStore.getItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null);
+}
+
+export async function clearAuthTokens() {
+  inMemoryAuthToken = null;
+  clearAuthMicroCache();
+  await Promise.all([
+    SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null),
+    SecureStore.deleteItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null),
+    SecureStore.deleteItemAsync(AUTH_ROLE_KEY).catch(() => null),
+    CacheManager.clearUserSessionCache().catch(() => null),
+  ]);
 }
 
 // This keeps the role of the user when reopening the app
@@ -280,6 +315,63 @@ export function extractAuthToken(payload: Record<string, unknown>) {
   return typeof token === "string" && token.length > 0 ? token : null;
 }
 
+export function extractAuthRefreshToken(payload: Record<string, unknown>): string | null {
+  const token = payload.refreshToken ?? payload.refresh_token;
+  return typeof token === "string" && token.length > 0 ? token : null;
+}
+
+let isMobileRefreshing = false;
+let mobileRefreshSubscribers: Array<(token: string) => void> = [];
+let mobileRefreshRejectSubscribers: Array<(err: any) => void> = [];
+
+export async function refreshMobileAuthToken(): Promise<string> {
+  const refreshToken = await getStoredAuthRefreshToken();
+  if (!refreshToken) {
+    throw new Error("No refresh token available.");
+  }
+
+  let res = await fetch(`${CLOUD_PROD_API}/auth/refresh`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ refreshToken }),
+  });
+
+  if (!res.ok) {
+    res = await fetch(`${CLOUD_PROD_API}/users/refresh`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ refreshToken }),
+    });
+  }
+
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+
+  if (!res.ok) {
+    const errMessage = typeof data.error === "string" ? data.error : "Session expired. Please log in again.";
+    await clearAuthTokens();
+    throw new Error(errMessage);
+  }
+
+  const newToken = (data.accessToken ?? data.token) as string | undefined;
+  if (!newToken) {
+    throw new Error("Failed to receive fresh access token.");
+  }
+
+  await storeAuthToken(newToken);
+  const newRefreshToken = extractAuthRefreshToken(data);
+  if (newRefreshToken) {
+    await storeAuthRefreshToken(newRefreshToken);
+  }
+
+  return newToken;
+}
+
 export function extractAuthRole(payload: Record<string, unknown>, emailFallback?: string): AuthRole {
   const rawRole = (payload.role ?? (payload.user as { role?: string } | undefined)?.role) as string | undefined;
   if (typeof rawRole === "string") {
@@ -306,45 +398,123 @@ async function withRequestTimeout<T>(request: (signal: AbortSignal) => Promise<T
   }
 }
 
-async function fetchApi(path: string, options: RequestInit) {
-  const url = `${CLOUD_PROD_API}${path}`;
+async function fetchApi(path: string, options: RequestInit, isRetry = false): Promise<Record<string, unknown>> {
+  const primaryUrl = `${CLOUD_PROD_API}${path}`;
 
-  const headers = {
-    "Cache-Control": "no-cache",
-    Pragma: "no-cache",
-    ...(options.headers || {}),
+  const headers: Record<string, string> = {
+    ...((options.headers as Record<string, string>) || {}),
   };
 
-  const response = await withRequestTimeout((signal) =>
-    fetch(url, { ...options, headers, signal })
-  );
+  try {
+    const response = await withRequestTimeout((signal) =>
+      fetch(primaryUrl, { ...options, headers, signal })
+    );
 
-  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
-  if (!response.ok) {
-    let serverMessage: string | undefined = typeof payload.error === "string" ? payload.error : typeof payload.message === "string" ? payload.message : undefined;
-    if (typeof payload.details === "string" && payload.details.trim().length > 0 && !payload.details.includes("node:internal") && !payload.details.includes("    at ")) {
-      serverMessage = payload.details;
+    if (!response.ok) {
+      // Automatic Refresh Token Interceptor:
+      // If 401 Unauthorized occurs on an authenticated route and we haven't already retried this request:
+      const isAuthExempt = path.includes("/refresh") || path.includes("/login") || path.includes("/register") || path.includes("/password-reset");
+      if (response.status === 401 && !isAuthExempt && !isRetry) {
+        const refreshToken = await getStoredAuthRefreshToken();
+        if (refreshToken) {
+          try {
+            let freshToken: string;
+            if (isMobileRefreshing) {
+              freshToken = await new Promise<string>((resolve, reject) => {
+                mobileRefreshSubscribers.push(resolve);
+                mobileRefreshRejectSubscribers.push(reject);
+              });
+            } else {
+              isMobileRefreshing = true;
+              try {
+                freshToken = await refreshMobileAuthToken();
+                isMobileRefreshing = false;
+                mobileRefreshSubscribers.forEach((cb) => cb(freshToken));
+                mobileRefreshSubscribers = [];
+                mobileRefreshRejectSubscribers = [];
+              } catch (refreshErr) {
+                isMobileRefreshing = false;
+                mobileRefreshRejectSubscribers.forEach((cb) => cb(refreshErr));
+                mobileRefreshSubscribers = [];
+                mobileRefreshRejectSubscribers = [];
+                throw refreshErr;
+              }
+            }
+
+            // Retry original request with fresh token
+            const retriedHeaders = {
+              ...headers,
+              Authorization: `Bearer ${freshToken}`,
+            };
+            return await fetchApi(path, { ...options, headers: retriedHeaders }, true);
+          } catch (retryErr) {
+            console.warn("Silent token refresh failed, proceeding with original 401:", retryErr);
+          }
+        }
+      }
+
+      let serverMessage: string | undefined = typeof payload.error === "string" ? payload.error : typeof payload.message === "string" ? payload.message : undefined;
+      if (typeof payload.details === "string" && payload.details.trim().length > 0 && !payload.details.includes("node:internal") && !payload.details.includes("    at ")) {
+        serverMessage = payload.details;
+      }
+      if (!serverMessage && Array.isArray(payload.errors) && payload.errors.length > 0) {
+        serverMessage = (payload.errors[0] as { message?: string }).message;
+      }
+      const error = new Error(serverMessage ?? "Something went wrong.") as Error & { status?: number };
+      error.status = response.status;
+      throw error;
     }
-    if (!serverMessage && Array.isArray(payload.errors) && payload.errors.length > 0) {
-      serverMessage = (payload.errors[0] as { message?: string }).message;
-    }
-    const error = new Error(serverMessage ?? "Something went wrong.") as Error & { status?: number };
-    error.status = response.status;
-    throw error;
+
+    return payload;
+  } catch (err: any) {
+    console.error("fetchApi error connecting to deployed backend:", primaryUrl, err?.message || err);
+    throw err;
   }
-
-  return payload;
 }
 
 
 export async function getStoredAuthToken(): Promise<string | null> {
-  return await SecureStore.getItemAsync(AUTH_TOKEN_KEY).catch(() => null);
+  if (inMemoryAuthToken !== undefined) {
+    return inMemoryAuthToken;
+  }
+  const tok = await SecureStore.getItemAsync(AUTH_TOKEN_KEY).catch(() => null);
+  inMemoryAuthToken = tok;
+  return tok;
 }
 
 const inFlightGetRequests = new Map<string, Promise<any>>();
 const getResponseMicroCache = new Map<string, { data: any; timestamp: number }>();
-const MICRO_CACHE_TTL_MS = 1500; // 1.5s snappy microcache to eliminate redundant duplicate queries across screens
+
+/**
+ * Returns optimized cache TTL per endpoint category to minimize Firestore reads & quotas
+ * while guaranteeing instant navigation responsiveness.
+ */
+function getMicroCacheTtlForPath(path: string): number {
+  const p = path.toLowerCase();
+  // 1. Static reference catalogs (Sports configurations, all teams, all matches): 3 to 5 minutes
+  if (p.includes('/sports') || p.includes('/teams?all=true') || p.includes('/matches?all=true')) {
+    return 3 * 60 * 1000;
+  }
+  // 2. Discovery & Recruitment catalogs (athlete directory, scouting proposals): 2 minutes
+  if (p.startsWith('/athletes') && !p.includes('/home') && !p.includes('/workload') && !p.includes('/profile') && !p.includes('/team') && !p.includes('/stats')) {
+    return 2 * 60 * 1000;
+  }
+  if (p.startsWith('/scouting/proposals') || p.startsWith('/teams')) {
+    return 2 * 60 * 1000;
+  }
+  // 3. User Dashboards & Profiles (Athlete home, Coach snapshot, athlete profile, coach athletes): 45 seconds
+  if (p.includes('/home') || p.includes('/profile') || p.includes('/snapshot') || p.includes('/workload') || p.includes('/coaches/athletes') || p.includes('/stats')) {
+    return 45 * 1000;
+  }
+  // 4. Notifications & Inquiries: 20 seconds
+  if (p.includes('/notifications') || p.includes('/inquiries')) {
+    return 20 * 1000;
+  }
+  // Default general GET cache TTL: 30 seconds
+  return 30 * 1000;
+}
 
 export function clearAuthMicroCache() {
   getResponseMicroCache.clear();
@@ -366,7 +536,8 @@ export async function requestAuthenticatedJson(
 
   if (isGet && !forceRefresh) {
     const cached = getResponseMicroCache.get(path);
-    if (cached && Date.now() - cached.timestamp < MICRO_CACHE_TTL_MS) {
+    const ttl = getMicroCacheTtlForPath(path);
+    if (cached && Date.now() - cached.timestamp < ttl) {
       return cached.data;
     }
     const inFlight = inFlightGetRequests.get(path);
@@ -380,8 +551,7 @@ export async function requestAuthenticatedJson(
       const token = await getStoredAuthToken();
       const headers: Record<string, string> = {
         Accept: "application/json",
-        "Cache-Control": "no-cache",
-        Pragma: "no-cache",
+        ...(forceRefresh ? { "Cache-Control": "no-cache", Pragma: "no-cache" } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {})
       };
       if (!isGet) {

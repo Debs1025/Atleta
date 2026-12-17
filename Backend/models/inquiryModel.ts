@@ -24,6 +24,9 @@ export interface CoachPublicProfile {
   credentials?: any[];
   uploaded_documents?: any[];
   metric_logs?: number;
+  status?: string;
+  account_status?: string;
+  rejection_reason?: string | null;
   system_statistics?: {
     total_athletes: number;
     metric_logs: number;

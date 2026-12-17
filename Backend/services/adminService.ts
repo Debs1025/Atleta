@@ -6,8 +6,9 @@ import { clientAuth } from '../utils/firebaseClient';
 import { RegisterAdminDto, LoginAdminDto, AdminProfile, User, CoachAccreditationAuditLog } from '../models/userModel';
 import { ServiceError } from '../validators/matchValidator';
 import { createNotification } from './notificationService';
-import { sendCoachStatusEmailService } from './emailService';
+import { sendCoachStatusEmailService, sendOfficialStatusEmailService } from './emailService';
 import { hashPassword, verifyPassword, sanitizeUser, sanitizeProfile } from '../utils/passwordUtils';
+import { generateToken } from './userService';
 
 export interface AdminAuditLog {
   log_id: string;
@@ -322,8 +323,9 @@ export async function loginAdminService(
   const clearanceLevel = adminProfileData.clearance_level || 4;
   const departmentCode = adminProfileData.department_code || 'SYS_ADMIN';
 
-  // 6. Generate elevated Bearer JWT
+  // 6. Generate elevated Bearer JWT and Refresh Token
   const token = generateElevatedAdminToken(uid, email, 'SystemAdmin', clearanceLevel, departmentCode);
+  const tokenPair = generateToken(uid, email, 'SystemAdmin');
 
   // 7. Log successful login access event (non-blocking async)
   logAdminAudit({
@@ -349,6 +351,8 @@ export async function loginAdminService(
     }),
     admin_profile: sanitizeProfile(adminProfileData),
     token,
+    accessToken: token,
+    refreshToken: tokenPair.refreshToken,
   };
 }
 
@@ -392,6 +396,7 @@ export async function getPendingCoachQueueService(filterStatus?: string) {
       last_name: data.last_name || '',
       full_name: data.full_name || `${data.first_name || ''} ${data.last_name || ''}`.trim() || 'Coach Applicant',
       email: data.email || '',
+      certification_license_num: data.certification_license_num || data.coach_license_number || data.license_number || 'N/A',
       sport_type: data.sport_type || data.sport || 'Unassigned',
       years_of_experience: data.years_of_experience || 0,
       current_institution: data.current_institution || data.institution || 'N/A',
@@ -444,6 +449,7 @@ export async function getPendingCoachQueueService(filterStatus?: string) {
       last_name: data.last_name || existing.last_name || '',
       full_name: data.full_name || existing.full_name || `${data.first_name || existing.first_name || ''} ${data.last_name || existing.last_name || ''}`.trim(),
       email: data.email || existing.email || '',
+      certification_license_num: data.certification_license_num || data.coach_license_number || data.license_number || existing.certification_license_num || 'N/A',
       sport_type: data.sport_type || existing.sport_type || 'Unassigned',
       years_of_experience: data.years_of_experience ?? existing.years_of_experience ?? 0,
       current_institution: data.current_institution || existing.current_institution || 'N/A',
@@ -500,21 +506,29 @@ export async function approveCoachService(adminId: string, coachIdParam: string)
 
   const now = new Date();
 
-  // Perform atomic batch update to update account_status to "Active" across Coach_Profiles and Users
-  const batch = db.batch();
-
+  // Standardized coach approval attributes across all platform naming conventions
   const coachApprovalUpdates = {
     account_status: 'Active',
-    status: 'VERIFIED',
+    status: 'approved',
+    certification_status: 'approved',
     is_approved: true,
-    isApproved: true,
+    is_verified: true,
     rejection_reason: null,
     updated_at: now,
   };
 
+  // Perform atomic batch update across Coach_Profiles and Users collections
+  const batch = db.batch();
+
   batch.set(coachRef, coachApprovalUpdates, { merge: true });
   batch.set(rawCoachRef, coachApprovalUpdates, { merge: true });
   batch.set(userRef, coachApprovalUpdates, { merge: true });
+
+  const coachData = coachSnap.exists ? coachSnap.data() : null;
+  const linkedUserId = coachData?.user_id || coachData?.uid;
+  if (linkedUserId && linkedUserId !== userId) {
+    batch.set(db.collection('Users').doc(linkedUserId), coachApprovalUpdates, { merge: true });
+  }
 
   // Write Admin_Audit_Logs record for accreditation decision
   const auditLogId = crypto.randomUUID();
@@ -531,6 +545,21 @@ export async function approveCoachService(adminId: string, coachIdParam: string)
 
   await batch.commit();
 
+  // Set Firebase Auth custom claims and trigger token refresh readiness
+  try {
+    const authTargetUid = linkedUserId || userId;
+    await auth.setCustomUserClaims(authTargetUid, {
+      role: 'Coach',
+      approved: true,
+      isApproved: true,
+      isVerified: true,
+      status: 'approved',
+    });
+    await auth.revokeRefreshTokens(authTargetUid).catch(() => null);
+  } catch (_) {
+    // Non-blocking notice for auth claims
+  }
+
   // Dispatch confirmation notification asynchronously (non-blocking for < 200ms SLA)
   createNotification({
     recipient_id: userId,
@@ -539,17 +568,33 @@ export async function approveCoachService(adminId: string, coachIdParam: string)
     message: 'Your coach accreditation application and professional certificates have been verified and approved. Your account is now active with full platform access.',
   }).catch((err) => console.error('Failed to send coach approval notification:', err));
 
-  // Dispatch confirmation email to applicant coach
-  userRef.get().then((uSnap) => {
+  // Dispatch confirmation email to applicant coach (awaited for serverless delivery completion)
+  try {
+    let coachEmail: string | undefined;
+    let coachName: string | undefined;
+
+    const uSnap = await userRef.get();
     if (uSnap.exists) {
       const uData = uSnap.data();
-      const coachEmail = uData?.email;
-      const coachName = uData?.full_name || `${uData?.first_name || ''} ${uData?.last_name || ''}`.trim();
-      if (coachEmail) {
-        sendCoachStatusEmailService(coachEmail, coachName, 'APPROVED').catch(() => null);
+      coachEmail = uData?.email;
+      coachName = uData?.full_name || `${uData?.first_name || ''} ${uData?.last_name || ''}`.trim();
+    }
+
+    if (!coachEmail) {
+      const cSnap = await coachRef.get();
+      if (cSnap.exists) {
+        const cData = cSnap.data();
+        coachEmail = cData?.email;
+        coachName = coachName || cData?.full_name || `${cData?.first_name || ''} ${cData?.last_name || ''}`.trim();
       }
     }
-  }).catch(() => null);
+
+    if (coachEmail) {
+      await sendCoachStatusEmailService(coachEmail, coachName || 'Coach', 'APPROVED');
+    }
+  } catch (err) {
+    console.warn('Failed to dispatch coach approval status email:', err);
+  }
 
   return {
     message: 'Coach account approved and activated successfully.',
@@ -601,7 +646,6 @@ export async function rejectCoachService(adminId: string, coachIdParam: string, 
     account_status: 'Rejected',
     status: 'REJECTED',
     is_approved: false,
-    isApproved: false,
     rejection_reason: reason,
     updated_at: now,
   };
@@ -634,17 +678,33 @@ export async function rejectCoachService(adminId: string, coachIdParam: string, 
     message: `Your coach accreditation application was declined. Reason: ${reason}. You may upload updated verification documents to re-apply.`,
   }).catch((err) => console.error('Failed to send coach rejection notification:', err));
 
-  // Dispatch rejection email to applicant coach
-  userRef.get().then((uSnap) => {
+  // Dispatch rejection email to applicant coach (awaited for serverless delivery completion)
+  try {
+    let coachEmail: string | undefined;
+    let coachName: string | undefined;
+
+    const uSnap = await userRef.get();
     if (uSnap.exists) {
       const uData = uSnap.data();
-      const coachEmail = uData?.email;
-      const coachName = uData?.full_name || `${uData?.first_name || ''} ${uData?.last_name || ''}`.trim();
-      if (coachEmail) {
-        sendCoachStatusEmailService(coachEmail, coachName, 'REJECTED', reason).catch(() => null);
+      coachEmail = uData?.email;
+      coachName = uData?.full_name || `${uData?.first_name || ''} ${uData?.last_name || ''}`.trim();
+    }
+
+    if (!coachEmail) {
+      const cSnap = await coachRef.get();
+      if (cSnap.exists) {
+        const cData = cSnap.data();
+        coachEmail = cData?.email;
+        coachName = coachName || cData?.full_name || `${cData?.first_name || ''} ${cData?.last_name || ''}`.trim();
       }
     }
-  }).catch(() => null);
+
+    if (coachEmail) {
+      await sendCoachStatusEmailService(coachEmail, coachName || 'Coach', 'REJECTED', reason);
+    }
+  } catch (err) {
+    console.warn('Failed to dispatch coach rejection status email:', err);
+  }
 
   return {
     message: 'Coach application declined.',
@@ -765,7 +825,6 @@ export async function approveOfficialService(adminId: string, officialIdParam: s
     account_status: 'Active',
     status: 'approved',
     is_approved: true,
-    isApproved: true,
     certification_status: 'Approved',
     rejection_reason: null,
     updated_at: now,
@@ -794,6 +853,43 @@ export async function approveOfficialService(adminId: string, officialIdParam: s
     title: 'Official Account Approved',
     message: 'Your official account has been approved by the system administrator. You may now log in to the tournament platform.',
   }).catch(() => null);
+
+  // Dispatch confirmation email directly to the official's email address (awaited for serverless delivery completion)
+  try {
+    let officialEmail: string | undefined;
+    let officialName: string | undefined;
+
+    const uSnap = await userRef.get();
+    if (uSnap.exists) {
+      const uData = uSnap.data();
+      officialEmail = uData?.email;
+      officialName = uData?.full_name || uData?.full_legal_name || `${uData?.first_name || ''} ${uData?.last_name || ''}`.trim();
+    }
+
+    if (!officialEmail) {
+      const offSnap = await offProfileRef.get();
+      if (offSnap.exists) {
+        const offData = offSnap.data();
+        officialEmail = offData?.email;
+        officialName = officialName || offData?.full_name || offData?.full_legal_name || `${offData?.first_name || ''} ${offData?.last_name || ''}`.trim();
+      }
+    }
+
+    if (!officialEmail) {
+      const rawSnap = await rawProfileRef.get();
+      if (rawSnap.exists) {
+        const rawData = rawSnap.data();
+        officialEmail = rawData?.email;
+        officialName = officialName || rawData?.full_name || rawData?.full_legal_name || `${rawData?.first_name || ''} ${rawData?.last_name || ''}`.trim();
+      }
+    }
+
+    if (officialEmail) {
+      await sendOfficialStatusEmailService(officialEmail, officialName || 'Official', 'APPROVED');
+    }
+  } catch (emailErr) {
+    console.warn('Failed to dispatch official approval status email:', emailErr);
+  }
 
   return {
     message: 'Official account approved successfully.',
@@ -824,7 +920,6 @@ export async function rejectOfficialService(adminId: string, officialIdParam: st
     account_status: 'Rejected',
     status: 'rejected',
     is_approved: false,
-    isApproved: false,
     certification_status: 'Rejected',
     rejection_reason: reason,
     updated_at: now,
@@ -854,6 +949,43 @@ export async function rejectOfficialService(adminId: string, officialIdParam: st
     title: 'Official Application Declined',
     message: `Your official account application was declined by the system administrator. Reason: ${reason}`,
   }).catch(() => null);
+
+  // Dispatch rejection notification email directly to the official's email address (awaited for serverless delivery completion)
+  try {
+    let officialEmail: string | undefined;
+    let officialName: string | undefined;
+
+    const uSnap = await userRef.get();
+    if (uSnap.exists) {
+      const uData = uSnap.data();
+      officialEmail = uData?.email;
+      officialName = uData?.full_name || uData?.full_legal_name || `${uData?.first_name || ''} ${uData?.last_name || ''}`.trim();
+    }
+
+    if (!officialEmail) {
+      const offSnap = await offProfileRef.get();
+      if (offSnap.exists) {
+        const offData = offSnap.data();
+        officialEmail = offData?.email;
+        officialName = officialName || offData?.full_name || offData?.full_legal_name || `${offData?.first_name || ''} ${offData?.last_name || ''}`.trim();
+      }
+    }
+
+    if (!officialEmail) {
+      const rawSnap = await rawProfileRef.get();
+      if (rawSnap.exists) {
+        const rawData = rawSnap.data();
+        officialEmail = rawData?.email;
+        officialName = officialName || rawData?.full_name || rawData?.full_legal_name || `${rawData?.first_name || ''} ${rawData?.last_name || ''}`.trim();
+      }
+    }
+
+    if (officialEmail) {
+      await sendOfficialStatusEmailService(officialEmail, officialName || 'Official', 'REJECTED', reason);
+    }
+  } catch (emailErr) {
+    console.warn('Failed to dispatch official rejection status email:', emailErr);
+  }
 
   return {
     message: 'Official account application declined.',

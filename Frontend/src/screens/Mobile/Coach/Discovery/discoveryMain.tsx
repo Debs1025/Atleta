@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useContext } from 'react';
 import { View, TextInput, TouchableOpacity, ScrollView, Text, Image, RefreshControl } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AtletaHeader } from '../Components/AtletaHeader';
-import { DiscoveryProvider, useDiscovery } from './DiscoveryContext';
+import { DiscoveryProvider, DiscoveryContext, useDiscovery } from './DiscoveryContext';
 import { DiscoveryPlayer } from './discoveryPlayer';
 import { DiscoveryTeams } from './discoveryTeams';
 import { DiscoveryEvent } from './discoveryEvent';
@@ -25,6 +25,7 @@ export interface DiscoveryMainProps {
   unreadNotificationCount?: number;
   onToggleBottomNav?: (hide: boolean) => void;
   avatarUrl?: string | null;
+  coachName?: string | null;
 }
 
 const DEFAULT_SPORT_CHIPS: { label: string; value: SportCategoryFilter }[] = [
@@ -40,6 +41,7 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
   unreadNotificationCount = 0,
   onToggleBottomNav,
   avatarUrl,
+  coachName,
 }) => {
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
@@ -60,7 +62,11 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
 
   const [showFilterModal, setShowFilterModal] = useState(false);
   const [subView, setSubView] = useState<'none' | 'rankings' | 'recruits' | 'viewTeam' | 'viewMatch'>('none');
-  const [sportChips, setSportChips] = useState<{ label: string; value: SportCategoryFilter }[]>(DEFAULT_SPORT_CHIPS);
+  const [returnSubView, setReturnSubView] = useState<'none' | 'viewTeam'>('none');
+  const [sportChips, setSportChips] = useState<{ label: string; value: SportCategoryFilter }[]>([
+    { label: 'All Sports', value: 'ALL' },
+    ...DEFAULT_SPORT_CHIPS,
+  ]);
 
   useEffect(() => {
     let isMounted = true;
@@ -72,14 +78,17 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
         sports.forEach((s: any) => {
           const raw = String(s.sport_name || s.name || s.id || '').trim();
           if (!raw) return;
-          const upper = raw.toUpperCase();
+          let upper = raw.toUpperCase();
+          if (upper.includes('TRACK') && upper.includes('FIELD')) {
+            upper = 'TRACK AND FIELD';
+          }
           if (seen.has(upper)) return;
           seen.add(upper);
           const label = upper === 'TRACK AND FIELD' ? 'Track and Field' : (raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase());
           mapped.push({ label, value: upper as SportCategoryFilter });
         });
         if (mapped.length > 0) {
-          setSportChips(mapped);
+          setSportChips([{ label: 'All Sports', value: 'ALL' }, ...mapped]);
         }
       })
       .catch((err: any) => console.warn('Could not fetch dynamic sports for discovery:', err));
@@ -104,6 +113,7 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
       {subView === 'none' && (
         <AtletaHeader
           avatarUrl={avatarUrl}
+          coachName={coachName}
           onSettingsPress={onSettingsPress}
           onProfilePress={onProfilePress}
           onNotificationPress={onNotificationPress}
@@ -115,9 +125,24 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
         {subView === 'rankings' || subView === 'recruits' ? (
           <DiscoveryPlayer mode={subView} onCloseSubView={() => setSubView('none')} />
         ) : subView === 'viewTeam' ? (
-          <ViewTeam onBack={() => setSubView('none')} />
+          <ViewTeam
+            onBack={() => {
+              setReturnSubView('none');
+              setSubView('none');
+            }}
+            onSelectMatch={() => {
+              setReturnSubView('viewTeam');
+              setSubView('viewMatch');
+            }}
+          />
         ) : subView === 'viewMatch' ? (
-          <ViewMatch onBack={() => setSubView('none')} />
+          <ViewMatch
+            onBack={() => {
+              const target = returnSubView;
+              setReturnSubView('none');
+              setSubView(target);
+            }}
+          />
         ) : (
           <ScrollView
             contentContainerStyle={styles.scrollContent}
@@ -240,6 +265,10 @@ const DiscoveryContent: React.FC<DiscoveryMainProps> = ({
 };
 
 export function DiscoveryMain(props: DiscoveryMainProps) {
+  const existingContext = useContext(DiscoveryContext);
+  if (existingContext) {
+    return <DiscoveryContent {...props} />;
+  }
   return (
     <DiscoveryProvider>
       <DiscoveryContent {...props} />

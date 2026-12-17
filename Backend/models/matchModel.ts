@@ -5,6 +5,18 @@ export type SportType = 'Basketball' | 'Swimming' | 'Track & Field' | (string & 
 export type GameResult = 'WIN' | 'LOSS' | 'TBD';
 export type ValidationStatus = 'Pending' | 'Approved' | 'Rejected';
 
+export interface MatchInjury {
+  player_name: string;
+  athlete_id?: string;
+  team: string; // 'Home' | 'Away' or specific team name
+  injury_type: string; // e.g. "Ankle Sprain", "Hamstring Strain", "Knee Contusion", "Cramps", "Concussion"
+  quarter_or_set?: string; // e.g. "Q1", "Q2", "Q3", "Q4", "Set 1", "Set 2", "1st Half", "2nd Half"
+  severity?: 'Minor' | 'Moderate' | 'Severe';
+  status: 'Out' | 'Day-to-Day' | 'Sidelined' | 'Questionable';
+  notes?: string;
+  is_ocr_detected?: boolean;
+}
+
 export interface MatchLog {
   match_id: string;               // Primary Key, Required
   matchName?: string;             // User-defined custom match name
@@ -38,6 +50,7 @@ export interface MatchLog {
   awayRosterAthletes?: string[];  // Array of away team registered athlete UIDs (operational alias)
   player_stats?: any[];           // Detailed array of player stats from both teams
   playerStats?: any[];            // Individual player match stats line mapping (operational alias)
+  injuries?: MatchInjury[];       // Injuries and sidelined players logged during the match
   notes?: string;                 // Text, Optional
   idempotency_key?: string;       // Optional idempotency key string
   is_invalidated?: boolean;       // Optional flag for disputed match records
@@ -116,6 +129,8 @@ export interface BasketballStats {
 
 export interface IndividualSportStats {
   event_name: string;
+  eventType: string;
+  event_type?: string;
   distance_meters: number;
   finish_time_ms: number;
   split_times_ms: number[];
@@ -140,6 +155,8 @@ export interface BasketballMetricStats {
 }
 
 export interface SwimmingMetricStats {
+  eventType?: string;
+  event_type?: string;
   target_distance?: number;
   stroke_count?: number;
   stroke_rate?: number;
@@ -151,6 +168,7 @@ export interface SwimmingMetricStats {
 }
 
 export interface TrackAndFieldMetricStats {
+  eventType?: string;
   event_type?: string;
   target_distance?: number;
   lap_time?: number;
@@ -189,6 +207,8 @@ export interface PerformanceMetric {
   team?: string;                  // Optional Team Name alias
   jersey_number?: number | string | null;  // Jersey Number
   position?: string;              // Position
+  eventType?: string;             // Explicit Event Type (e.g. "100m Dash", "50m Freestyle", "Long Jump")
+  event_type?: string;            // Snake_case alias for eventType
   sport_category: string;         // Required ("BASKETBALL" | "SWIMMING" | "TRACK_AND_FIELD")
   calculated_player_efficiency: number; // Computed Float
   sport_stats: SportStatsPayload; // Map / JSON Object with standardized nested sub-properties

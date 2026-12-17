@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import sharp from 'sharp';
 import { signInWithEmailAndPassword } from 'firebase/auth';
 import { OAuth2Client } from 'google-auth-library';
 import { auth, db } from '../utils/firebaseAdmin';
@@ -12,6 +13,7 @@ import {
 import { sendPasswordResetEmailService } from './emailService';
 import { hashPassword, verifyPassword, sanitizeUser, sanitizeProfile } from '../utils/passwordUtils';
 import { ServiceError } from '../validators/matchValidator';
+export { ServiceError };
 
 const googleOAuthClient = new OAuth2Client(
   process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_ANDROID_CLIENT_ID || '203586668533-uii0i4gjqcm2cmj4ssvrdq70a2efhmnf.apps.googleusercontent.com'
@@ -29,16 +31,108 @@ export function normalizeRole(roleInput: string): UserRole {
   return 'Athlete';
 }
 
+export interface TokenPair {
+  accessToken: string;
+  refreshToken: string;
+  token: string;
+}
+
 /**
- * Generate a custom JWT token for a user.
+ * Generate JWT access and refresh tokens for a user.
+ * accessToken: short-lived (15 minutes by default).
+ * refreshToken: long-lived (30 days by default).
  */
-export function generateToken(uid: string, email: string, role: string): string {
+export function generateToken(
+  uid: string,
+  email: string,
+  role: string,
+  isApproved: boolean = true,
+  statusInfo?: { status?: string; account_status?: string; rejection_reason?: string | null }
+): TokenPair {
   const secret = process.env.JWT_SECRET;
   if (!secret) {
     throw new Error('JWT_SECRET is not configured in environment');
   }
-  const expiresIn = (process.env.JWT_EXPIRES_IN || '7d') as any;
-  return jwt.sign({ uid, email, role }, secret, { expiresIn });
+  const refreshSecret = process.env.JWT_REFRESH_SECRET || secret;
+  const accessExpiresIn = (process.env.JWT_ACCESS_EXPIRES_IN || '15m') as any;
+  const refreshExpiresIn = (process.env.JWT_REFRESH_EXPIRES_IN || '30d') as any;
+
+  const isSystemAdmin = String(role || '').toLowerCase().includes('admin');
+  const resolvedTokenStatus = statusInfo?.status || (isApproved ? 'approved' : 'pending');
+  const resolvedTokenAccountStatus = statusInfo?.account_status || (isApproved ? 'Active' : 'Pending');
+  const payload = {
+    uid,
+    user_id: uid,
+    coach_id: role === 'Coach' ? (uid.startsWith('coach_') ? uid : `coach_${uid}`) : undefined,
+    coachId: role === 'Coach' ? (uid.startsWith('coach_') ? uid : `coach_${uid}`) : undefined,
+    athlete_id: role === 'Athlete' ? (uid.startsWith('ath_') ? uid : `ath_${uid}`) : undefined,
+    athleteId: role === 'Athlete' ? (uid.startsWith('ath_') ? uid : `ath_${uid}`) : undefined,
+    email,
+    role,
+    is_approved: isApproved,
+    isApproved: isApproved,
+    status: resolvedTokenStatus,
+    account_status: resolvedTokenAccountStatus,
+    ...(statusInfo?.rejection_reason ? { rejection_reason: statusInfo.rejection_reason } : {}),
+    ...(isSystemAdmin ? {
+      clearance_level: 4,
+      department_code: 'SYS_ADMIN',
+      is_elevated: true,
+    } : {}),
+  };
+
+  const accessToken = jwt.sign(payload, secret, { expiresIn: accessExpiresIn });
+  const refreshToken = jwt.sign({ ...payload, token_type: 'refresh' }, refreshSecret, { expiresIn: refreshExpiresIn });
+
+  return {
+    accessToken,
+    refreshToken,
+    token: accessToken,
+  };
+}
+
+/**
+ * Verifies a refresh token and returns decoded user payload.
+ */
+export async function verifyRefreshToken(refreshToken: string): Promise<{ uid: string; email: string; role: string }> {
+  if (!refreshToken || typeof refreshToken !== 'string') {
+    throw new ServiceError('Refresh token is required.', 400);
+  }
+
+  const secret = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET;
+  if (!secret) {
+    throw new ServiceError('Server JWT configuration missing.', 500);
+  }
+
+  let decoded: any;
+  try {
+    decoded = jwt.verify(refreshToken, secret);
+  } catch (err: any) {
+    if (err?.name === 'TokenExpiredError') {
+      throw new ServiceError('Refresh token expired. Please log in again.', 401);
+    }
+    throw new ServiceError('Invalid refresh token.', 401);
+  }
+
+  if (!decoded || !decoded.uid) {
+    throw new ServiceError('Invalid refresh token payload.', 401);
+  }
+
+  return {
+    uid: decoded.uid,
+    email: decoded.email,
+    role: decoded.role || 'Athlete',
+  };
+}
+
+/**
+ * Verifies refresh token and generates new accessToken & refreshToken pair.
+ * Eliminates redundant User_Sessions read/write operations for rapid resolution.
+ */
+export async function refreshAccessToken(refreshToken: string): Promise<TokenPair> {
+  const user = await verifyRefreshToken(refreshToken);
+  const newTokens = generateToken(user.uid, user.email, user.role);
+  return newTokens;
 }
 
 /**
@@ -176,18 +270,147 @@ export async function createFirebaseAuthUser(params: {
 }
 
 /**
+ * Normalizes a phone number to standard 11-digit Philippine mobile format (09XXXXXXXXX)
+ * or returns cleaned digits string.
+ */
+export function normalizePhoneNumber(phone: string | null | undefined): string {
+  if (!phone || typeof phone !== 'string') return '';
+  const cleanStr = phone.trim().toLowerCase();
+  if (['n/a', 'na', 'none', 'null', 'undefined', 'not applicable'].includes(cleanStr)) return '';
+  const digitsOnly = phone.replace(/\D/g, '');
+  if (digitsOnly.length < 7) return '';
+
+  let cleaned = phone.trim().replace(/[\s\-_().+]/g, '');
+  if (cleaned.startsWith('63') && cleaned.length === 12) {
+    cleaned = '0' + cleaned.slice(2);
+  } else if (cleaned.length === 10 && cleaned.startsWith('9')) {
+    cleaned = '0' + cleaned;
+  }
+  return cleaned;
+}
+
+/**
+ * Validates that a phone number is unique across all users in Firestore.
+ * If a duplicate number is detected, reject the request with a 400 Bad Request
+ * and return the error message: "This phone number is already registered to another account."
+ */
+export async function assertPhoneNumberUnique(
+  rawPhone: string | null | undefined,
+  excludeUid?: string
+): Promise<void> {
+  if (!rawPhone || typeof rawPhone !== 'string') return;
+  const rawClean = rawPhone.trim().toLowerCase();
+  if (['n/a', 'na', 'none', 'null', 'undefined', 'not applicable'].includes(rawClean)) return;
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 7) return;
+
+  const normalized = normalizePhoneNumber(rawPhone);
+  if (!normalized || normalized.replace(/\D/g, '').length < 7) return;
+
+  const variations = new Set<string>();
+  variations.add(normalized);
+  if (normalized.startsWith('09') && normalized.length === 11) {
+    variations.add('+63' + normalized.slice(1));
+    variations.add('63' + normalized.slice(1));
+    const spaced = `+63 ${normalized.slice(1, 4)} ${normalized.slice(4, 7)} ${normalized.slice(7)}`;
+    variations.add(spaced);
+  }
+  const rawCleanVal = rawPhone.trim();
+  if (rawCleanVal && !['n/a', 'na', 'none', 'null', 'undefined'].includes(rawCleanVal.toLowerCase())) {
+    variations.add(rawCleanVal);
+  }
+
+  const variantList = Array.from(variations).slice(0, 10);
+  const normalizedExclude = excludeUid ? excludeUid.replace(/^(ath_|coach_|off_)/, '') : undefined;
+
+  const collectionsToCheck = ['Users'];
+  const fieldsToCheck = ['contact_number', 'phoneNumber', 'phone_number'];
+
+  for (const col of collectionsToCheck) {
+    for (const field of fieldsToCheck) {
+      try {
+        const snap = await db.collection(col).where(field, 'in', variantList).get();
+        for (const doc of snap.docs) {
+          const docId = doc.id;
+          const data = doc.data();
+          const docVal = String(data?.[field] || '').trim().toLowerCase();
+          if (['n/a', 'na', 'none', 'null', 'undefined', 'not applicable'].includes(docVal) || docVal.replace(/\D/g, '').length < 7) {
+            continue;
+          }
+          const docUserId = (data?.user_id as string) || (data?.uid as string) || docId;
+          const cleanDocId = docId.replace(/^(ath_|coach_|off_)/, '');
+          const cleanDocUserId = docUserId.replace(/^(ath_|coach_|off_)/, '');
+
+          // Skip if this doc belongs to the user being updated
+          if (
+            normalizedExclude &&
+            (cleanDocId === normalizedExclude || cleanDocUserId === normalizedExclude)
+          ) {
+            continue;
+          }
+
+          throw new ServiceError(
+            'This phone number is already registered to another account.',
+            400
+          );
+        }
+      } catch (err: any) {
+        if (err instanceof ServiceError) throw err;
+        console.warn(`[assertPhoneNumberUnique] Query note on ${col}.${field}:`, err?.message);
+      }
+    }
+  }
+
+  // Also check subtype profile collections
+  const profileCols = ['Athlete_Profiles', 'Coach_Profiles', 'Official_Profiles'];
+  for (const col of profileCols) {
+    for (const field of fieldsToCheck) {
+      try {
+        const snap = await db.collection(col).where(field, 'in', variantList).get();
+        for (const doc of snap.docs) {
+          const docId = doc.id;
+          const data = doc.data();
+          const docVal = String(data?.[field] || '').trim().toLowerCase();
+          if (['n/a', 'na', 'none', 'null', 'undefined', 'not applicable'].includes(docVal) || docVal.replace(/\D/g, '').length < 7) {
+            continue;
+          }
+          const docUserId = (data?.user_id as string) || (data?.uid as string) || docId;
+          const cleanDocId = docId.replace(/^(ath_|coach_|off_)/, '');
+          const cleanDocUserId = docUserId.replace(/^(ath_|coach_|off_)/, '');
+
+          if (
+            normalizedExclude &&
+            (cleanDocId === normalizedExclude || cleanDocUserId === normalizedExclude)
+          ) {
+            continue;
+          }
+
+          throw new ServiceError(
+            'This phone number is already registered to another account.',
+            400
+          );
+        }
+      } catch (err: any) {
+        if (err instanceof ServiceError) throw err;
+      }
+    }
+  }
+}
+
+/**
  * Register a new user in Firebase Auth and provision master identity and subtype profile in an atomic batch.
  */
 export async function registerUserService(
   data: Record<string, unknown>,
-  file?: Express.Multer.File,
+  file?: Express.Multer.File | Express.Multer.File[],
 ) {
   const first_name = (data.first_name as string).trim();
   const last_name = (data.last_name as string).trim();
   const email = (data.email as string).trim();
   const password = data.password as string;
-  const contact_number = typeof data.contact_number === 'string' && data.contact_number.trim()
-    ? data.contact_number.trim()
+  const rawContact = (data.contact_number || data.phoneNumber || data.phone_number) as string | undefined;
+  const contact_number = typeof rawContact === 'string' && rawContact.trim()
+    ? normalizePhoneNumber(rawContact)
     : null;
   const rawRole = (data.role as string) || 'Athlete';
   const firestoreRole = normalizeRole(rawRole);
@@ -206,7 +429,12 @@ export async function registerUserService(
     throw err;
   }
 
-  // 2. Create Firebase Auth user (with REST fallback)
+  // 2. Check if phone number already exists in Firestore Users collection
+  if (contact_number) {
+    await assertPhoneNumberUnique(contact_number);
+  }
+
+  // 3. Create Firebase Auth user (with REST fallback)
   const authUser = await createFirebaseAuthUser({
     email,
     password,
@@ -217,6 +445,7 @@ export async function registerUserService(
   const now = new Date();
 
   const passwordHash = hashPassword(password);
+  const avatar_url = (data.avatar_url || data.profile_image || data.photo_url || null) as string | null;
 
   // 2. Build Base Identity document (Users collection) - COMPLETE MASTER DATA (NO PREFIX)
   const userData: Record<string, unknown> = {
@@ -229,6 +458,8 @@ export async function registerUserService(
     password_hash: passwordHash,
     contact_number,
     role: firestoreRole,
+    avatar_url: avatar_url || null,
+    profile_image: avatar_url || null,
     account_status: (firestoreRole === 'Coach' || firestoreRole === 'Official') ? 'Pending' : 'Active',
     status: (firestoreRole === 'Coach' || firestoreRole === 'Official') ? 'pending' : 'active',
     is_approved: !(firestoreRole === 'Coach' || firestoreRole === 'Official'),
@@ -250,7 +481,22 @@ export async function registerUserService(
     const birthdate = String(data.birthdate || data.date_of_birth || '').trim();
     const gender = String(data.gender || '').trim();
     const province = String(data.province || data.location || '').trim();
-    const sportType = String(data.sport_type || data.sport || '').trim();
+    const rawSportsInput = Array.isArray(data.sports)
+      ? data.sports
+      : typeof data.sports === 'string' && data.sports.trim().startsWith('[')
+        ? (() => { try { return JSON.parse(data.sports); } catch { return []; } })()
+        : typeof data.sports === 'string' && data.sports.trim().length > 0
+          ? data.sports.split(',')
+          : [];
+    const normalizedSports = Array.from(
+      new Set(
+        [
+          ...rawSportsInput.map((s: any) => String(s || '').trim()),
+          String(data.sport_type || data.sport || '').trim(),
+        ].filter(Boolean)
+      )
+    );
+    const sportType = normalizedSports[0] || String(data.sport_type || data.sport || '').trim();
     const position = String(data.position || 'Unassigned').trim();
     const jerseyNumber = data.jersey_number !== undefined ? Number(data.jersey_number) : null;
     const recruitmentStatus = data.recruitment_status ? String(data.recruitment_status).trim() : 'Available';
@@ -283,10 +529,11 @@ export async function registerUserService(
       proof_of_residency: false,
       document_urls: [],
     };
-    if (file) {
+    const athleteFiles = Array.isArray(file) ? file : file ? [file] : [];
+    for (const f of athleteFiles) {
       const existingUrls = Array.isArray(docsPayload.document_urls) ? docsPayload.document_urls : [];
-      if (!existingUrls.includes(file.originalname)) {
-        docsPayload.document_urls = [...existingUrls, file.originalname];
+      if (!existingUrls.includes(f.originalname)) {
+        docsPayload.document_urls = [...existingUrls, f.originalname];
       }
     }
     const achievements = Array.isArray(data.achievements) ? data.achievements : [];
@@ -296,6 +543,7 @@ export async function registerUserService(
     userData.gender = gender;
     userData.province = province;
     userData.sport_type = sportType;
+    userData.sports = normalizedSports.length > 0 ? normalizedSports : (sportType ? [sportType] : []);
     userData.position = position;
     userData.jersey_number = jerseyNumber;
     userData.recruitment_status = recruitmentStatus;
@@ -315,11 +563,13 @@ export async function registerUserService(
     profileData.province = province;
     profileData.sports_type = sportType;
     profileData.sport_type = sportType;
+    profileData.sports = normalizedSports.length > 0 ? normalizedSports : (sportType ? [sportType] : []);
     profileData.position = position;
     profileData.jersey_number = jerseyNumber !== undefined ? jerseyNumber : null;
     profileData.height_cm = heightCm || null;
     profileData.weight_kg = weightKg || null;
-    profileData.avatar_url = userData.avatar_url || null;
+    profileData.avatar_url = avatar_url || null;
+    profileData.profile_image = avatar_url || null;
     profileData.recruitment_status = recruitmentStatus;
     profileData.leaderboard_rank = Number(rank || 0);
     profileData.rank = rank;
@@ -364,13 +614,72 @@ export async function registerUserService(
     const regionalAffiliation = String(data.regional_affiliation || '').trim();
     const nationalLeague = String(data.national_sports_league || data.league || '').trim();
     const quote = data.quote !== undefined && data.quote !== null ? String(data.quote).trim() : null;
-    let profDocs: string[] = Array.isArray(data.professional_documents)
-      ? (data.professional_documents as string[]).map((d) => typeof d === 'string' ? d : (d as any)?.name || 'document')
-      : [];
-    if (file && !profDocs.includes(file.originalname)) {
-      profDocs.push(file.originalname);
+
+    let rawProfDocs: any[] = [];
+    if (Array.isArray(data.professional_documents)) {
+      rawProfDocs = data.professional_documents;
+    } else if (typeof data.professional_documents === 'string') {
+      const trimmed = data.professional_documents.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) rawProfDocs = parsed;
+        } catch {
+          if (trimmed) rawProfDocs = [trimmed];
+        }
+      } else if (trimmed) {
+        rawProfDocs = [trimmed];
+      }
     }
-    profDocs = Array.from(new Set(profDocs));
+
+    const profDocs: Array<string | { name: string; url?: string }> = rawProfDocs
+      .map((d) => {
+        if (typeof d === 'string') return d.trim();
+        if (d && typeof d === 'object') {
+          const name = String((d as any).name || 'coach_license.pdf').trim();
+          const url = typeof (d as any).url === 'string' ? (d as any).url.trim() : undefined;
+          return url ? { name, url } : name;
+        }
+        return '';
+      })
+      .filter((d) => (typeof d === 'string' ? d.length > 0 : Boolean(d.name)));
+
+    const uploadedFiles: Express.Multer.File[] = Array.isArray(file) ? file : file ? [file] : [];
+    for (const uploaded of uploadedFiles) {
+      const fileName = uploaded.originalname || 'coach_license.pdf';
+      let inlineUrl: string | undefined;
+      try {
+        if (uploaded.buffer && uploaded.mimetype?.startsWith('image/')) {
+          const compressed = await sharp(uploaded.buffer)
+            .resize({ width: 1000, withoutEnlargement: true })
+            .jpeg({ quality: 72 })
+            .toBuffer();
+          if (compressed.length <= 650 * 1024) {
+            inlineUrl = `data:image/jpeg;base64,${compressed.toString('base64')}`;
+          }
+        } else if (uploaded.buffer && uploaded.buffer.length <= 650 * 1024) {
+          const mime = uploaded.mimetype || 'application/pdf';
+          inlineUrl = `data:${mime};base64,${uploaded.buffer.toString('base64')}`;
+        }
+      } catch {
+        // Fallback to storing filename reference
+      }
+      const existingIdx = profDocs.findIndex((d) => (typeof d === 'string' ? d : d.name) === fileName);
+      const entry = inlineUrl ? { name: fileName, url: inlineUrl } : fileName;
+      if (existingIdx >= 0) {
+        profDocs[existingIdx] = entry;
+      } else {
+        profDocs.push(entry);
+      }
+    }
+
+    const certLicense = String(data.certification_license_num || data.coach_license_number || data.license_number || '').trim();
+    if (!certLicense) {
+      throw new ServiceError('Coach license number is required before signing up.', 400);
+    }
+    if (profDocs.length === 0) {
+      throw new ServiceError('Coach license or certification document is required before signing up.', 400);
+    }
     const athletesManaged = Array.isArray(data.athlete_managed) ? data.athlete_managed : [];
 
     // Complete info on Users table
@@ -379,8 +688,11 @@ export async function registerUserService(
     userData.current_institution = institution;
     userData.regional_affiliation = regionalAffiliation;
     userData.national_sports_league = nationalLeague;
+    userData.certification_license_num = certLicense;
+    userData.coach_license_number = certLicense;
     userData.quote = quote;
     userData.professional_documents = profDocs;
+    userData.uploaded_documents = profDocs;
     userData.athlete_managed = athletesManaged;
 
     // Complete research paper data dictionary for Coach_Profiles table
@@ -395,6 +707,8 @@ export async function registerUserService(
     profileData.current_institution = institution;
     profileData.regional_affiliation = regionalAffiliation;
     profileData.national_sports_league = nationalLeague;
+    profileData.certification_license_num = certLicense;
+    profileData.coach_license_number = certLicense;
     profileData.team_id = (data.team_id as string) || null;
     profileData.teams_managed = Array.isArray(data.teams_managed) ? data.teams_managed : [];
     profileData.athletes_managed = Array.isArray(data.athletes_managed) ? data.athletes_managed : [];
@@ -402,8 +716,9 @@ export async function registerUserService(
     profileData.matches_logged = 0;
     profileData.total_matches_logged = 0;
     profileData.professional_documents = profDocs;
-    profileData.profile_image = userData.avatar_url || null;
-    profileData.avatar_url = userData.avatar_url || null;
+    profileData.uploaded_documents = profDocs;
+    profileData.profile_image = avatar_url || null;
+    profileData.avatar_url = avatar_url || null;
     profileData.quote = quote;
     profileData.system_statistics = {
       metric_logs: 0,
@@ -429,7 +744,6 @@ export async function registerUserService(
     userData.account_status = 'Pending';
     userData.status = 'pending';
     userData.is_approved = false;
-    userData.isApproved = false;
     userData.is_active = true;
 
     // Complete research paper data dictionary for Official_Profiles table
@@ -442,7 +756,6 @@ export async function registerUserService(
     profileData.account_status = 'Pending';
     profileData.status = 'pending';
     profileData.is_approved = false;
-    profileData.isApproved = false;
     profileData.is_active = true;
     profileData.avatar_url = userData.avatar_url || null;
     profileData.profile_image = userData.avatar_url || null;
@@ -473,6 +786,8 @@ export async function registerUserService(
     profileData.is_active = true;
     profileData.is_elevated = true;
     profileData.permissions = ['all'];
+    profileData.avatar_url = avatar_url || null;
+    profileData.profile_image = avatar_url || null;
     const rawKey = String(data.admin_security_key || '');
     profileData.admin_security_key = hashAdminSecurityKey(rawKey);
     profileData.created_at = now.toISOString();
@@ -539,14 +854,16 @@ export async function registerUserService(
   await writeUserToDatabase(db);
 
   // 5. Generate token & permissions
-  const token = generateToken(uid, email, firestoreRole);
+  const tokenData = generateToken(uid, email, firestoreRole);
   const permissions = ROLE_PERMISSIONS_MAP[firestoreRole];
 
   return {
     user: sanitizeUser(userData),
     profile: sanitizeProfile(profileData),
     permissions: ROLE_PERMISSIONS_MAP[firestoreRole] || [],
-    token,
+    token: tokenData.token,
+    accessToken: tokenData.accessToken,
+    refreshToken: tokenData.refreshToken,
   };
 }
 
@@ -555,22 +872,52 @@ export async function registerUserService(
  * ACCEPTANCE CRITERIA: Missing certification files block creation with 400 Bad Request.
  * Creates Users, Coach_Profiles, and Coach_Settings records atomically in Firestore.
  */
-export async function registerCoachService(data: Record<string, unknown>, file?: Express.Multer.File) {
-  const docs = data.professional_documents;
-  const validDocs = Array.isArray(docs)
-    ? (docs as any[]).map((d) => (typeof d === 'string' ? d.trim() : d?.name || 'coach_document.pdf')).filter(Boolean)
-    : typeof docs === 'string' && docs.trim().length > 0
-    ? [docs.trim()]
-    : [];
+export async function registerCoachService(data: Record<string, unknown>, file?: Express.Multer.File | Express.Multer.File[]) {
+  const certLicense = String(data.certification_license_num || data.coach_license_number || data.license_number || '').trim();
+  if (!certLicense) {
+    throw new ServiceError('Coach license number is required before signing up.', 400);
+  }
 
-  if (file && validDocs.length === 0) {
-    validDocs.push(file.originalname || 'coach_document.pdf');
+  const docs = data.professional_documents;
+  let parsedDocs: any[] = [];
+  if (Array.isArray(docs)) {
+    parsedDocs = docs;
+  } else if (typeof docs === 'string' && docs.trim().length > 0) {
+    const trimmed = docs.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) parsedDocs = parsed;
+      } catch {
+        parsedDocs = [trimmed];
+      }
+    } else {
+      parsedDocs = [trimmed];
+    }
+  }
+
+  const validDocs = parsedDocs
+    .map((d) => {
+      if (typeof d === 'string') return d.trim();
+      if (d && typeof d === 'object') {
+        const name = String((d as any).name || 'coach_document.pdf').trim();
+        const url = typeof (d as any).url === 'string' ? (d as any).url.trim() : undefined;
+        return url ? { name, url } : name;
+      }
+      return '';
+    })
+    .filter((d) => (typeof d === 'string' ? d.length > 0 : Boolean(d.name)));
+
+  const uploadedFiles = Array.isArray(file) ? file : file ? [file] : [];
+  if (uploadedFiles.length === 0 && validDocs.length === 0) {
+    throw new ServiceError('Coach license or certification document is required before signing up.', 400);
   }
 
   // Force role to Coach
   const payload = {
     ...data,
     role: 'Coach',
+    certification_license_num: certLicense,
     professional_documents: validDocs,
   };
 
@@ -582,34 +929,42 @@ export async function registerCoachService(data: Record<string, unknown>, file?:
  */
 export async function loginUserService(email: string, password: string) {
   const cleanEmail = (email || '').trim().toLowerCase();
+  const cleanPassword = (password || '').trim();
 
-  // Try primary db (v2) first, then fall back to v1 for Users
-  const getUserDoc = async (emailStr: string) => {
-    const q = await db.collection('Users').where('email', '==', emailStr).limit(1).get().catch(() => null);
-    if (q && !q.empty) return q.docs[0];
-    return null;
-  };
-
-  let userDoc = await getUserDoc(cleanEmail);
-  if (!userDoc) {
-    userDoc = await getUserDoc(email.trim());
-  }
+  // Fetch Users doc in parallel with Firebase Auth verification to eliminate sequential RTT
+  const getUserDocPromise = db.collection('Users').where('email', '==', cleanEmail).limit(1).get()
+    .then(async (q) => {
+      if (q && !q.empty) return q.docs[0];
+      if (email.trim() !== cleanEmail) {
+        const q2 = await db.collection('Users').where('email', '==', email.trim()).limit(1).get().catch(() => null);
+        if (q2 && !q2.empty) return q2.docs[0];
+      }
+      return null;
+    })
+    .catch(() => null);
 
   let uid = '';
   let firebaseIdToken = '';
+  let authErr: any = null;
 
-  const cleanPassword = (password || '').trim();
-
-  try {
-    let userCredential;
+  const signInPromise = (async () => {
     try {
-      userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, password);
-    } catch {
-      userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, cleanPassword);
+      let userCredential;
+      try {
+        userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, password);
+      } catch {
+        userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, cleanPassword);
+      }
+      firebaseIdToken = await userCredential.user.getIdToken();
+      uid = userCredential.user.uid;
+    } catch (err: any) {
+      authErr = err;
     }
-    firebaseIdToken = await userCredential.user.getIdToken();
-    uid = userCredential.user.uid;
-  } catch (err: any) {
+  })();
+
+  let [userDoc] = await Promise.all([getUserDocPromise, signInPromise]);
+
+  if (authErr) {
     if (userDoc) {
       const userData = userDoc.data();
       const storedPass = String(userData.password_hash || userData.password || '');
@@ -625,8 +980,8 @@ export async function loginUserService(email: string, password: string) {
       }
     } else {
       throw {
-        code: err.code || 'auth/invalid-credential',
-        message: err.message || 'Invalid email or password.',
+        code: authErr.code || 'auth/invalid-credential',
+        message: authErr.message || 'Invalid email or password.',
       };
     }
   }
@@ -645,6 +1000,9 @@ export async function loginUserService(email: string, password: string) {
   const roleStr = String(role || '').toLowerCase();
   const isAdmin = roleStr.includes('admin');
 
+  let isApprovedFlag = !(roleStr.includes('official') || roleStr.includes('coach'));
+  let isApprovedStatus = isApprovedFlag;
+
   // Admissions Gate: Intercept login if Coach or Official is not approved by system admin
   if (!isAdmin && (roleStr.includes('official') || roleStr.includes('coach'))) {
     const rawStatus = String(
@@ -654,20 +1012,73 @@ export async function loginUserService(email: string, password: string) {
       ''
     ).toLowerCase().trim();
 
-    const isApprovedFlag = userData.is_approved === true || userData.isApproved === true;
-    const isApprovedStatus = rawStatus === 'approved' || rawStatus === 'active' || rawStatus === 'verified';
+    const userDirectApproved =
+      userData.is_approved === true ||
+      userData.isApproved === true ||
+      userData.is_verified === true ||
+      userData.isVerified === true ||
+      rawStatus === 'approved' ||
+      rawStatus === 'active' ||
+      rawStatus === 'verified';
+
+    if (userDirectApproved) {
+      isApprovedFlag = true;
+      isApprovedStatus = true;
+    } else if (roleStr.includes('coach')) {
+      // Cross-check Coach_Profiles to prevent login gate desynchronization
+      const cleanCoachUid = canonicalUid.replace(/^coach_/, '');
+      let coachSnap = await db.collection('Coach_Profiles').doc(`coach_${cleanCoachUid}`).get().catch(() => null);
+      if (!coachSnap || !coachSnap.exists) {
+        coachSnap = await db.collection('Coach_Profiles').doc(cleanCoachUid).get().catch(() => null);
+      }
+      if (coachSnap && coachSnap.exists) {
+        const cData = coachSnap.data()!;
+        const cStatus = String(cData.status || cData.account_status || '').toLowerCase().trim();
+        const cApproved =
+          cData.is_approved === true ||
+          cData.isApproved === true ||
+          cData.is_verified === true ||
+          cData.isVerified === true ||
+          cStatus === 'approved' ||
+          cStatus === 'active' ||
+          cStatus === 'verified';
+
+        if (cApproved) {
+          isApprovedFlag = true;
+          isApprovedStatus = true;
+          // Synchronize Users document immediately
+          const syncUpdates = {
+            account_status: 'Active',
+            status: 'approved',
+            certification_status: 'approved',
+            is_approved: true,
+            is_verified: true,
+            updated_at: new Date(),
+          };
+          await db.collection('Users').doc(canonicalUid).set(syncUpdates, { merge: true }).catch(() => null);
+        }
+      }
+    }
 
     if (!isApprovedFlag && !isApprovedStatus) {
       const entityName = roleStr.includes('coach') ? 'coach' : 'official';
       if (rawStatus === 'rejected' || rawStatus === 'declined') {
-        const reason = userData.rejection_reason ? `: ${userData.rejection_reason}` : '.';
-        throw new ServiceError(`Your ${entityName} account application was declined by the system administrator${reason}`, 403);
+        // Allow declined coaches to authenticate into the mobile resubmission screen
+        if (!roleStr.includes('coach')) {
+          const reason = userData.rejection_reason ? `: ${userData.rejection_reason}` : '.';
+          throw new ServiceError(`Your ${entityName} account application was declined by the system administrator${reason}`, 403);
+        }
+      } else {
+        throw new ServiceError(`Your ${entityName} account is pending system admin approval.`, 403);
       }
-      throw new ServiceError(`Your ${entityName} account is pending system admin approval.`, 403);
     }
   }
 
-  const token = generateToken(canonicalUid, userData.email, role);
+  const tokenData = generateToken(canonicalUid, userData.email, role, isApprovedStatus, {
+    status: isApprovedStatus ? 'approved' : (userData.status || 'pending'),
+    account_status: isApprovedStatus ? 'Active' : (userData.account_status || 'Pending'),
+    rejection_reason: userData.rejection_reason || null,
+  });
 
   return {
     user: sanitizeUser({
@@ -676,13 +1087,17 @@ export async function loginUserService(email: string, password: string) {
       last_name: userData.last_name,
       email: userData.email,
       role,
-      account_status: userData.account_status,
-      status: userData.status,
-      is_approved: userData.is_approved,
-      isApproved: userData.isApproved,
+      account_status: isApprovedStatus ? 'Active' : (userData.account_status || 'Pending'),
+      status: isApprovedStatus ? 'approved' : (userData.status || 'pending'),
+      is_approved: isApprovedFlag || isApprovedStatus,
+      isApproved: isApprovedFlag || isApprovedStatus,
+      is_verified: isApprovedFlag || isApprovedStatus,
+      isVerified: isApprovedFlag || isApprovedStatus,
       rejection_reason: userData.rejection_reason || null,
     }),
-    token,
+    token: tokenData.token,
+    accessToken: tokenData.accessToken,
+    refreshToken: tokenData.refreshToken,
     firebase_id_token: firebaseIdToken,
   };
 }
@@ -947,7 +1362,8 @@ export async function socialLoginService(
       const docSnap = await db.collection('Users').doc(id).get();
       if (docSnap.exists) {
         userDoc = docSnap;
-        uid = docSnap.id;
+        const d = docSnap.data();
+        uid = d?.canonical_uid || d?.user_id || docSnap.id;
         break;
       }
     }
@@ -957,13 +1373,35 @@ export async function socialLoginService(
       let snap = await db.collection('Users').where('email', '==', cleanEmail).limit(1).get();
       if (!snap.empty) {
         userDoc = snap.docs[0];
-        uid = userDoc.id;
+        const d = userDoc.data();
+        uid = d?.canonical_uid || d?.user_id || userDoc.id;
       } else if (rawEmail && rawEmail !== cleanEmail) {
         snap = await db.collection('Users').where('email', '==', rawEmail).limit(1).get();
         if (!snap.empty) {
           userDoc = snap.docs[0];
-          uid = userDoc.id;
+          const d = userDoc.data();
+          uid = d?.canonical_uid || d?.user_id || userDoc.id;
         }
+      }
+    }
+
+    // 3. Query Users collection by social ID (facebook_id or social_id) or linked emails
+    if (!userDoc && uid) {
+      const cleanSocialId = uid.replace(/^(facebook|google)_/, '');
+      let snap = await db.collection('Users').where('facebook_id', '==', cleanSocialId).limit(1).get().catch(() => null);
+      if (!snap || snap.empty) {
+        snap = await db.collection('Users').where('social_id', '==', cleanSocialId).limit(1).get().catch(() => null);
+      }
+      if (!snap || snap.empty) {
+        snap = await db.collection('Users').where('facebook_email', '==', cleanEmail).limit(1).get().catch(() => null);
+      }
+      if (!snap || snap.empty) {
+        snap = await db.collection('Users').where('linked_emails', 'array-contains', cleanEmail).limit(1).get().catch(() => null);
+      }
+      if (snap && !snap.empty) {
+        userDoc = snap.docs[0];
+        const d = userDoc.data();
+        uid = d?.canonical_uid || d?.user_id || userDoc.id;
       }
     }
   } catch (firestoreErr) {
@@ -982,14 +1420,27 @@ export async function socialLoginService(
 
     // Record / update login timestamp and provider in Users collection
     try {
-      await db.collection('Users').doc(uid).set({
+      const resolvedAvatar = avatarUrl || userData.avatar_url || userData.profile_image || null;
+      const updatePayload: Record<string, any> = {
+        uid,
         provider,
         auth_provider: provider,
-        avatar_url: avatarUrl || userData.avatar_url || null,
+        avatar_url: resolvedAvatar,
+        profile_image: resolvedAvatar,
         updated_at: new Date(),
-      }, { merge: true });
+      };
+      await db.collection('Users').doc(uid).set(updatePayload, { merge: true });
+      if (resolvedAvatar) {
+        if (userRole === 'Athlete') {
+          await db.collection('Athlete_Profiles').doc(uid).set({ avatar_url: resolvedAvatar, profile_image: resolvedAvatar }, { merge: true }).catch(() => null);
+          await db.collection('Athlete_Profiles').doc(`ath_${uid}`).set({ avatar_url: resolvedAvatar, profile_image: resolvedAvatar }, { merge: true }).catch(() => null);
+        } else if (userRole === 'Coach') {
+          await db.collection('Coach_Profiles').doc(uid).set({ avatar_url: resolvedAvatar, profile_image: resolvedAvatar }, { merge: true }).catch(() => null);
+          await db.collection('Coach_Profiles').doc(`coach_${uid}`).set({ avatar_url: resolvedAvatar, profile_image: resolvedAvatar }, { merge: true }).catch(() => null);
+        }
+      }
     } catch (updateErr) {
-      console.error('Error updating login metadata in Users:', updateErr);
+      console.error('Error updating login metadata in Users collection:', updateErr);
     }
   }
 
@@ -1001,6 +1452,7 @@ export async function socialLoginService(
         if (coachDoc.exists) {
           userRole = 'Coach';
           const cData = coachDoc.data()!;
+          uid = cData.user_id || cData.uid || coachDoc.id.replace(/^coach_/, '');
           firstName = cData.first_name || firstName;
           lastName = cData.last_name || lastName;
           avatarUrl = cData.avatar_url || avatarUrl;
@@ -1010,6 +1462,7 @@ export async function socialLoginService(
         if (coachPrefixed.exists) {
           userRole = 'Coach';
           const cData = coachPrefixed.data()!;
+          uid = cData.user_id || cData.uid || coachPrefixed.id.replace(/^coach_/, '');
           firstName = cData.first_name || firstName;
           lastName = cData.last_name || lastName;
           avatarUrl = cData.avatar_url || avatarUrl;
@@ -1022,6 +1475,7 @@ export async function socialLoginService(
         if (!coachEmailSnap.empty) {
           userRole = 'Coach';
           const cData = coachEmailSnap.docs[0].data();
+          uid = cData.user_id || cData.uid || coachEmailSnap.docs[0].id.replace(/^coach_/, '');
           firstName = cData.first_name || firstName;
           lastName = cData.last_name || lastName;
           avatarUrl = cData.avatar_url || avatarUrl;
@@ -1040,6 +1494,7 @@ export async function socialLoginService(
         if (athDoc.exists) {
           userRole = 'Athlete';
           const aData = athDoc.data()!;
+          uid = aData.user_id || aData.uid || uid;
           firstName = aData.first_name || firstName;
           lastName = aData.last_name || lastName;
           avatarUrl = aData.avatar_url || avatarUrl;
@@ -1049,6 +1504,7 @@ export async function socialLoginService(
         if (athPrefixed.exists) {
           userRole = 'Athlete';
           const aData = athPrefixed.data()!;
+          uid = aData.user_id || aData.uid || uid;
           firstName = aData.first_name || firstName;
           lastName = aData.last_name || lastName;
           avatarUrl = aData.avatar_url || avatarUrl;
@@ -1061,6 +1517,7 @@ export async function socialLoginService(
         if (!athEmailSnap.empty) {
           userRole = 'Athlete';
           const aData = athEmailSnap.docs[0].data();
+          uid = aData.user_id || aData.uid || uid;
           firstName = aData.first_name || firstName;
           lastName = aData.last_name || lastName;
           avatarUrl = aData.avatar_url || avatarUrl;
@@ -1136,18 +1593,32 @@ export async function socialLoginService(
       Boolean(additionalData?.years_of_experience) ||
       Boolean(additionalData?.birthdate);
 
+    const rawSocialContact = (additionalData?.contact_number || additionalData?.phoneNumber || additionalData?.phone_number) as string | undefined;
+    let socialContact = null;
+    if (rawSocialContact && typeof rawSocialContact === 'string' && rawSocialContact.trim()) {
+      socialContact = normalizePhoneNumber(rawSocialContact);
+      await assertPhoneNumberUnique(socialContact, uid);
+    }
+
+    const userFullName = `${firstName} ${lastName}`.trim();
+    const resolvedSocialAvatar = avatarUrl || additionalData?.avatar_url || additionalData?.profile_image || null;
     const userData: Record<string, any> = {
+      uid,
       user_id: uid,
       first_name: firstName,
       last_name: lastName,
-      full_name: `${firstName} ${lastName}`.trim(),
+      full_name: userFullName,
       email: cleanEmail,
-      contact_number: additionalData?.contact_number || null,
+      contact_number: socialContact,
+      phone_number: socialContact,
       role: userRole,
       provider,
       auth_provider: provider,
-      avatar_url: avatarUrl || null,
-      account_status: userRole === 'Coach' ? 'Pending' : 'Active',
+      avatar_url: resolvedSocialAvatar,
+      profile_image: resolvedSocialAvatar,
+      account_status: userRole === 'Coach' ? 'Pending' : 'Pending',
+      status: 'pending',
+      is_approved: userRole !== 'Coach',
       is_profile_complete: Boolean(hasProfileDetails),
       created_at: now,
       updated_at: now,
@@ -1159,7 +1630,8 @@ export async function socialLoginService(
       first_name: firstName,
       last_name: lastName,
       email: cleanEmail,
-      avatar_url: avatarUrl || null,
+      avatar_url: resolvedSocialAvatar,
+      profile_image: resolvedSocialAvatar,
       created_at: now,
       updated_at: now,
     };
@@ -1167,6 +1639,8 @@ export async function socialLoginService(
     if (userRole === 'Athlete') {
       const athleteId = `ath_${uid}`;
       profileData.athlete_id = athleteId;
+      profileData.avatar_url = resolvedSocialAvatar;
+      profileData.profile_image = resolvedSocialAvatar;
       profileData.birthdate = additionalData?.birthdate || '2001-01-01';
       profileData.gender = additionalData?.gender || 'Male';
       profileData.province = additionalData?.province || 'Camarines Sur';
@@ -1177,8 +1651,40 @@ export async function socialLoginService(
       profileData.weight_kg = additionalData?.weight_kg ?? null;
       profileData.recruitment_status = 'Available';
     } else if (userRole === 'Coach') {
+      const certLicense = String(
+        additionalData?.certification_license_num ||
+        additionalData?.coach_license_number ||
+        additionalData?.license_number ||
+        ''
+      ).trim();
+      const rawSocialDocs = Array.isArray(additionalData?.professional_documents)
+        ? additionalData.professional_documents
+        : typeof additionalData?.professional_documents === 'string' && additionalData.professional_documents.trim()
+        ? [additionalData.professional_documents.trim()]
+        : [];
+      const validSocialDocs = rawSocialDocs
+        .map((d: any) => {
+          if (typeof d === 'string') return d.trim();
+          if (d && typeof d === 'object') {
+            const name = String(d.name || 'coach_license.pdf').trim();
+            const url = typeof d.url === 'string' ? d.url.trim() : undefined;
+            return url ? { name, url } : name;
+          }
+          return '';
+        })
+        .filter((d: any) => (typeof d === 'string' ? d.length > 0 : Boolean(d.name)));
+
+      if (!certLicense) {
+        throw new ServiceError('Coach license number is required before signing up.', 400);
+      }
+      if (validSocialDocs.length === 0) {
+        throw new ServiceError('Coach license or certification document is required before signing up.', 400);
+      }
+
       const coachId = `coach_${uid}`;
       profileData.coach_id = coachId;
+      profileData.avatar_url = resolvedSocialAvatar;
+      profileData.profile_image = resolvedSocialAvatar;
       profileData.sport_type = additionalData?.sport_type || 'Basketball';
       profileData.coach_role = additionalData?.coach_role || 'Head Coach';
       profileData.current_institution = additionalData?.current_institution || 'Independent';
@@ -1187,8 +1693,24 @@ export async function socialLoginService(
       profileData.national_sports_league = additionalData?.national_sports_league || null;
       profileData.accreditation_number = additionalData?.accreditation_number || null;
       profileData.years_of_experience = Number(additionalData?.years_of_experience || 0);
-      profileData.certification_license_num = additionalData?.certification_license_num || null;
+      profileData.certification_license_num = certLicense;
+      profileData.coach_license_number = certLicense;
+      profileData.professional_documents = validSocialDocs;
+      profileData.uploaded_documents = validSocialDocs;
       profileData.account_status = 'Pending';
+      profileData.status = 'pending';
+      profileData.is_approved = false;
+
+      // Maintain strict segregation and synchronization of decoupled fields in Users collection
+      userData.sport_type = profileData.sport_type;
+      userData.current_institution = profileData.current_institution;
+      userData.regional_affiliation = profileData.regional_affiliation;
+      userData.national_sports_league = profileData.national_sports_league;
+      userData.years_of_experience = profileData.years_of_experience;
+      userData.certification_license_num = certLicense;
+      userData.coach_license_number = certLicense;
+      userData.professional_documents = validSocialDocs;
+      userData.uploaded_documents = validSocialDocs;
     }
 
     sanitizeProfile(profileData);
@@ -1222,21 +1744,65 @@ export async function socialLoginService(
 
   // BRANCH A: Account Exists in Firestore (or just successfully provisioned via registration)
   const finalRole = userRole || 'Athlete';
-  const token = generateToken(uid, cleanEmail, finalRole);
+  const tokenData = generateToken(uid, cleanEmail, finalRole);
+
+  const docData = userDoc && userDoc.exists ? userDoc.data() : null;
+  let docStatus = docData?.status || docData?.account_status;
+  let docIsApproved = docData?.isApproved ?? docData?.is_approved;
+
+  if (finalRole === 'Coach') {
+    const coachDocSnap = await db.collection('Coach_Profiles').doc(`coach_${uid}`).get().catch(() => null);
+    if (coachDocSnap && coachDocSnap.exists) {
+      const cData = coachDocSnap.data();
+      if (cData?.status || cData?.account_status) {
+        docStatus = cData.status || cData.account_status;
+      }
+      if (cData?.isApproved !== undefined || cData?.is_approved !== undefined || cData?.isVerified !== undefined) {
+        docIsApproved = cData.isApproved ?? cData.is_approved ?? cData.isVerified;
+      }
+    }
+  }
+
+  const isApprovedCandidate =
+    docIsApproved === true ||
+    ['approved', 'active', 'verified'].includes(String(docStatus || '').toLowerCase());
+
+  const resolvedStatus = isApprovedCandidate
+    ? 'approved'
+    : String(docStatus || (finalRole === 'Coach' ? 'pending' : 'active')).toLowerCase();
+  const resolvedIsApproved = finalRole === 'Coach' ? isApprovedCandidate : true;
+  const resolvedAccountStatus = isApprovedCandidate || finalRole !== 'Coach' ? 'Active' : 'Pending';
+
+  const cleanUid = uid.replace(/^(coach_|ath_)/, '');
+  const canonicalCoachId = finalRole === 'Coach' ? (uid.startsWith('coach_') ? uid : `coach_${cleanUid}`) : undefined;
 
   return {
     account_exists: true,
     require_signup: false,
     is_new_user: false,
-    token,
+    token: tokenData.token,
+    accessToken: tokenData.accessToken,
+    refreshToken: tokenData.refreshToken,
     user: sanitizeUser({
       user_id: uid,
+      uid: uid,
+      clean_uid: cleanUid,
+      coach_id: canonicalCoachId,
+      coachId: canonicalCoachId,
+      athlete_id: finalRole === 'Athlete' ? (uid.startsWith('ath_') ? uid : `ath_${cleanUid}`) : undefined,
+      athleteId: finalRole === 'Athlete' ? (uid.startsWith('ath_') ? uid : `ath_${cleanUid}`) : undefined,
       first_name: firstName,
       last_name: lastName,
       email: cleanEmail,
       role: finalRole,
       avatar_url: avatarUrl,
       provider,
+      status: resolvedStatus,
+      account_status: resolvedAccountStatus,
+      is_approved: resolvedIsApproved,
+      isApproved: resolvedIsApproved,
+      is_verified: resolvedIsApproved,
+      isVerified: resolvedIsApproved,
     }),
   };
 }
@@ -1277,14 +1843,13 @@ export async function getUserProfileService(uid: string) {
   const role = userData.role as UserRole;
 
   const profileCollection = ROLE_COLLECTION_MAP[role] || 'Athlete_Profiles';
-  let profileDoc = await db.collection(profileCollection).doc(uid).get();
-  if (!profileDoc.exists) {
-    const prefix = role === 'Athlete' ? 'ath_' : role === 'Coach' ? 'coach_' : role === 'Official' ? 'off_' : role === 'System Admin' ? 'admin_' : '';
-    if (prefix) {
-      profileDoc = await db.collection(profileCollection).doc(`${prefix}${uid}`).get();
-    }
-  }
-  const profileData = profileDoc.exists ? profileDoc.data() : null;
+  const prefix = role === 'Athlete' ? 'ath_' : role === 'Coach' ? 'coach_' : role === 'Official' ? 'off_' : role === 'System Admin' ? 'admin_' : '';
+  const [pRawDoc, pPrefixedDoc] = await Promise.all([
+    db.collection(profileCollection).doc(uid).get().catch(() => null),
+    prefix && !uid.startsWith(prefix) ? db.collection(profileCollection).doc(`${prefix}${uid}`).get().catch(() => null) : Promise.resolve(null),
+  ]);
+  const profileDoc = (pRawDoc && pRawDoc.exists) ? pRawDoc : (pPrefixedDoc && pPrefixedDoc.exists ? pPrefixedDoc : null);
+  const profileData = profileDoc ? profileDoc.data() : null;
   const permissions = ROLE_PERMISSIONS_MAP[role] || [];
 
   const userAvatar = userData.avatar_url || userData.profile_image || profileData?.avatar_url || profileData?.profile_image || null;
@@ -1304,6 +1869,9 @@ export async function getUserProfileService(uid: string) {
     profile_image: userAvatar,
     organization_name: orgName,
     organization: orgName,
+    status: userData.status || null,
+    account_status: userData.account_status || null,
+    rejection_reason: userData.rejection_reason || null,
     user: sanitizeUser({
       user_id: uid,
       uid,
@@ -1314,6 +1882,9 @@ export async function getUserProfileService(uid: string) {
       email: userData.email || '',
       contact_number: userData.contact_number || '',
       role,
+      status: userData.status || null,
+      account_status: userData.account_status || null,
+      rejection_reason: userData.rejection_reason || null,
       avatar_url: userAvatar,
       profile_image: userAvatar,
       organization_name: orgName,
@@ -1322,6 +1893,12 @@ export async function getUserProfileService(uid: string) {
       regional_affiliation: userData.regional_affiliation || profileData?.regional_affiliation || null,
       national_sports_league: userData.national_sports_league || profileData?.national_sports_league || null,
       sport: userData.sport || profileData?.sport || userData.sport_type || profileData?.sport_type || null,
+      sports: Array.isArray(profileData?.sports) && profileData.sports.length > 0
+        ? profileData.sports
+        : Array.isArray(userData.sports) && userData.sports.length > 0
+          ? userData.sports
+          : (userData.sport_type || profileData?.sport_type ? [userData.sport_type || profileData?.sport_type] : []),
+      stats_by_sport: profileData?.stats_by_sport || userData.stats_by_sport || undefined,
       created_at: userData.created_at,
       updated_at: userData.updated_at,
     }),
@@ -1583,15 +2160,13 @@ export async function changePasswordService(uid: string, newPassword: string) {
 
 export async function updateUserProfileService(uid: string, payload: Record<string, any>) {
   const rawUid = uid.replace(/^(coach_|ath_|off_|admin_)/, '');
-  let userDoc = await db.collection('Users').doc(uid).get();
-  let targetUid = uid;
-  if (!userDoc.exists) {
-    userDoc = await db.collection('Users').doc(rawUid).get();
-    if (userDoc.exists) {
-      targetUid = rawUid;
-    }
-  }
-  if (!userDoc.exists) {
+  const [u1, u2] = await Promise.all([
+    db.collection('Users').doc(uid).get().catch(() => null),
+    rawUid !== uid ? db.collection('Users').doc(rawUid).get().catch(() => null) : Promise.resolve(null),
+  ]);
+  const userDoc = (u1 && u1.exists) ? u1 : (u2 && u2.exists ? u2 : null);
+  const targetUid = (u1 && u1.exists) ? uid : rawUid;
+  if (!userDoc) {
     throw { code: 'USER_NOT_FOUND', message: 'User not found.' };
   }
 
@@ -1619,9 +2194,22 @@ export async function updateUserProfileService(uid: string, payload: Record<stri
   if (payload.last_name !== undefined) {
     userUpdates.last_name = payload.last_name;
   }
-  if (payload.contact_number !== undefined) {
-    userUpdates.contact_number = payload.contact_number;
-    profileUpdates.contact_number = payload.contact_number;
+  const rawContact = (payload.contact_number !== undefined ? payload.contact_number : (payload.phoneNumber !== undefined ? payload.phoneNumber : payload.phone_number)) as string | undefined;
+  if (rawContact !== undefined) {
+    const contactStr = typeof rawContact === 'string' ? rawContact.trim() : '';
+    if (contactStr) {
+      const normalizedContact = normalizePhoneNumber(contactStr);
+      await assertPhoneNumberUnique(normalizedContact, uid);
+      userUpdates.contact_number = normalizedContact;
+      userUpdates.phone_number = normalizedContact;
+      profileUpdates.contact_number = normalizedContact;
+      profileUpdates.phone_number = normalizedContact;
+    } else {
+      userUpdates.contact_number = null;
+      userUpdates.phone_number = null;
+      profileUpdates.contact_number = null;
+      profileUpdates.phone_number = null;
+    }
   }
   if (payload.organization_name !== undefined || payload.organization !== undefined) {
     const org = payload.organization_name || payload.organization;

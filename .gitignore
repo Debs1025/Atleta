@@ -22,9 +22,19 @@ Frontend/.env.*
 
 # Service Accounts and Secret Keys
 serviceAccountKey.json
+serviceAccountKey*.json
 Backend/serviceAccountKey.json
+Backend/serviceAccountKey*.json
 *.pem
 *.key
+.vercel/
+Backend/.vercel/
+
+# IDE & Build Outputs
+.idea/
+Frontend/.idea/
+*.apk
+*.docx
 
 # Logs
 logs/

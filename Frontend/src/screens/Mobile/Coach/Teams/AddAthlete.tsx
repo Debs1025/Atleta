@@ -1,12 +1,14 @@
 import React, { useState, useMemo, useEffect } from "react";
 import {
   ActivityIndicator,
+  Image,
   Modal,
   ScrollView,
   Text,
   TextInput,
   TouchableOpacity,
   View,
+  Keyboard,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -17,7 +19,9 @@ import {
   RosterAthlete,
 } from "../DataTypes";
 import { requestAuthenticatedJson } from "../../Authentication/authShared";
+import { getAthletesOfflineFirst } from "../../../../services/firebaseClient";
 import styles from "./styles/AddAthlete";
+import { AtletaAvatar } from "../../../../components/AtletaAvatar";
 
 export interface AddAthleteProps {
   teamDetails: TeamDetailsState;
@@ -46,18 +50,23 @@ export function AddAthlete({
   const [liveAthletes, setLiveAthletes] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Fetch only recruited / owned athletes belonging to this coach
+  // Fetch recruited / owned athletes belonging to this coach, with offline-first all-athletes fallback
   useEffect(() => {
     let isMounted = true;
     (async () => {
       try {
         setIsLoading(true);
         let rawList: any[] = [];
-        const coachAthletesRes = await requestAuthenticatedJson("/coaches/athletes").catch(() => null);
-        if (coachAthletesRes && Array.isArray(coachAthletesRes.athletes)) {
+        const coachAthletesRes = await requestAuthenticatedJson("/coaches/athletes", "GET", undefined, true).catch(() => null);
+        if (coachAthletesRes && Array.isArray(coachAthletesRes.athletes) && coachAthletesRes.athletes.length > 0) {
           rawList = coachAthletesRes.athletes;
         } else if (athletesPool && athletesPool.length > 0) {
           rawList = athletesPool;
+        } else {
+          const fallbackAthletes = await getAthletesOfflineFirst(teamDetails.sport_type).catch(() => []);
+          if (Array.isArray(fallbackAthletes) && fallbackAthletes.length > 0) {
+            rawList = fallbackAthletes;
+          }
         }
         if (isMounted) {
           setLiveAthletes(rawList);
@@ -73,11 +82,19 @@ export function AddAthlete({
     return () => {
       isMounted = false;
     };
-  }, [athletesPool]);
+  }, [athletesPool, teamDetails.sport_type]);
 
   // Base pool filtered strictly by team sport_type from both live athletes and coach's athletesPool
   const baseSportPool: AthleteItem[] = useMemo(() => {
-    const targetSport = (teamDetails.sport_type || "BASKETBALL").toUpperCase().trim();
+    const normalizeSport = (s: string) => {
+      const u = (s || '').toUpperCase().trim();
+      if (u.includes('TRACK') || u.includes('FIELD')) return 'TRACK AND FIELD';
+      if (u.includes('SWIM')) return 'SWIMMING';
+      if (u.includes('VOLLEY')) return 'VOLLEYBALL';
+      if (u.includes('BASKET')) return 'BASKETBALL';
+      return u;
+    };
+    const targetSport = normalizeSport(teamDetails.sport_type || "BASKETBALL");
     const athleteMap = new Map<string, AthleteItem>();
 
     const getCanonicalKey = (a: any) => {
@@ -121,11 +138,37 @@ export function AddAthlete({
       return rawPos;
     };
 
+    const athleteMatchesTargetSport = (a: any): boolean => {
+      const primary = normalizeSport(
+        a.sport || a.primary_sport || a.sports_type || a.sport_type || a.sport_category || a.category || ""
+      );
+      if (primary === targetSport) return true;
+      if (Array.isArray(a.sports) && a.sports.some((s: any) => normalizeSport(String(s || "")) === targetSport)) {
+        return true;
+      }
+      if (a.stats_by_sport && typeof a.stats_by_sport === "object") {
+        if (Object.keys(a.stats_by_sport).some((k) => normalizeSport(k) === targetSport)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const getSportSpecificPosition = (a: any): string => {
+      if (a.stats_by_sport && typeof a.stats_by_sport === "object") {
+        const key = Object.keys(a.stats_by_sport).find((k) => normalizeSport(k) === targetSport);
+        const bucket = key ? a.stats_by_sport[key] : null;
+        if (bucket?.position_tag || bucket?.position) {
+          return resolvePosition(bucket.position_tag || bucket.position);
+        }
+      }
+      return resolvePosition(a.position || a.primary_position);
+    };
+
     // 1. Process coach's handled pool
     if (athletesPool && athletesPool.length > 0) {
       athletesPool.forEach((a) => {
-        const aSport = (a.sport_type || "").toUpperCase().trim();
-        if (aSport === targetSport) {
+        if (athleteMatchesTargetSport(a)) {
           const aId = a.athlete_id || a.user_id;
           const cKey = getCanonicalKey(a);
           if (cKey && !athleteMap.has(cKey)) {
@@ -133,14 +176,12 @@ export function AddAthlete({
               athlete_id: aId,
               full_name: a.full_name || "Athlete",
               id_number: a.jersey_number ? `#${a.jersey_number}` : aId.slice(-6).toUpperCase(),
-              grad_class: (a as any).status_tag || (a.is_eligibility_verified !== false ? "Verified Eligibility" : "Pending Action"),
-              primary_position: resolvePosition(a.position),
+              grad_class: (a as any).status_tag || "Active Athlete",
+              primary_position: getSportSpecificPosition(a),
               jersey_number: a.jersey_number ? String(a.jersey_number) : "00",
-              is_verified: a.is_eligibility_verified !== false,
-              missing_documents: Array.isArray(a.missing_documents) && a.missing_documents.length > 0
-                ? a.missing_documents
-                : (a.is_eligibility_verified === false ? ["Pending Required Documents"] : undefined),
-              status_tag: a.is_eligibility_verified === false ? "RESTRICTED" : "ACTIVE ROTATION",
+              is_verified: true,
+              missing_documents: undefined,
+              status_tag: "ACTIVE ROTATION",
             });
           }
         }
@@ -150,28 +191,25 @@ export function AddAthlete({
     // 2. Process live Firestore athletes
     if (liveAthletes && liveAthletes.length > 0) {
       liveAthletes.forEach((a) => {
-        const aSport = (a.sport_type || a.sport_category || a.category || "").toUpperCase().trim();
-        if (aSport === targetSport) {
+        if (athleteMatchesTargetSport(a)) {
           const aId = a.athlete_id || a.user_id;
           const cKey = getCanonicalKey(a);
           const fullName = a.full_name || `${a.first_name || ""} ${a.last_name || ""}`.trim() || "Athlete";
-          const isVerified = a.is_eligibility_verified !== false;
+          const isVerified = true;
 
-          // If not in map, or if existing in map is unverified while live is verified/better named
+          // If not in map, or if existing in map has a placeholder name while live is better named
           const existing = athleteMap.get(cKey);
-          if (!existing || (!existing.is_verified && isVerified) || (existing.full_name === "Athlete" && fullName !== "Athlete")) {
+          if (!existing || (existing.full_name === "Athlete" && fullName !== "Athlete")) {
             athleteMap.set(cKey, {
               athlete_id: aId,
               full_name: fullName,
               id_number: a.jersey_number ? `#${a.jersey_number}` : (existing?.id_number || aId.slice(-6).toUpperCase()),
-              grad_class: a.grad_class || (isVerified ? "Verified Eligibility" : "Pending Action"),
-              primary_position: resolvePosition(a.position || a.primary_position),
+              grad_class: a.grad_class || "Active Athlete",
+              primary_position: getSportSpecificPosition(a),
               jersey_number: a.jersey_number ? String(a.jersey_number) : (existing?.jersey_number || "00"),
               is_verified: isVerified,
-              missing_documents: Array.isArray(a.missing_documents) && a.missing_documents.length > 0
-                ? a.missing_documents
-                : (!isVerified ? ["Pending Required Documents"] : undefined),
-              status_tag: !isVerified ? "RESTRICTED" : "ACTIVE ROTATION",
+              missing_documents: undefined,
+              status_tag: "ACTIVE ROTATION",
             });
           }
         }
@@ -350,9 +388,13 @@ export function AddAthlete({
               <View key={athlete.athlete_id} style={styles.athleteCard}>
                 {/* TOP CARD ROW */}
                 <View style={styles.cardTopRow}>
-                  <View style={styles.avatarThumbnail}>
-                    <Ionicons name="person" size={26} color="#64748B" />
-                  </View>
+                  <AtletaAvatar
+                    url={athlete.avatar_url || (athlete as any).profile_image || (athlete as any).profile_picture || (athlete as any).photo_url}
+                    name={athlete.full_name}
+                    size={44}
+                    borderRadius={8}
+                    style={styles.avatarThumbnail}
+                  />
 
                   <View style={styles.cardMainInfo}>
                     <View style={styles.nameIdRow}>
@@ -366,89 +408,29 @@ export function AddAthlete({
                     </View>
 
                     <Text style={styles.subMetaText}>
-                      {athlete.grad_class} • {athlete.primary_position}
+                      {athlete.primary_position} • {athlete.status_tag || "ACTIVE ROTATION"}
                     </Text>
-
-                    <View style={styles.badgeRow}>
-                      {athlete.is_verified ? (
-                        <>
-                          <Ionicons name="checkmark-circle" size={14} color="#10B981" />
-                          <Text style={styles.verifiedBadgeText}>
-                            Verified Eligibility
-                          </Text>
-                        </>
-                      ) : (
-                        <>
-                          <Ionicons name="alert-circle" size={14} color="#EF4444" />
-                          <Text style={styles.actionReqBadgeText}>Action Required</Text>
-                        </>
-                      )}
-                    </View>
                   </View>
                 </View>
 
-                {/* VERIFIED MARKERS / MISSING DOCS ALERT BOX */}
-                {athlete.is_verified ? (
-                  <>
-                    <View style={styles.dividerLine} />
-                    <View style={styles.markersRow}>
-                      <View style={styles.markerColumn}>
-                        <Text style={styles.markerLabel}>ELIGIBILITY STATUS</Text>
-                        <Text style={styles.markerValue}>Eligible & Verified</Text>
-                      </View>
-                      <View style={styles.markerColumn}>
-                        <Text style={styles.markerLabel}>ROSTER STATUS</Text>
-                        <Text style={styles.markerValue}>{athlete.status_tag || "Ready"}</Text>
-                      </View>
-                    </View>
-                  </>
-                ) : athlete.missing_documents && athlete.missing_documents.length > 0 ? (
-                  <View style={styles.alertBox}>
-                    <Text style={styles.alertTitle}>Missing Required Documents</Text>
-                    {athlete.missing_documents.map((doc, idx) => (
-                      <Text key={idx} style={styles.alertItemText}>
-                        • {doc}
-                      </Text>
-                    ))}
-                  </View>
-                ) : null}
-
-                {/* ACTION BUTTON: ADD OR NOTIFY */}
-                {athlete.is_verified ? (
-                  <TouchableOpacity
+                {/* ACTION BUTTON: ADD TO ROSTER */}
+                <TouchableOpacity
+                  style={[
+                    styles.cardActionButton,
+                    selected && styles.cardActionAdded,
+                  ]}
+                  onPress={() => handleToggleAthlete(athlete)}
+                  activeOpacity={0.8}
+                >
+                  <Text
                     style={[
-                      styles.cardActionButton,
-                      selected && styles.cardActionAdded,
+                      styles.cardActionButtonText,
+                      selected && styles.cardActionAddedText,
                     ]}
-                    onPress={() => handleToggleAthlete(athlete)}
-                    activeOpacity={0.8}
                   >
-                    <Text
-                      style={[
-                        styles.cardActionButtonText,
-                        selected && styles.cardActionAddedText,
-                      ]}
-                    >
-                      {selected ? "ADDED TO ROSTER ✓" : "ADD ATHLETE TO ROSTER"}
-                    </Text>
-                  </TouchableOpacity>
-                ) : (
-                  <TouchableOpacity
-                    style={[styles.notifyButton, isNotified && styles.notifyButtonDone]}
-                    disabled={isNotified}
-                    onPress={() => handleNotifyAthlete(athlete)}
-                    activeOpacity={0.8}
-                  >
-                    <Text
-                      style={[
-                        styles.notifyButtonText,
-                        isNotified && styles.notifyButtonDoneText,
-                      ]}
-                    >
-                      {isNotified ? "NOTIFICATION DISPATCHED ✓" : "NOTIFY ATHLETE"}
-                    </Text>
-                  </TouchableOpacity>
-                )}
+                    {selected ? "ADDED TO ROSTER ✓" : "ADD ATHLETE TO ROSTER"}
+                  </Text>
+                </TouchableOpacity>
               </View>
             );
           })
@@ -460,14 +442,15 @@ export function AddAthlete({
         <TouchableOpacity
           style={[
             styles.primaryCtaButton,
-            teamDetails.selected_roster.length === 0 && styles.primaryCtaDisabled,
+            teamDetails.selected_roster.length === 0 && { backgroundColor: "#1A2639", borderColor: "#2A3A52", borderWidth: 1 },
           ]}
-          disabled={teamDetails.selected_roster.length === 0}
           onPress={onNext}
           activeOpacity={0.8}
         >
-          <Text style={styles.primaryCtaText}>SET POSITIONS</Text>
-          <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
+          <Text style={[styles.primaryCtaText, teamDetails.selected_roster.length === 0 && { color: "#94A3B8" }]}>
+            {teamDetails.selected_roster.length === 0 ? "CREATE TEAM WITHOUT ROSTER" : "SET POSITIONS"}
+          </Text>
+          <Ionicons name="arrow-forward" size={18} color={teamDetails.selected_roster.length === 0 ? "#94A3B8" : "#FFFFFF"} />
         </TouchableOpacity>
       </View>
 
@@ -476,7 +459,13 @@ export function AddAthlete({
         visible={showSuccessNotifyModal}
         transparent
         animationType="fade"
-        onRequestClose={() => setShowSuccessNotifyModal(false)}
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowSuccessNotifyModal(false);
+        }}
       >
         <TouchableOpacity
           style={styles.modalOverlay}

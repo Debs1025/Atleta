@@ -15,6 +15,7 @@ import { requestAuthenticatedJson } from "../../Authentication/authShared";
 import styles from "./styles/CoachProfile";
 import { CoachProfileState, DEFAULT_COACH_PROFILE, UploadedDocument, CredentialItem } from "../DataTypes";
 import { getCoachProfileOfflineFirst } from "../../../../services/firebaseClient";
+import { getCoachInitials } from "../Components/AtletaHeader";
 
 export interface CoachProfileProps {
   visible: boolean;
@@ -92,10 +93,10 @@ export function CoachProfile({
         try {
           // Fetch from Firestore-backed offline first & backend API in parallel
           const [offlineProfileRes, profileRes, teamsRes, matchesRes]: [any, any, any, any] = await Promise.all([
-            getCoachProfileOfflineFirst(profileData?.user_id || profileData?.coach_id).catch(() => null),
+            getCoachProfileOfflineFirst(profileData?.user_id || profileData?.coach_id, forceFresh).catch(() => null),
             requestAuthenticatedJson("/coaches/profile").catch(() => null),
             requestAuthenticatedJson("/teams").catch(() => null),
-            requestAuthenticatedJson("/matches").catch(() => null),
+            requestAuthenticatedJson("/matches?scope=coach").catch(() => null),
           ]);
 
           const combined = profileRes || offlineProfileRes;
@@ -137,16 +138,11 @@ export function CoachProfile({
               totalAthletesCount = data.athletes_managed.length;
             }
 
-            const rawMatches = Array.isArray(matchesRes) ? matchesRes : (Array.isArray(matchesRes?.matches) ? matchesRes.matches : []);
-            const coachMatches = rawMatches.filter((m: any) => {
-              if (!currentCoachId) return true;
-              const mCoach = String(m.coach_id || m.logged_by_coach_id || "").replace(/^coach_/, "").toLowerCase();
-              if (mCoach && mCoach === currentCoachId) return true;
-              if (coachTeams.some((t: any) => t.team_id === m.team_id)) return true;
-              return false;
-            });
+            const rawMatches = (Array.isArray(matchesRes) ? matchesRes : (Array.isArray(matchesRes?.matches) ? matchesRes.matches : []))
+              .filter((m: any) => m && !m.deleted && !m.is_deleted);
 
-            let totalMatchesCount = coachMatches.length;
+            // /matches?scope=coach already scopes results to the authenticated coach's matches
+            let totalMatchesCount = rawMatches.length;
             if (!totalMatchesCount && (data.total_matches_logged || data.matches_logged)) {
               totalMatchesCount = Number(data.total_matches_logged || data.matches_logged || 0);
             }
@@ -201,8 +197,8 @@ export function CoachProfile({
               regional_affiliation: regionalAffiliation,
               national_sports_league: nationalLeague,
               regional_affiliations: {
-                association_name: regionalAffiliation || nationalLeague || "",
-                office_name: institution || "",
+                association_name: regionalAffiliation || "",
+                office_name: nationalLeague || "",
               },
               credentials: normalizedCreds,
               uploaded_documents: normalizedDocs,
@@ -291,7 +287,9 @@ export function CoachProfile({
                     onError={() => setAvatarError(true)}
                   />
                 ) : (
-                  <Ionicons name="person" size={44} color="#00C8FF" />
+                  <Text style={styles.modalAvatarInitials}>
+                    {getCoachInitials(profile.full_name || profile.first_name)}
+                  </Text>
                 )}
               </View>
 
@@ -302,7 +300,10 @@ export function CoachProfile({
             {/* CURRENT INSTITUTION CARD */}
             <View style={styles.cardContainer}>
               <Text style={styles.cyanSubLabel}>CURRENT INSTITUTION</Text>
-              <View style={styles.affiliationItemRow}>
+              <Text style={styles.fieldSubDescription}>
+                Academic institution or athletic club (e.g., Ateneo de Naga University)
+              </Text>
+              <View style={[styles.affiliationItemRow, { marginBottom: 0 }]}>
                 <Ionicons name="business-outline" size={18} color="#00C8FF" />
                 <Text style={styles.affiliationItemText}>
                   {profile.current_institution || "No Institution Specified"}
@@ -312,19 +313,28 @@ export function CoachProfile({
 
             {/* REGIONAL AFFILIATION CARD */}
             <View style={styles.cardContainer}>
-              <Text style={styles.cyanSubLabel}>REGIONAL AFFILIATION & LEAGUE</Text>
-
-              <View style={styles.affiliationItemRow}>
+              <Text style={styles.cyanSubLabel}>REGIONAL AFFILIATION</Text>
+              <Text style={styles.fieldSubDescription}>
+                Regional athletic board or local conference (e.g., Bicol Region Athletics Association / Bicol League)
+              </Text>
+              <View style={[styles.affiliationItemRow, { marginBottom: 0 }]}>
                 <Ionicons name="location-outline" size={18} color="#00C8FF" />
                 <Text style={styles.affiliationItemText}>
-                  {profile.regional_affiliation || profile.regional_affiliations?.association_name || "No Regional Affiliation"}
+                  {profile.regional_affiliation || "No Regional Affiliation Specified"}
                 </Text>
               </View>
+            </View>
 
+            {/* NATIONAL SPORTS LEAGUE CARD */}
+            <View style={styles.cardContainer}>
+              <Text style={styles.cyanSubLabel}>NATIONAL SPORTS LEAGUE</Text>
+              <Text style={styles.fieldSubDescription}>
+                National collegiate or professional league, if applicable (e.g., UAAP, NCAA, SBP, PVL)
+              </Text>
               <View style={[styles.affiliationItemRow, { marginBottom: 0 }]}>
                 <Ionicons name="trophy-outline" size={18} color="#00C8FF" />
                 <Text style={styles.affiliationItemText}>
-                  {profile.national_sports_league || profile.regional_affiliations?.office_name || "No League Specified"}
+                  {profile.national_sports_league || "No National League Specified"}
                 </Text>
               </View>
             </View>

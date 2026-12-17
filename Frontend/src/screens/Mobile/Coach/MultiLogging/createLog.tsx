@@ -12,6 +12,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  Keyboard,
 } from "react-native";
 import { Ionicons, FontAwesome5, MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -19,12 +20,14 @@ import { styles } from "./styles/createLog";
 import { SportCategory, AthleteRosterItem, MatchLogSessionState, SportConfigurationItem } from "./types";
 import { useMatchSession } from "./MatchSessionContext";
 import { API_BASE, getStoredAuthToken } from "../../Authentication/authShared";
-import { getAthletesOfflineFirst, getSportsOfflineFirst } from "../../../../services/firebaseClient";
+import { getAthletesOfflineFirst, getSportsOfflineFirst, parseSafeDate } from "../../../../services/firebaseClient";
+import { getEventsForSport, SportEventOption } from "./sportEvents";
 
 declare const process: any;
 
 interface CreateLogProps {
   initialAthletes?: any[];
+  defaultSport?: SportCategory | string;
   onBack?: () => void;
   onStartLogging?: (session: MatchLogSessionState) => void;
 }
@@ -237,14 +240,34 @@ export const searchVenuesOnline = async (query: string): Promise<LocationResult[
   return combined;
 };
 
-export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: CreateLogProps) {
+const COMMON_INJURIES = [
+  "Ankle Sprain",
+  "Knee Strain",
+  "Hamstring Strain",
+  "Cramps",
+  "Concussion",
+  "Shoulder Strain",
+  "Wrist Sprain",
+  "Other",
+];
+
+const INJURY_STATUSES = ["Out / Sidelined", "DNP-Injury", "Day-to-Day", "Questionable"];
+
+export function CreateLogScreen({ initialAthletes, defaultSport, onBack, onStartLogging }: CreateLogProps) {
   const insets = useSafeAreaInsets();
   const {
     session,
     setSportCategory,
     setSessionDetails,
     addAthleteToRoster,
+    addAthleteToBench,
     removeAthleteFromRoster,
+    removeAthleteFromBench,
+    toggleAthleteActiveStatus,
+    updateAthleteEvent,
+    markAthleteInjured,
+    removeInjury,
+    addInjury,
   } = useMatchSession();
 
   const [dbAthletes, setDbAthletes] = useState<AthleteRosterItem[]>([]);
@@ -253,6 +276,41 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
   const [loadingSports, setLoadingSports] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sessionDate, setSessionDate] = useState("");
+
+  // Sync initial sport category from prop if passed
+  useEffect(() => {
+    if (defaultSport) {
+      const norm = String(defaultSport).toUpperCase().trim();
+      let target: SportCategory = "BASKETBALL";
+      if (norm.includes("SWIM")) target = "SWIMMING";
+      else if (norm.includes("TRACK") || norm.includes("FIELD") || norm.includes("RUN")) target = "TRACK AND FIELD";
+      else if (norm.includes("VOLLEY")) target = "VOLLEYBALL";
+      else target = norm as SportCategory;
+      if (session.sport_type !== target) {
+        setSportCategory(target);
+      }
+    }
+  }, [defaultSport]);
+
+  const isBallSport = useMemo(() => {
+    const s = (session.sport_type || "").toUpperCase();
+    const isTimed =
+      s.includes("SWIM") ||
+      s.includes("TRACK") ||
+      s.includes("FIELD") ||
+      s.includes("RUN") ||
+      s.includes("ATHLETIC");
+    return !isTimed;
+  }, [session.sport_type]);
+
+  // Injury Section State
+  const [showInjuryModal, setShowInjuryModal] = useState(false);
+  const [injuryTargetAthlete, setInjuryTargetAthlete] = useState<AthleteRosterItem | null>(null);
+  const [eventPickerAthlete, setEventPickerAthlete] = useState<AthleteRosterItem | null>(null);
+  const [selectedInjuryType, setSelectedInjuryType] = useState("Ankle Sprain");
+  const [customInjuryType, setCustomInjuryType] = useState("");
+  const [selectedInjuryStatus, setSelectedInjuryStatus] = useState("Out / Sidelined");
+  const [injuryNotes, setInjuryNotes] = useState("");
   const [sessionTime, setSessionTime] = useState("");
   const [showErrors, setShowErrors] = useState(false);
   const [showInterruptionModal, setShowInterruptionModal] = useState(false);
@@ -510,22 +568,26 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
             const fullName = a.full_name || `${fName} ${lName}`.trim() || "Athlete";
             const teamName = a.team_name || a.team || a.current_affiliation?.team_name || "";
             const teamId = a.team_id || a.current_affiliation?.team_id || "";
+            const isSwim = sport === "SWIMMING";
+            const isTrack = sport === "TRACK AND FIELD";
+            const defaultEvent = isSwim ? "50m Freestyle" : isTrack ? "100m Dash" : (a.position || a.position_or_event || (sport === "BASKETBALL" ? "Guard" : "Player"));
+            const defaultDist = isSwim ? 50 : 100;
+
             return {
               athlete_id: a.athlete_id || a.user_id || `ath_${Date.now()}_${Math.random()}`,
               jersey_number: String(a.jersey_number ?? "00"),
               last_name: lName || fullName.split(" ").slice(-1)[0] || "",
               full_name: fullName.toUpperCase(),
-              position_or_event:
-                a.position ||
-                a.position_or_event ||
-                (sport === "BASKETBALL" ? "Guard" : sport === "SWIMMING" ? "Freestyle" : sport === "TRACK AND FIELD" ? "100m" : "Player"),
+              position_or_event: defaultEvent,
+              event: defaultEvent,
+              event_name: defaultEvent,
               is_active_on_field: false,
               avatar_url: a.avatar_url,
               sport_type: a.sport_type || sport,
               team_name: teamName,
               team_id: teamId,
               basketball_stats: { pts: 0, ast: 0, reb: 0, pf: 0, stl: 0, to: 0 },
-              timing_stats: { timer_seconds: 0, formatted_time: "00:00.00", distance_meters: 100, split_times: [], is_foul_dq: false },
+              timing_stats: { timer_seconds: 0, formatted_time: "00:00.00", distance_meters: defaultDist, split_times: [], is_foul_dq: false },
             };
           });
 
@@ -548,11 +610,14 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
 
   const handleSelectSport = (sport: SportCategory) => {
     setSportCategory(sport);
-    // Filter active roster to only include athletes matching newly selected sport
-    const retainedRoster = session.active_roster.filter((a) =>
+    // Filter active roster and bench roster to only include athletes matching newly selected sport
+    const retainedActive = session.active_roster.filter((a) =>
       matchesSport(a.sport_type, a.position_or_event, sport)
     );
-    setSessionDetails({ active_roster: retainedRoster });
+    const retainedBench = (session.bench_roster || []).filter((a) =>
+      matchesSport(a.sport_type, a.position_or_event, sport)
+    );
+    setSessionDetails({ active_roster: retainedActive, bench_roster: retainedBench });
   };
 
   const handleUpdateDate = (dateVal: string) => {
@@ -766,24 +831,29 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
     setSessionTime(effectiveTime);
 
     // Organize selected roster into active on-court vs bench roster
-    const allSelected = session.active_roster;
-    let activeRoster: AthleteRosterItem[] = [];
-    let benchRoster: AthleteRosterItem[] = [];
+    let activeRoster: AthleteRosterItem[] = session.active_roster.map((a) => ({ ...a, is_active_on_field: true }));
+    let benchRoster: AthleteRosterItem[] = (session.bench_roster || []).map((a) => ({ ...a, is_active_on_field: false }));
 
-    if (session.sport_type === "BASKETBALL" && allSelected.length > 5) {
-      activeRoster = allSelected.slice(0, 5).map((a) => ({ ...a, is_active_on_field: true }));
-      benchRoster = allSelected.slice(5).map((a) => ({ ...a, is_active_on_field: false }));
-    } else {
-      activeRoster = allSelected.map((a) => ({ ...a, is_active_on_field: true }));
-      benchRoster = [];
+    // Fallback: If basketball and no bench players were explicitly added, but active roster > 5, auto-bench beyond starting 5
+    if (session.sport_type === "BASKETBALL" && benchRoster.length === 0 && activeRoster.length > 5) {
+      benchRoster = activeRoster.slice(5).map((a) => ({ ...a, is_active_on_field: false }));
+      activeRoster = activeRoster.slice(0, 5);
     }
 
+    const allSelected = [...activeRoster, ...benchRoster];
     const allRosterIds = allSelected.map((a) => a.athlete_id);
+    const targetDateTimeMs = parseSafeDate(`${effectiveDate}, ${effectiveTime}`);
+    const combinedIso = targetDateTimeMs > 0 ? new Date(targetDateTimeMs).toISOString() : new Date().toISOString();
+
     setSessionDetails({
       date_time: `${effectiveDate}, ${effectiveTime}`,
+      date_iso: combinedIso,
+      match_date: combinedIso,
       location: effectiveLocation,
       active_roster: activeRoster,
       bench_roster: benchRoster,
+      injured_roster: session.injured_roster || [],
+      injuries: session.injuries || [],
       rosterAthletes: allRosterIds,
       roster_athletes: allRosterIds,
       awayRosterAthletes: [],
@@ -798,10 +868,46 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
     setShowSuccessModal(true);
   };
 
+  const openInjuryModalForAthlete = (athlete: AthleteRosterItem) => {
+    setInjuryTargetAthlete(athlete);
+    setSelectedInjuryType(COMMON_INJURIES[0]);
+    setCustomInjuryType("");
+    setSelectedInjuryStatus(INJURY_STATUSES[0]);
+    setInjuryNotes("");
+    setShowInjuryModal(true);
+  };
+
+  const handleConfirmAddInjury = () => {
+    if (!injuryTargetAthlete) {
+      Alert.alert("Select Athlete", "Please select an athlete to report an injury for.");
+      return;
+    }
+
+    const finalType = selectedInjuryType === "Other" && customInjuryType.trim()
+      ? customInjuryType.trim()
+      : selectedInjuryType;
+
+    markAthleteInjured(injuryTargetAthlete.athlete_id, {
+      injury_type: finalType,
+      quarter_or_set: "Pre-Match",
+      status: selectedInjuryStatus,
+      notes: injuryNotes.trim(),
+      athlete: injuryTargetAthlete,
+      player_name: injuryTargetAthlete.full_name || injuryTargetAthlete.last_name,
+      jersey_number: injuryTargetAthlete.jersey_number,
+      team: injuryTargetAthlete.team_name,
+    });
+
+    setShowInjuryModal(false);
+  };
+
   const filteredPool = useMemo(() => {
     return dbAthletes.filter((a) => {
-      const alreadySelected = session.active_roster.some((item) => item.athlete_id === a.athlete_id);
-      if (alreadySelected) return false;
+      const alreadySelected = session.active_roster.some((item) => item.athlete_id === a.athlete_id) ||
+        (session.bench_roster || []).some((item) => item.athlete_id === a.athlete_id);
+      const isInjured = (session.injuries || []).some((item) => item.athlete_id === a.athlete_id) ||
+        (session.injured_roster || []).some((item) => item.athlete_id === a.athlete_id);
+      if (alreadySelected || isInjured) return false;
       if (!searchQuery.trim()) return true;
       const q = searchQuery.toLowerCase();
       return (
@@ -811,7 +917,7 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
         String(a.jersey_number).includes(q)
       );
     });
-  }, [dbAthletes, session.active_roster, searchQuery]);
+  }, [dbAthletes, session.active_roster, session.bench_roster, session.injuries, session.injured_roster, searchQuery]);
 
   return (
     <View style={[styles.container, { paddingTop: Math.max(insets.top, 16) + 10 }]}>
@@ -947,13 +1053,57 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
                   </Text>
                 </View>
 
-                <TouchableOpacity
-                  style={styles.removeButton}
-                  onPress={() => removeAthleteFromRoster(athlete.athlete_id)}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="close" size={22} color="#EF4444" />
-                </TouchableOpacity>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {/* Bench Move Button (Ball games only) */}
+                  {isBallSport && (
+                    <TouchableOpacity
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 8,
+                        backgroundColor: "rgba(245, 158, 11, 0.12)",
+                        borderWidth: 1,
+                        borderColor: "rgba(245, 158, 11, 0.3)",
+                        justifyContent: "center",
+                        alignItems: "center",
+                        flexDirection: "row",
+                        gap: 4,
+                      }}
+                      onPress={() => toggleAthleteActiveStatus(athlete.athlete_id)}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="swap-horizontal" size={14} color="#F59E0B" />
+                      <Text style={{ color: "#F59E0B", fontSize: 10, fontWeight: "800" }}>BENCH</Text>
+                    </TouchableOpacity>
+                  )}
+
+                  {/* Medical Button */}
+                  <TouchableOpacity
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: "rgba(255, 77, 109, 0.12)",
+                      borderWidth: 1,
+                      borderColor: "rgba(255, 77, 109, 0.3)",
+                      justifyContent: "center",
+                      alignItems: "center",
+                    }}
+                    onPress={() => openInjuryModalForAthlete(athlete)}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="medkit-outline" size={16} color="#FF4D6D" />
+                  </TouchableOpacity>
+
+                  {/* Remove Button */}
+                  <TouchableOpacity
+                    style={styles.removeButton}
+                    onPress={() => removeAthleteFromRoster(athlete.athlete_id)}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="close" size={22} color="#EF4444" />
+                  </TouchableOpacity>
+                </View>
               </View>
             ))}
           </View>
@@ -991,9 +1141,61 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
                       {item.team_name && item.team_name !== "Unassigned" && item.team_name !== "Unassigned / No Team" ? ` • Team: ${item.team_name}` : ""}
                     </Text>
                   </View>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: "rgba(0, 210, 255, 0.12)", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: "rgba(0, 210, 255, 0.3)" }}>
-                    <Ionicons name="add" size={16} color="#00D2FF" />
-                    <Text style={{ color: "#00D2FF", fontSize: 12, fontWeight: "800" }}>ADD</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <TouchableOpacity
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 8,
+                        backgroundColor: "rgba(255, 77, 109, 0.12)",
+                        borderWidth: 1,
+                        borderColor: "rgba(255, 77, 109, 0.3)",
+                        justifyContent: "center",
+                        alignItems: "center",
+                      }}
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        openInjuryModalForAthlete(item);
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="medkit-outline" size={16} color="#FF4D6D" />
+                    </TouchableOpacity>
+
+                    {/* Bench button (Only for ball games) */}
+                    {isBallSport && (
+                      <TouchableOpacity
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 6,
+                          borderRadius: 8,
+                          backgroundColor: "rgba(245, 158, 11, 0.12)",
+                          borderWidth: 1,
+                          borderColor: "rgba(245, 158, 11, 0.3)",
+                          justifyContent: "center",
+                          alignItems: "center",
+                          flexDirection: "row",
+                          gap: 3,
+                        }}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          addAthleteToBench(item);
+                        }}
+                        activeOpacity={0.7}
+                      >
+                        <Ionicons name="swap-horizontal" size={14} color="#F59E0B" />
+                        <Text style={{ color: "#F59E0B", fontSize: 11, fontWeight: "800" }}>BENCH</Text>
+                      </TouchableOpacity>
+                    )}
+
+                    <TouchableOpacity
+                      style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: "rgba(0, 210, 255, 0.12)", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: "rgba(0, 210, 255, 0.3)" }}
+                      onPress={() => addAthleteToRoster(item)}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="add" size={16} color="#00D2FF" />
+                      <Text style={{ color: "#00D2FF", fontSize: 12, fontWeight: "800" }}>ADD</Text>
+                    </TouchableOpacity>
                   </View>
                 </TouchableOpacity>
               ))}
@@ -1004,12 +1206,191 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
               <Text style={{ color: "#8E9BAE", fontSize: 13, marginTop: 6, textAlign: "center" }}>
                 {searchQuery
                   ? `No ${session.sport_type} athletes match "${searchQuery}".`
-                  : session.active_roster.length > 0
+                  : (session.active_roster.length > 0 || (session.bench_roster && session.bench_roster.length > 0))
                   ? "All available athletes have been added to this session squad."
                   : `No registered ${session.sport_type} athletes found in your roster. Please recruit or assign athletes first.`}
               </Text>
             </View>
           ) : null}
+        </View>
+
+        {/* SUBSTITUTION / BENCH PLAYERS SECTION (Only for ball games) */}
+        {isBallSport && (
+          <View style={{ marginBottom: 18 }}>
+            <View style={styles.benchSectionHeader}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Ionicons name="swap-horizontal" size={14} color="#F59E0B" />
+                  <Text style={[styles.subLabel, { color: "#F59E0B", marginBottom: 0 }]}>
+                    SUBSTITUTION / BENCH PLAYERS ({session.bench_roster?.length || 0})
+                  </Text>
+                </View>
+                {Boolean(session.bench_roster && session.bench_roster.length > 0) && (
+                  <Text style={{ color: "#64748B", fontSize: 11 }}>Reserve Squad</Text>
+                )}
+              </View>
+            </View>
+
+            {session.bench_roster && session.bench_roster.length > 0 ? (
+              session.bench_roster.map((athlete) => (
+                <View key={athlete.athlete_id} style={styles.benchAthleteCard}>
+                  {athlete.avatar_url ? (
+                    <Image source={{ uri: athlete.avatar_url }} style={styles.avatarImage} />
+                  ) : (
+                    <View
+                      style={[
+                        styles.avatarPlaceholder,
+                        {
+                          backgroundColor: "rgba(245, 158, 11, 0.15)",
+                          borderWidth: 1,
+                          borderColor: "rgba(245, 158, 11, 0.3)",
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.avatarPlaceholderText, { color: "#F59E0B" }]}>
+                        {athlete.full_name.charAt(0)}
+                      </Text>
+                    </View>
+                  )}
+
+                  <View style={styles.athleteInfo}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                      <Text style={styles.athleteName}>{athlete.full_name}</Text>
+                      <View style={styles.benchBadge}>
+                        <Ionicons name="swap-horizontal" size={10} color="#F59E0B" />
+                        <Text style={styles.benchBadgeText}>BENCH / SUB</Text>
+                      </View>
+                    </View>
+                    <Text style={styles.athleteSubtitle}>
+                      {athlete.position_or_event} • #{athlete.jersey_number}
+                      {athlete.team_name && athlete.team_name !== "Unassigned" && athlete.team_name !== "Unassigned / No Team" ? ` • Team: ${athlete.team_name}` : ""}
+                    </Text>
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    {/* Promote to active starter */}
+                    <TouchableOpacity
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 8,
+                        backgroundColor: "rgba(0, 200, 255, 0.12)",
+                        borderWidth: 1,
+                        borderColor: "rgba(0, 200, 255, 0.3)",
+                      }}
+                      onPress={() => toggleAthleteActiveStatus(athlete.athlete_id)}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="arrow-up" size={14} color="#00C8FF" />
+                      <Text style={{ color: "#00C8FF", fontSize: 10, fontWeight: "800" }}>SQUAD</Text>
+                    </TouchableOpacity>
+
+                    {/* Medical button */}
+                    <TouchableOpacity
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 8,
+                        backgroundColor: "rgba(255, 77, 109, 0.12)",
+                        borderWidth: 1,
+                        borderColor: "rgba(255, 77, 109, 0.3)",
+                        justifyContent: "center",
+                        alignItems: "center",
+                      }}
+                      onPress={() => openInjuryModalForAthlete(athlete)}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="medkit-outline" size={16} color="#FF4D6D" />
+                    </TouchableOpacity>
+
+                    {/* Remove button */}
+                    <TouchableOpacity
+                      style={styles.removeButton}
+                      onPress={() => removeAthleteFromBench(athlete.athlete_id)}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="close" size={22} color="#EF4444" />
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))
+            ) : (
+              <View style={styles.emptyBenchCard}>
+                <Ionicons name="swap-horizontal-outline" size={20} color="#F59E0B" />
+                <Text style={styles.emptyBenchText}>
+                  No substitution or bench players added for this session. Use the bench button beside an athlete to add them to the bench.
+                </Text>
+              </View>
+            )}
+          </View>
+        )}
+
+        {/* INJURED / SIDELINED PLAYERS SECTION (Available for all sports) */}
+        <View style={{ marginBottom: 18 }}>
+          <View style={styles.injurySectionHeader}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Ionicons name="medical" size={14} color="#FF4D6D" />
+              <Text style={[styles.subLabel, { color: "#FF4D6D", marginBottom: 0 }]}>
+                INJURED / SIDELINED PLAYERS ({session.injuries?.length || 0})
+              </Text>
+            </View>
+          </View>
+
+          {session.injuries && session.injuries.length > 0 ? (
+            session.injuries.map((inj) => (
+              <View key={inj.id} style={styles.injuredAthleteCard}>
+                <View
+                  style={[
+                    styles.avatarPlaceholder,
+                    {
+                      backgroundColor: "rgba(255, 77, 109, 0.15)",
+                      borderWidth: 1,
+                      borderColor: "rgba(255, 77, 109, 0.3)",
+                    },
+                  ]}
+                >
+                  <Ionicons name="medkit" size={22} color="#FF4D6D" />
+                </View>
+
+                <View style={styles.athleteInfo}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                    <Text style={styles.athleteName}>{inj.player_name}</Text>
+                    <View style={styles.injuredBadge}>
+                      <Ionicons name="alert-circle" size={10} color="#FF4D6D" />
+                      <Text style={styles.injuredBadgeText}>{(inj.status || "OUT").toUpperCase()}</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.athleteSubtitle}>
+                    {inj.injury_type || "Injured"} • #{inj.jersey_number || "00"}
+                    {inj.quarter_or_set ? ` • ${inj.quarter_or_set}` : ""}
+                  </Text>
+                  {inj.notes ? (
+                    <Text style={{ color: "#94A3B8", fontSize: 11, fontStyle: "italic", marginTop: 2 }}>
+                      Note: {inj.notes}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <TouchableOpacity
+                  style={styles.removeButton}
+                  onPress={() => removeInjury(inj.id)}
+                  activeOpacity={0.7}
+                >
+                  <Ionicons name="trash-outline" size={20} color="#EF4444" />
+                </TouchableOpacity>
+              </View>
+            ))
+          ) : (
+            <View style={styles.emptyInjuryCard}>
+              <Ionicons name="medkit-outline" size={20} color="#FF4D6D" />
+              <Text style={styles.emptyInjuryText}>
+                No injured players logged for this session. Use the medical button beside an athlete to record an injury.
+              </Text>
+            </View>
+          )}
         </View>
 
         {showErrors && session.active_roster.length === 0 && (
@@ -1167,7 +1548,13 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
         visible={showInterruptionModal}
         transparent
         animationType="fade"
-        onRequestClose={() => setShowInterruptionModal(false)}
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowInterruptionModal(false);
+        }}
       >
         <View style={styles.interruptionOverlay}>
           <View style={styles.interruptionCard}>
@@ -1205,7 +1592,13 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
         visible={showSuccessModal}
         transparent
         animationType="fade"
-        onRequestClose={() => setShowSuccessModal(false)}
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowSuccessModal(false);
+        }}
       >
         <View style={styles.interruptionOverlay}>
           <View style={styles.successCard}>
@@ -1225,7 +1618,9 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
               </View>
               <View style={styles.summaryRow}>
                 <Text style={styles.summaryLabelText}>SELECTED ROSTER</Text>
-                <Text style={styles.summaryValueText}>{session.active_roster.length} Athletes</Text>
+                <Text style={styles.summaryValueText}>
+                  {session.active_roster.length} Active{session.bench_roster && session.bench_roster.length > 0 ? ` • ${session.bench_roster.length} Bench` : ""}
+                </Text>
               </View>
               <View style={styles.summaryRow}>
                 <Text style={styles.summaryLabelText}>SCHEDULE</Text>
@@ -1233,7 +1628,9 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
               </View>
               <View style={styles.summaryRow}>
                 <Text style={styles.summaryLabelText}>LOCATION</Text>
-                <Text style={styles.summaryValueText}>{session.location}</Text>
+                <Text style={styles.summaryValueText} numberOfLines={2} ellipsizeMode="tail">
+                  {session.location}
+                </Text>
               </View>
             </View>
 
@@ -1242,8 +1639,21 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
               onPress={() => {
                 setShowSuccessModal(false);
                 const allRosterIds = (session.active_roster || []).concat(session.bench_roster || []).map((a) => a.athlete_id);
+                const firstTeamAthlete = (session.active_roster || []).find(
+                  (a) => a.team_name && a.team_name !== "Unassigned" && a.team_name !== "Unassigned / No Team"
+                );
+                const detectedTeamName = session.team_name || firstTeamAthlete?.team_name || "ATLETA VARSITY";
+                const detectedTeamId = (session as any).team_id || (firstTeamAthlete as any)?.team_id || "";
+
+                setSessionDetails({
+                  team_name: detectedTeamName,
+                  team_id: detectedTeamId,
+                });
+
                 const updatedSession: MatchLogSessionState = {
                   ...session,
+                  team_name: detectedTeamName,
+                  team_id: detectedTeamId,
                   rosterAthletes: allRosterIds,
                   roster_athletes: allRosterIds,
                   awayRosterAthletes: session.awayRosterAthletes || [],
@@ -1269,7 +1679,13 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
         visible={showDatePicker}
         transparent
         animationType="slide"
-        onRequestClose={() => setShowDatePicker(false)}
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowDatePicker(false);
+        }}
       >
         <View style={styles.modalOverlay}>
           <View style={styles.pickerModalSheet}>
@@ -1382,7 +1798,13 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
         visible={showTimePicker}
         transparent
         animationType="slide"
-        onRequestClose={() => setShowTimePicker(false)}
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowTimePicker(false);
+        }}
       >
         <View style={styles.modalOverlay}>
           <View style={styles.pickerModalSheet}>
@@ -1534,7 +1956,13 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
         visible={showLocationModal}
         transparent
         animationType="slide"
-        onRequestClose={() => setShowLocationModal(false)}
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowLocationModal(false);
+        }}
       >
         <View style={styles.modalOverlay}>
           <View style={styles.pickerModalSheet}>
@@ -1619,6 +2047,230 @@ export function CreateLogScreen({ initialAthletes, onBack, onStartLogging }: Cre
                 ))}
               </ScrollView>
             )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* LOG ATHLETE INJURY MODAL */}
+      <Modal
+        visible={showInjuryModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setShowInjuryModal(false);
+        }}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.pickerModalSheet, { maxHeight: "90%" }]}>
+            <View style={styles.pickerModalHeader}>
+              <View style={styles.pickerModalTitleBox}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Ionicons name="medkit" size={20} color="#FF4D6D" />
+                  <Text style={styles.pickerModalTitle}>LOG ATHLETE INJURY</Text>
+                </View>
+                <Text style={styles.pickerModalSubtitle}>Sideline athlete and record injury details</Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setShowInjuryModal(false)}
+                activeOpacity={0.7}
+              >
+                <Ionicons name="close" size={24} color="#8E9BAE" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              style={{ maxHeight: 480 }}
+              contentContainerStyle={{ paddingBottom: 28 }}
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Select Athlete if not preset */}
+              <Text style={[styles.subLabel, { color: "#FFFFFF", fontWeight: "800", marginTop: 8, marginBottom: 8 }]}>
+                SELECT ATHLETE
+              </Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginBottom: 16 }}>
+                {dbAthletes.map((ath) => {
+                  const isTarget = injuryTargetAthlete?.athlete_id === ath.athlete_id;
+                  return (
+                    <TouchableOpacity
+                      key={ath.athlete_id}
+                      style={[
+                        styles.chip,
+                        isTarget && styles.chipActive,
+                      ]}
+                      onPress={() => setInjuryTargetAthlete(ath)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.chipText, isTarget && styles.chipTextActive]}>
+                        #{ath.jersey_number || '00'} {ath.full_name || ath.last_name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+
+              {/* Status */}
+              <Text style={[styles.subLabel, { color: "#FFFFFF", fontWeight: "800", marginBottom: 8 }]}>
+                STATUS
+              </Text>
+              <View style={styles.chipRow}>
+                {INJURY_STATUSES.map((st) => {
+                  const isSel = selectedInjuryStatus === st;
+                  return (
+                    <TouchableOpacity
+                      key={st}
+                      style={[styles.chip, isSel && styles.chipActive]}
+                      onPress={() => setSelectedInjuryStatus(st)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.chipText, isSel && styles.chipTextActive]}>{st}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {/* Injury Type */}
+              <Text style={[styles.subLabel, { color: "#FFFFFF", fontWeight: "800", marginBottom: 8 }]}>
+                INJURY TYPE
+              </Text>
+              <View style={styles.chipRow}>
+                {COMMON_INJURIES.map((inj) => {
+                  const isSel = selectedInjuryType === inj;
+                  return (
+                    <TouchableOpacity
+                      key={inj}
+                      style={[styles.chip, isSel && styles.chipActive]}
+                      onPress={() => setSelectedInjuryType(inj)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.chipText, isSel && styles.chipTextActive]}>{inj}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {selectedInjuryType === "Other" && (
+                <TextInput
+                  style={[styles.inputText, { backgroundColor: "#0E172A", borderWidth: 1, borderColor: "#1E293B", borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, color: "#FFFFFF", marginBottom: 14 }]}
+                  placeholder="Specify injury (e.g. Broken finger)"
+                  placeholderTextColor="#64748B"
+                  value={customInjuryType}
+                  onChangeText={setCustomInjuryType}
+                />
+              )}
+
+              {/* Notes */}
+              <Text style={[styles.subLabel, { color: "#FFFFFF", fontWeight: "800", marginBottom: 8 }]}>
+                INJURY NOTES (OPTIONAL)
+              </Text>
+              <TextInput
+                style={[styles.inputText, { backgroundColor: "#0E172A", borderWidth: 1, borderColor: "#1E293B", borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, color: "#FFFFFF", minHeight: 60, textAlignVertical: "top", marginBottom: 18 }]}
+                placeholder="Details regarding severity, treatment, recovery timeline..."
+                placeholderTextColor="#64748B"
+                value={injuryNotes}
+                onChangeText={setInjuryNotes}
+                multiline
+              />
+
+              {/* Confirm Button */}
+              <TouchableOpacity
+                style={{
+                  backgroundColor: "#FF4D6D",
+                  borderRadius: 12,
+                  paddingVertical: 14,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexDirection: "row",
+                  gap: 8,
+                }}
+                onPress={handleConfirmAddInjury}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="medical" size={18} color="#FFFFFF" />
+                <Text style={{ color: "#FFFFFF", fontSize: 14, fontWeight: "900", letterSpacing: 0.5 }}>
+                  CONFIRM & ADD TO INJURIES
+                </Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Event Picker Modal for Individual Sports */}
+      <Modal
+        visible={eventPickerAthlete !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (Keyboard.isVisible()) {
+            Keyboard.dismiss();
+            return;
+          }
+          setEventPickerAthlete(null);
+        }}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.pickerModalSheet, { maxHeight: "80%" }]}>
+            <View style={styles.pickerModalHeader}>
+              <View style={styles.pickerModalTitleBox}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Ionicons name="medal" size={20} color="#00C8FF" />
+                  <Text style={styles.pickerModalTitle}>CHOOSE EVENT</Text>
+                </View>
+                <Text style={styles.pickerModalSubtitle}>
+                  For {eventPickerAthlete?.full_name}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setEventPickerAthlete(null)} activeOpacity={0.7}>
+                <Ionicons name="close" size={24} color="#8E9BAE" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24, gap: 8 }}>
+              {getEventsForSport(session.sport_type).map((ev) => {
+                const currentEv = eventPickerAthlete?.position_or_event || (eventPickerAthlete as any)?.event;
+                const isSelected =
+                  currentEv?.toLowerCase() === ev.label.toLowerCase() ||
+                  currentEv?.toLowerCase() === ev.key.toLowerCase() ||
+                  currentEv?.toLowerCase() === ev.shortLabel.toLowerCase();
+                return (
+                  <TouchableOpacity
+                    key={ev.key}
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      backgroundColor: isSelected ? "rgba(0, 200, 255, 0.15)" : "#0E172A",
+                      borderColor: isSelected ? "#00C8FF" : "#1E293B",
+                      borderWidth: 1.5,
+                      borderRadius: 10,
+                      paddingHorizontal: 16,
+                      paddingVertical: 12,
+                    }}
+                    onPress={() => {
+                      if (eventPickerAthlete) {
+                        updateAthleteEvent(eventPickerAthlete.athlete_id, ev.label, ev.key, ev.distance_meters);
+                      }
+                      setEventPickerAthlete(null);
+                    }}
+                    activeOpacity={0.7}
+                  >
+                    <View>
+                      <Text style={{ color: isSelected ? "#00C8FF" : "#FFFFFF", fontSize: 14, fontWeight: "800" }}>
+                        {ev.label}
+                      </Text>
+                      <Text style={{ color: "#8E9BAE", fontSize: 11, marginTop: 2 }}>
+                        {ev.distance_meters > 0 ? `${ev.distance_meters} Meters` : ev.isDistanceEvent ? "Field Event" : "Timing Split"}
+                      </Text>
+                    </View>
+                    {isSelected && <Ionicons name="checkmark-circle" size={20} color="#00C8FF" />}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
           </View>
         </View>
       </Modal>

@@ -36,6 +36,8 @@ export const DiscoveryTeams: React.FC<DiscoveryTeamsProps> = ({ onViewTeam }) =>
                     ? 'basketball-outline'
                     : team.sport_category === 'SWIMMING'
                     ? 'water-outline'
+                    : team.sport_category === 'VOLLEYBALL'
+                    ? 'tennisball-outline'
                     : 'walk-outline'
                 }
                 size={24}

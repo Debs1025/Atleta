@@ -37,6 +37,7 @@ export interface CreateOfficialMatchDto {
   awayRosterAthletes?: string[];
   scoresheet_data?: any;
   parsed_tables?: any;
+  injuries?: any[];
 }
 
 export interface CertifyValidationDto {
@@ -135,9 +136,7 @@ export async function createOfficialMatchService(
     match_date: data.match_date,
     location: data.location,
     opponent_team_name: awayName,
-    matchName: String((data as any).matchName || data.match_name || data.game_name || (data as any).gameName || '').trim() || `${homeName} vs ${awayName}`,
     match_name: String((data as any).matchName || data.match_name || data.game_name || (data as any).gameName || '').trim() || `${homeName} vs ${awayName}`,
-    gameName: String((data as any).matchName || data.match_name || data.game_name || (data as any).gameName || '').trim() || `${homeName} vs ${awayName}`,
     game_name: String((data as any).matchName || data.match_name || data.game_name || (data as any).gameName || '').trim() || `${homeName} vs ${awayName}`,
     game_result: data.game_result || 'TBD',
     notes: data.notes || '',
@@ -158,6 +157,7 @@ export async function createOfficialMatchService(
     official_id: officialId || uid,
     is_certified: false,
     is_locked: false,
+    injuries: Array.isArray(rawData.injuries) ? rawData.injuries : [],
     timestamp: now,
     created_at: now,
     updated_at: now,
@@ -211,25 +211,53 @@ export async function createOfficialMatchService(
 
   // Write Performance_Metrics for provided players
   if (Array.isArray(data.player_stats) && data.player_stats.length > 0) {
+    const sportLower = String(data.sport_type || '').toLowerCase();
+    const isTimedSport = sportLower.includes('swim') || sportLower.includes('track') || sportLower.includes('field') || sportLower.includes('run');
+
     for (let idx = 0; idx < data.player_stats.length; idx++) {
       const p = data.player_stats[idx];
-      const pName = p.player_name || `Player ${idx + 1}`;
+      const pName = p.player_name || p.name || p.athlete_name || p.full_name || 'Athlete';
       const pTeam = p.team_name || p.team || homeName;
       const athleteId = p.athlete_id || `ath_ocr_${matchId}_${idx + 1}`;
       const pJersey = p.jersey_number !== undefined ? Number(p.jersey_number) : (idx + 1);
-      const rawStats = p.stats || p.sport_stats || {
-        points: Number(p.points ?? p.pts ?? 0),
-        rebounds: Number(((p.offensive_rebounds || 0) + (p.defensive_rebounds || 0)) || (p.rebounds ?? p.reb ?? 0)),
-        assists: Number(p.assists ?? p.ast ?? 0),
-        steals: Number(p.steals ?? p.stl ?? 0),
-        blocks: Number(p.blocks ?? p.blk ?? 0),
-        turnovers: Number(p.turnovers ?? p.to ?? 0),
-        fouls: Number(p.fouls ?? p.pf ?? 0),
-        fg_made: Number(p.fg_made ?? p.fgm ?? 0),
-        fg_attempted: Number(p.fg_attempted ?? p.fga ?? 0),
-        ft_made: Number(p.ft_made ?? p.ftm ?? 0),
-        ft_attempted: Number(p.ft_attempted ?? p.fta ?? 0),
-      };
+
+      let rawStats = p.stats || p.sport_stats;
+      if (!rawStats) {
+        if (isTimedSport) {
+          const timeVal = p.time || p.finish_time || p.formatted_time || null;
+          const rankVal = p.rank ?? p.place ?? p.placement_rank ?? (idx + 1);
+          const eventVal = p.event || p.event_name || (data as any).event_name || null;
+          const splitVal = p.split_time || p.split || null;
+          const distVal = p.distance_m || p.distance_meters || p.distance || null;
+          rawStats = {
+            time: timeVal,
+            finish_time: timeVal,
+            formatted_time: timeVal,
+            event_name: eventVal,
+            event: eventVal,
+            rank: rankVal,
+            placement_rank: rankVal,
+            split_time: splitVal,
+            distance_meters: distVal,
+            lane: p.lane ?? 0,
+            heat: p.heat ?? 0,
+          };
+        } else {
+          rawStats = {
+            points: Number(p.points ?? p.pts ?? 0),
+            rebounds: Number(((p.offensive_rebounds || 0) + (p.defensive_rebounds || 0)) || (p.rebounds ?? p.reb ?? 0)),
+            assists: Number(p.assists ?? p.ast ?? 0),
+            steals: Number(p.steals ?? p.stl ?? 0),
+            blocks: Number(p.blocks ?? p.blk ?? 0),
+            turnovers: Number(p.turnovers ?? p.to ?? 0),
+            fouls: Number(p.fouls ?? p.pf ?? 0),
+            fg_made: Number(p.fg_made ?? p.fgm ?? 0),
+            fg_attempted: Number(p.fg_attempted ?? p.fga ?? 0),
+            ft_made: Number(p.ft_made ?? p.ftm ?? 0),
+            ft_attempted: Number(p.ft_attempted ?? p.fta ?? 0),
+          };
+        }
+      }
 
       const metricId = `metric_${matchId}_${athleteId}`;
       batch.set(db.collection('Performance_Metrics').doc(metricId), {
@@ -239,7 +267,7 @@ export async function createOfficialMatchService(
         player_name: pName,
         team_name: pTeam,
         jersey_number: pJersey,
-        position: p.position || 'G',
+        position: p.position || (sportLower.includes('swim') ? 'Swimmer' : (sportLower.includes('track') ? 'Runner' : 'G')),
         sport_category: data.sport_type || 'Basketball',
         sport_stats: rawStats,
         calculated_player_efficiency: p.calculated_efficiency || p.calculated_player_efficiency || 0,
@@ -627,7 +655,7 @@ export async function certifyValidationService(
 /**
  * Completely removes a match record and all associated collections from Firestore.
  */
-export async function deleteMatchService(matchId: string) {
+export async function deleteMatchService(matchId: string, force: boolean = false) {
   const cleanId = String(matchId).replace(/^#/, '').trim();
   const idVariants = Array.from(new Set([
     matchId,
@@ -639,21 +667,23 @@ export async function deleteMatchService(matchId: string) {
 
   const databases = [db];
 
-  // IMMUTABILITY CHECK: Certified and locked scoresheets are strictly immutable
-  for (const currentDb of databases) {
-    for (const variant of idVariants) {
-      const matchDoc = await currentDb.collection('Match_Logs').doc(variant).get().catch(() => null);
-      if (matchDoc && matchDoc.exists) {
-        const d = matchDoc.data();
-        if (d?.is_certified || d?.is_locked || d?.verification_status === 'Certified') {
-          throw new ServiceError('Match record is certified and locked. Certified records are immutable and cannot be deleted.', 409);
+  // IMMUTABILITY CHECK: Certified and locked scoresheets are strictly immutable unless force is specified
+  if (!force) {
+    for (const currentDb of databases) {
+      for (const variant of idVariants) {
+        const matchDoc = await currentDb.collection('Match_Logs').doc(variant).get().catch(() => null);
+        if (matchDoc && matchDoc.exists) {
+          const d = matchDoc.data();
+          if (d?.is_certified || d?.is_locked || d?.verification_status === 'Certified') {
+            throw new ServiceError('Match record is certified and locked. Certified records are immutable and cannot be deleted.', 409);
+          }
         }
-      }
-      const matchQuery = await currentDb.collection('Match_Logs').where('match_id', '==', variant).limit(1).get().catch(() => null);
-      if (matchQuery && !matchQuery.empty) {
-        const d = matchQuery.docs[0].data();
-        if (d?.is_certified || d?.is_locked || d?.verification_status === 'Certified') {
-          throw new ServiceError('Match record is certified and locked. Certified records are immutable and cannot be deleted.', 409);
+        const matchQuery = await currentDb.collection('Match_Logs').where('match_id', '==', variant).limit(1).get().catch(() => null);
+        if (matchQuery && !matchQuery.empty) {
+          const d = matchQuery.docs[0].data();
+          if (d?.is_certified || d?.is_locked || d?.verification_status === 'Certified') {
+            throw new ServiceError('Match record is certified and locked. Certified records are immutable and cannot be deleted.', 409);
+          }
         }
       }
     }
@@ -719,6 +749,21 @@ export async function deleteMatchService(matchId: string) {
         console.warn(`⚠️ [DELETE MATCH] Warning in ${colName}:`, colErr);
       }
     }
+
+    // 4. Athlete subcollection match_history cleanup
+    try {
+      for (const variant of idVariants) {
+        const athSnap = await currentDb.collectionGroup('match_history').where('match_id', '==', variant).get().catch(() => null);
+        if (athSnap && !athSnap.empty) {
+          const batch = currentDb.batch();
+          athSnap.docs.forEach((d) => {
+            batch.delete(d.ref);
+            totalDeleted++;
+          });
+          await batch.commit().catch(() => {});
+        }
+      }
+    } catch (_) {}
   }
 
   return {

@@ -7,8 +7,9 @@ import {
   getAthleteHomeSummary,
   getAthleteExpandedCareerStats,
   getAthleteDateGroupedMatches,
+  getMetricProgressionHistory,
 } from '../services/athleteService';
-import { searchAthletes } from '../services/teamService';
+import { searchAthletes, getAthletePastTeams } from '../services/teamService';
 import { registerUserService } from '../services/userService';
 import { validateRegisterUser } from '../validators/userValidator';
 import { ServiceError } from '../validators/matchValidator';
@@ -127,12 +128,16 @@ export async function searchAthletesHandler(req: AuthRequest, res: Response): Pr
   try {
     const query = (req.query.query || req.query.search || req.query.q) as string | undefined;
     const sport = (req.query.sport || req.query.sport_type || req.query.category) as string | undefined;
-    const athletes = await searchAthletes(query, sport);
+    const since = (req.query.since || req.query.last_sync) as string | undefined;
+    const athletes = await searchAthletes(query, sport, since);
+    const isDelta = Boolean((athletes as any).isDelta || since);
 
     res.status(200).json({
       total: athletes.length,
       query: query || null,
       sport: sport || null,
+      is_delta: isDelta,
+      sync_timestamp: Date.now(),
       athletes,
     });
   } catch (error: any) {
@@ -207,3 +212,44 @@ export async function getAthleteMatchHistoryHandler(req: Request, res: Response)
     res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
   }
 }
+
+export async function getAthletePastTeamsHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const rawParam = req.params.athleteId;
+    const athleteId = (Array.isArray(rawParam) ? rawParam[0] : rawParam) || (req as any).user?.uid;
+    if (!athleteId) {
+      res.status(400).json({ error: 'Athlete ID is required.' });
+      return;
+    }
+
+    const pastTeams = await getAthletePastTeams(athleteId);
+    res.status(200).json({
+      athlete_id: athleteId,
+      past_teams: pastTeams,
+    });
+  } catch (error: any) {
+    console.error('getAthletePastTeamsHandler error:', error);
+    res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
+  }
+}
+
+export async function getMetricProgressionHistoryHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const rawParam = req.params.athleteId || req.query.athleteId || req.query.athlete_id;
+    const athleteId = (Array.isArray(rawParam) ? rawParam[0] : rawParam) || (req as any).user?.uid;
+    if (!athleteId) {
+      res.status(400).json({ error: 'Athlete ID is required.' });
+      return;
+    }
+
+    const metricKey = String(req.query.metric || req.query.metricKey || req.query.statType || req.query.stat_type || '100m');
+    const sport = req.query.sport ? String(req.query.sport) : undefined;
+
+    const progression = await getMetricProgressionHistory(String(athleteId), metricKey, sport);
+    res.status(200).json(progression);
+  } catch (error: any) {
+    console.error('getMetricProgressionHistoryHandler error:', error);
+    res.status(500).json({ error: 'Internal server error.', details: error?.message || String(error) });
+  }
+}
+

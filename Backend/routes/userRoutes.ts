@@ -15,6 +15,8 @@ import {
   requestPasswordReset,
   resetPassword,
   changePassword,
+  refreshTokenHandler,
+  checkPhoneHandler,
 } from '../controllers/userController';
 import {
   registerOfficialHandler,
@@ -28,17 +30,22 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
+// Phone Uniqueness Pre-check
+router.get('/check-phone', checkPhoneHandler);
+router.post('/check-phone', checkPhoneHandler);
+
 // Registration Routes
 router.post('/register-athlete', upload.single('eligible_documents'), registerUser);
 router.post('/register', upload.single('eligible_documents'), registerUser);
 router.post('/', upload.single('eligible_documents'), registerUser);
-router.post('/coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/register-coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
+router.post('/coach', authRateLimiter, upload.any(), registerCoach);
+router.post('/register-coach', authRateLimiter, upload.any(), registerCoach);
 router.post('/official', authRateLimiter, registerOfficialHandler);
 router.post('/register-official', authRateLimiter, registerOfficialHandler);
 
 // Authentication & OAuth
 router.post('/login', authRateLimiter, loginUser);
+router.post('/refresh', refreshTokenHandler);
 router.post('/official/login', authRateLimiter, loginOfficialHandler);
 router.post('/google-login', socialLogin as any);
 router.post('/facebook-login', socialLogin as any);

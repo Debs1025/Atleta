@@ -66,12 +66,17 @@ export async function fulfillScoresheetRequestHandler(req: AuthRequest, res: Res
       ? `${(req.user as any).first_name || ''} ${(req.user as any).last_name || ''}`.trim() || req.user.email || 'Tournament Official'
       : (req.body?.officialName || 'Tournament Official');
 
-    // Extract uploaded file
+    // Extract uploaded file or auto-generate scoped PDF flag
     const file = req.file || (Array.isArray(req.files) && req.files.length > 0 ? req.files[0] : undefined);
     const fallbackUrl = req.body?.scoresheetUrl || req.body?.scoresheet_url || req.body?.url;
+    const autoGenerateScopedPdf =
+      req.body?.autoGenerateScopedPdf === true ||
+      req.body?.autoGenerateScopedPdf === 'true' ||
+      req.body?.scopedOnly === true ||
+      req.body?.scopedOnly === 'true';
 
-    if (!file && !fallbackUrl) {
-      res.status(400).json({ error: 'A scoresheet file or scoresheetUrl is required for fulfillment.' });
+    if (!file && !fallbackUrl && !autoGenerateScopedPdf) {
+      res.status(400).json({ error: 'A scoresheet file, scoresheetUrl, or autoGenerateScopedPdf flag is required for fulfillment.' });
       return;
     }
 
@@ -79,7 +84,8 @@ export async function fulfillScoresheetRequestHandler(req: AuthRequest, res: Res
       requestId,
       { officialId, officialName },
       file,
-      fallbackUrl
+      fallbackUrl,
+      { autoGenerateScopedPdf }
     );
 
     res.status(200).json({

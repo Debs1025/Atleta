@@ -17,17 +17,66 @@ interface BasketballMatchResultProps {
   matchItem?: MatchHistoryItem | null;
   onBack: () => void;
   onEditResults?: () => void;
+  coachTeams?: any[];
+  coachAthletes?: any[];
+  activeTeam?: any;
 }
 
 export const BasketballMatchResult: React.FC<BasketballMatchResultProps> = ({
   matchItem,
   onBack,
   onEditResults,
+  coachTeams,
+  coachAthletes,
+  activeTeam,
 }) => {
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
 
-  const [playerStats, setPlayerStats] = useState<any[]>(matchItem?.player_stats || []);
+  const isPlayerInCoachScope = (p: any): boolean => {
+    const teamNames = new Set<string>();
+    (coachTeams || []).forEach((t: any) => {
+      const n = String(t?.team_name || t?.name || '').toLowerCase().trim();
+      if (n) teamNames.add(n);
+    });
+    if (activeTeam?.team_name) teamNames.add(String(activeTeam.team_name).toLowerCase().trim());
+
+    const athIds = new Set<string>();
+    const athNames = new Set<string>();
+    (coachAthletes || []).forEach((a: any) => {
+      if (a.athlete_id) {
+        athIds.add(String(a.athlete_id).toLowerCase());
+        athIds.add(String(a.athlete_id).replace(/^ath_/, '').toLowerCase());
+      }
+      if (a.user_id) athIds.add(String(a.user_id).toLowerCase());
+      const fn = (a.full_name || `${a.first_name || ''} ${a.last_name || ''}`).trim().toLowerCase();
+      if (fn) athNames.add(fn);
+    });
+
+    if (athIds.size === 0 && athNames.size === 0 && teamNames.size === 0) return true;
+
+    const pId = String(p?.athlete_id || p?.user_id || '').toLowerCase();
+    if (pId && (athIds.has(pId) || athIds.has(pId.replace(/^ath_/, '')))) return true;
+
+    const pTeam = String(p?.team_name || p?.team || '').toLowerCase().trim();
+    if (pTeam && !['home team', 'away team', 'opponent', 'opponent team', ''].includes(pTeam)) {
+      for (const tn of teamNames) {
+        if (pTeam === tn || pTeam.includes(tn) || tn.includes(pTeam)) return true;
+      }
+      const pName = String(p?.player_name || p?.name || '').toLowerCase().trim();
+      return Boolean(pName && athNames.has(pName));
+    }
+
+    const pName = String(p?.player_name || p?.name || '').toLowerCase().trim();
+    if (pName && athNames.has(pName)) return true;
+    return athIds.size === 0 && athNames.size === 0;
+  };
+
+  const [playerStats, setPlayerStats] = useState<any[]>(() => {
+    const raw = matchItem?.player_stats || [];
+    const scoped = raw.filter(isPlayerInCoachScope);
+    return scoped.length > 0 ? scoped : raw;
+  });
   const [loading, setLoading] = useState(false);
 
   // Dynamically resolve team names
@@ -79,13 +128,39 @@ export const BasketballMatchResult: React.FC<BasketballMatchResultProps> = ({
         if (res.ok) {
           const data = await res.json();
           if (isMounted) {
-            if (Array.isArray(data.player_metrics) && data.player_metrics.length > 0) {
-              const mapped = data.player_metrics.map((p: any) => ({
-                name: p.player_name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || "Athlete",
-                team: p.team_name || p.position || "",
-                pts: Number(p.sport_stats?.points ?? p.sport_stats?.pts ?? p.pts ?? 0),
-                ast: Number(p.sport_stats?.assists ?? p.sport_stats?.ast ?? p.ast ?? 0),
-                reb: Number(p.sport_stats?.rebounds ?? p.sport_stats?.reb ?? p.reb ?? 0),
+            const rawPStats =
+              Array.isArray(data.player_stats) && data.player_stats.length > 0
+                ? data.player_stats
+                : Array.isArray(data.match?.player_stats) && data.match.player_stats.length > 0
+                  ? data.match.player_stats
+                  : [];
+            const pStatMap = new Map<string, any>();
+            rawPStats.forEach((ps: any) => {
+              if (ps.athlete_id) pStatMap.set(String(ps.athlete_id).toLowerCase(), ps);
+              const nm = String(ps.player_name || ps.name || "").trim().toLowerCase();
+              if (nm) pStatMap.set(nm, ps);
+            });
+            const rawMetrics =
+              Array.isArray(data.player_metrics) && data.player_metrics.length > 0
+                ? data.player_metrics.map((pm: any) => {
+                    const matched =
+                      pStatMap.get(String(pm.athlete_id || "").toLowerCase()) ||
+                      pStatMap.get(String(pm.player_name || pm.name || "").trim().toLowerCase());
+                    return matched ? { ...matched, ...pm, sport_stats: { ...(matched.sport_stats || {}), ...(matched.stats || {}), ...(pm.sport_stats || {}) } } : pm;
+                  })
+                : rawPStats;
+            if (rawMetrics.length > 0) {
+              const listToRender = rawMetrics.filter(isPlayerInCoachScope);
+              const mapped = listToRender.map((p: any) => ({
+                name: p.player_name || p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || "Athlete",
+                team: p.team_name || p.team || p.position || "",
+                pts: Number(p.sport_stats?.points ?? p.sport_stats?.pts ?? p.stats?.points ?? p.stats?.pts ?? p.pts ?? p.points ?? 0),
+                ast: Number(p.sport_stats?.assists ?? p.sport_stats?.ast ?? p.stats?.assists ?? p.stats?.ast ?? p.ast ?? p.assists ?? 0),
+                reb: Number(p.sport_stats?.rebounds ?? p.sport_stats?.reb ?? p.stats?.rebounds ?? p.stats?.reb ?? p.reb ?? p.rebounds ?? 0),
+                kills: Number(p.sport_stats?.kills ?? p.sport_stats?.spike_kills ?? p.stats?.kills ?? p.kills ?? 0),
+                blocks: Number(p.sport_stats?.blocks ?? p.sport_stats?.block_points ?? p.sport_stats?.blk ?? p.stats?.blocks ?? p.blocks ?? p.blk ?? 0),
+                aces: Number(p.sport_stats?.service_aces ?? p.sport_stats?.aces ?? p.stats?.service_aces ?? p.aces ?? 0),
+                digs: Number(p.sport_stats?.digs ?? p.stats?.digs ?? p.digs ?? 0),
               }));
               setPlayerStats(mapped);
             }
@@ -118,7 +193,6 @@ export const BasketballMatchResult: React.FC<BasketballMatchResultProps> = ({
 
   const handleEditPress = () => {
     if (onEditResults) onEditResults();
-    else Alert.alert("Edit Results", `Editing match results for ${homeTeam} vs ${awayTeam}`);
   };
 
   return (
@@ -174,12 +248,19 @@ export const BasketballMatchResult: React.FC<BasketballMatchResultProps> = ({
         {/* Player Stats Table */}
         <Text style={styles.sectionTitle}>Player Stats</Text>
         <View style={styles.tableCard}>
-          <View style={styles.tableHeaderRow}>
-            <Text style={styles.colNameHeader}>NAME</Text>
-            <Text style={styles.colStatHeader}>PTS</Text>
-            <Text style={styles.colStatHeader}>AST</Text>
-            <Text style={styles.colStatHeader}>REB</Text>
-          </View>
+          {(() => {
+            const sc = String(matchItem?.sport_category || "").toUpperCase();
+            const isVolley = sc.includes("VOLLEY");
+
+            return (
+              <View style={styles.tableHeaderRow}>
+                <Text style={styles.colNameHeader}>NAME</Text>
+                <Text style={styles.colStatHeader} numberOfLines={1}>{isVolley ? "KILLS" : "PTS"}</Text>
+                <Text style={styles.colStatHeader} numberOfLines={1}>{isVolley ? "BLOCKS" : "AST"}</Text>
+                <Text style={styles.colStatHeader} numberOfLines={1}>{isVolley ? "ACES" : "REB"}</Text>
+              </View>
+            );
+          })()}
 
           {loading ? (
             <View style={{ paddingVertical: 24, alignItems: "center" }}>
@@ -198,6 +279,19 @@ export const BasketballMatchResult: React.FC<BasketballMatchResultProps> = ({
             playerStats.map((player, idx) => {
               const playerName = player.name || player.player_name || `Athlete #${idx + 1}`;
               const playerTeam = player.team || player.team_name || "";
+              const sc = String(matchItem?.sport_category || "").toUpperCase();
+              const isVolley = sc.includes("VOLLEY");
+
+              const stat1 = isVolley
+                ? (player.kills ?? player.spike_kills ?? player.pts ?? 0)
+                : (player.pts ?? player.points ?? 0);
+              const stat2 = isVolley
+                ? (player.blocks ?? player.block_points ?? player.ast ?? 0)
+                : (player.ast ?? player.assists ?? 0);
+              const stat3 = isVolley
+                ? (player.aces ?? player.service_aces ?? player.reb ?? 0)
+                : (player.reb ?? player.rebounds ?? 0);
+
               return (
                 <View key={`${playerName}_${idx}`} style={styles.tableRow}>
                   <View style={{ flex: 1 }}>
@@ -208,9 +302,9 @@ export const BasketballMatchResult: React.FC<BasketballMatchResultProps> = ({
                       </Text>
                     ) : null}
                   </View>
-                  <Text style={styles.statValueText}>{player.pts ?? player.points ?? 0}</Text>
-                  <Text style={styles.statValueText}>{player.ast ?? player.assists ?? 0}</Text>
-                  <Text style={styles.statValueText}>{player.reb ?? player.rebounds ?? 0}</Text>
+                  <Text style={styles.statValueText}>{stat1}</Text>
+                  <Text style={styles.statValueText}>{stat2}</Text>
+                  <Text style={styles.statValueText}>{stat3}</Text>
                 </View>
               );
             })

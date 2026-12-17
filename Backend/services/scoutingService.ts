@@ -119,68 +119,88 @@ export async function searchRegionalAthletes(
     }
   }
 
-  // Fetch Athlete Profiles, Users, Performance Metrics, and Teams in parallel
-  const [profilesSnapshot, usersSnapshot, metricsSnapshot, teamsSnapshot] = await Promise.all([
-    db.collection('Athlete_Profiles').get(),
-    db.collection('Users').where('role', '==', 'Athlete').get(),
-    db.collection('Performance_Metrics').get(),
-    db.collection('Teams').get(),
-  ]);
+  // Fetch Athlete Profiles, Users, Performance Metrics, and Teams (Cached base pool across coaches)
+  const basePool = await serverCache.getOrSet(
+    'scouting_profiles_base_pool',
+    async () => {
+      const [profilesSnapshot, usersSnapshot, metricsSnapshot, teamsSnapshot] = await Promise.all([
+        db.collection('Athlete_Profiles').get(),
+        db.collection('Users').where('role', '==', 'Athlete').get(),
+        db.collection('Performance_Metrics').get(),
+        db.collection('Teams').get(),
+      ]);
 
-  const signedAthleteIds = new Set<string>();
-  teamsSnapshot.docs.forEach((doc) => {
-    const t = doc.data();
-    if (Array.isArray(t.roster_list)) {
-      t.roster_list.forEach((item: any) => {
-        const id = typeof item === 'string' ? item : item.athlete_id || item.user_id;
-        if (id) {
-          const clean = String(id).trim();
-          signedAthleteIds.add(clean);
-          signedAthleteIds.add(clean.replace(/^ath_/, ''));
-          signedAthleteIds.add(`ath_${clean.replace(/^ath_/, '')}`);
+      const signedAthleteIds = new Set<string>();
+      teamsSnapshot.docs.forEach((doc) => {
+        const t = doc.data();
+        if (Array.isArray(t.roster_list)) {
+          t.roster_list.forEach((item: any) => {
+            const id = typeof item === 'string' ? item : item.athlete_id || item.user_id;
+            if (id) {
+              const clean = String(id).trim();
+              signedAthleteIds.add(clean);
+              signedAthleteIds.add(clean.replace(/^ath_/, ''));
+              signedAthleteIds.add(`ath_${clean.replace(/^ath_/, '')}`);
+            }
+          });
         }
       });
-    }
-  });
 
-  const profiles: any[] = [];
-  profilesSnapshot.docs.forEach((doc: any) => {
-    const data = doc.data();
-    const rawStatus = (data.recruitment_status || '').toUpperCase();
-    const isRecruited =
-      rawStatus === 'RECRUITED' ||
-      rawStatus === 'SIGNED' ||
-      rawStatus === 'COMMITTED' ||
-      rawStatus === 'UNAVAILABLE' ||
-      signedAthleteIds.has(doc.id) ||
-      signedAthleteIds.has(doc.id.replace(/^ath_/, ''));
+      const profiles: any[] = [];
+      profilesSnapshot.docs.forEach((doc: any) => {
+        const data = doc.data();
+        const rawStatus = (data.recruitment_status || '').toUpperCase();
+        const isRecruited =
+          rawStatus === 'RECRUITED' ||
+          rawStatus === 'SIGNED' ||
+          rawStatus === 'COMMITTED' ||
+          rawStatus === 'UNAVAILABLE' ||
+          signedAthleteIds.has(doc.id) ||
+          signedAthleteIds.has(doc.id.replace(/^ath_/, ''));
 
-    if (!isRecruited) {
-      profiles.push({
-        athlete_id: doc.id,
-        province: data.province || '',
-        sport_type: data.sport_type || '',
-        recruitment_status: data.recruitment_status || 'Available',
+        if (!isRecruited) {
+          profiles.push({
+            athlete_id: doc.id,
+            province: data.province || '',
+            sport_type: data.sport_type || '',
+            recruitment_status: data.recruitment_status || 'Available',
+          });
+        }
       });
-    }
-  });
 
-  const usersMap = new Map<string, any>();
-  usersSnapshot.docs.forEach((doc: any) => {
-    const data = doc.data();
-    usersMap.set(doc.id, {
-      first_name: data.first_name || '',
-      last_name: data.last_name || '',
-      email: data.email || '',
-    });
-  });
+      const users: Record<string, { first_name: string; last_name: string; email: string }> = {};
+      usersSnapshot.docs.forEach((doc: any) => {
+        const data = doc.data();
+        users[doc.id] = {
+          first_name: data.first_name || '',
+          last_name: data.last_name || '',
+          email: data.email || '',
+        };
+      });
+
+      const metricsList: Array<{ athlete_id: string; efficiency: number; sport_category: string }> = [];
+      metricsSnapshot.docs.forEach((doc: any) => {
+        const data = doc.data();
+        metricsList.push({
+          athlete_id: data.athlete_id,
+          efficiency: data.calculated_player_efficiency || 0,
+          sport_category: data.sport_category || '',
+        });
+      });
+
+      return { profiles, users, metricsList };
+    },
+    60,
+    ['scouting', 'athletes', 'teams']
+  );
+
+  const { profiles, users, metricsList } = basePool;
 
   const athleteEfficiencies = new Map<string, number[]>();
-  metricsSnapshot.docs.forEach((doc: any) => {
-    const data = doc.data();
-    const athleteId = data.athlete_id;
-    const efficiency = data.calculated_player_efficiency || 0;
-    const metricSport = data.sport_category || '';
+  metricsList.forEach((m) => {
+    const athleteId = m.athlete_id;
+    const efficiency = m.efficiency;
+    const metricSport = m.sport_category;
 
     // If sport is requested, filter metrics by sport category
     if (safeSport && metricSport.toLowerCase() !== safeSport.toLowerCase()) {
@@ -201,10 +221,10 @@ export async function searchRegionalAthletes(
     if (coachId && (excludedAthleteIds.has(profile.athlete_id) || excludedAthleteIds.has(profile.athlete_id.replace(/^ath_/, '')))) {
       continue;
     }
-    const user = usersMap.get(profile.athlete_id) || usersMap.get(profile.athlete_id.replace(/^ath_/, '')) || {
-      first_name: profile.first_name || 'Athlete',
-      last_name: profile.last_name || '',
-      email: profile.email || '',
+    const user = users[profile.athlete_id] || users[profile.athlete_id.replace(/^ath_/, '')] || {
+      first_name: (profile as any).first_name || 'Athlete',
+      last_name: (profile as any).last_name || '',
+      email: (profile as any).email || '',
     };
 
     // Filter by sport (case-insensitive)
@@ -450,16 +470,23 @@ export async function dispatchRecruitmentProposal(
   // 4. Create Scouting Proposal
   const scoutId = crypto.randomUUID();
   const now = new Date().toISOString();
+  const rawCoachUid = coachId.replace(/^coach_/, '');
+  const canonicalCoachId = coachId.startsWith('coach_') ? coachId : `coach_${rawCoachUid}`;
 
   const proposalData: Record<string, any> = {
     scout_id: scoutId,
+    inquiry_id: scoutId,
     coach_scout_id: coachId,
+    coach_id: canonicalCoachId,
+    raw_coach_id: rawCoachUid,
     coach_name: coachName,
     current_institution: coachInstitution,
     athlete_id: athleteId,
     initiated_by: coachId, // Coach initiated
     offer_status: 'Sent',
+    status: 'Sent',
     offer_message: offerDetails || undefined,
+    message: offerDetails || undefined,
     date_initiated: now,
     updated_at: now,
   };
@@ -512,24 +539,28 @@ export const submitRecruitmentProposal = dispatchRecruitmentProposal;
  */
 export async function getRecruitmentProposals(coachId: string): Promise<any[]> {
   const cleanId = coachId.replace(/^coach_/, '');
-  const possibleCoachIds = Array.from(new Set([coachId, `coach_${cleanId}`, cleanId].filter(Boolean)));
+  const canonicalCoachId = coachId.startsWith('coach_') ? coachId : `coach_${cleanId}`;
+  const possibleCoachIds = Array.from(new Set([coachId, canonicalCoachId, cleanId].filter(Boolean)));
 
-  let proposalsSnapshot = await db
-    .collection('Scouting_Registry')
-    .where('coach_scout_id', 'in', possibleCoachIds)
-    .get()
-    .catch(() => null);
+  const [snapScout, snapCoachId, snapSnake] = await Promise.all([
+    db.collection('Scouting_Registry').where('coach_scout_id', 'in', possibleCoachIds).get().catch(() => null),
+    db.collection('Scouting_Registry').where('coachId', 'in', possibleCoachIds).get().catch(() => null),
+    db.collection('Scouting_Registry').where('coach_id', 'in', possibleCoachIds).get().catch(() => null),
+  ]);
 
-  if ((!proposalsSnapshot || proposalsSnapshot.empty) && dbV1) {
-    proposalsSnapshot = await dbV1
-      .collection('Scouting_Registry')
-      .where('coach_scout_id', 'in', possibleCoachIds)
-      .get()
-      .catch(() => null);
-  }
+  const docMap = new Map<string, any>();
+  [snapScout, snapCoachId, snapSnake].forEach((snap) => {
+    if (snap && !snap.empty) {
+      snap.forEach((d) => {
+        if (!docMap.has(d.id)) {
+          docMap.set(d.id, d);
+        }
+      });
+    }
+  });
 
+  const docs = Array.from(docMap.values());
   const proposals: any[] = [];
-  const docs = proposalsSnapshot ? proposalsSnapshot.docs : [];
 
   for (const doc of docs) {
     const data = doc.data() as any;
@@ -627,7 +658,8 @@ export async function getFullScoutingAthleteProfile(athleteId: string): Promise<
   const heightCm = Number(phys.height_cm ?? profileData.height_cm ?? 0);
   const weightKg = Number(phys.weight_kg ?? profileData.weight_kg ?? 0);
   const wingspanCm = Number(phys.wingspan_cm ?? profileData.wingspan_cm ?? 0);
-  const verticalCm = Number(phys.vertical_cm ?? profileData.vertical_cm ?? 0);
+  const verticalCm = Number(phys.vertical_cm ?? profileData.vertical_cm ?? profileData.vertical_jump_cm ?? profileData.vertical ?? 0);
+  const verticalInches = verticalCm > 0 ? Math.round(verticalCm / 2.54) : 0;
 
   const heightM = heightCm > 0 ? heightCm / 100 : 0;
   const bmi = heightM > 0 && weightKg > 0 ? Math.round((weightKg / (heightM * heightM)) * 10) / 10 : 0;
@@ -645,20 +677,27 @@ export async function getFullScoutingAthleteProfile(athleteId: string): Promise<
   if (!latestRadar && profileData.analytics?.radar_competencies) {
     const r = profileData.analytics.radar_competencies;
     latestRadar = {
-      speed: r.speed || 88,
-      power: r.power || 82,
-      agility: r.agility || 85,
-      iq: r.iq || 92,
-      endurance: r.endurance || r.tech || 89,
+      speed: r.speed || 0,
+      power: r.power || 0,
+      agility: r.agility || 0,
+      iq: r.iq || 0,
+      endurance: r.endurance || r.tech || 0,
     };
   }
-  const radarScores = latestRadar || {
-    speed: 85,
-    power: 82,
-    agility: 86,
-    iq: 90,
-    endurance: 84,
-  };
+  const hasScoutingData = Boolean((profileData.stats?.games_played > 0 || profileData.stats?.ppg > 0 || profileData.stats?.rpg > 0 || profileData.stats?.apg > 0));
+  const radarScores = latestRadar || (hasScoutingData ? {
+    speed: Math.min(99, Math.max(50, Math.round(50 + ((profileData.stats?.spg || 0) * 13) + ((profileData.stats?.apg || 0) * 3.6)))),
+    power: Math.min(99, Math.max(50, Math.round(50 + ((profileData.stats?.rpg || 0) * 4.2)))),
+    agility: Math.min(99, Math.max(50, Math.round(50 + ((profileData.stats?.spg || 0) * 15) + ((profileData.stats?.apg || 0) * 3.2)))),
+    iq: Math.min(99, Math.max(50, Math.round(50 + Math.max(0, (careerPer - 8) * 1.55)))),
+    endurance: Math.min(99, Math.max(50, Math.round(50 + ((profileData.stats?.fg_pct || 0) > 0 ? ((profileData.stats?.fg_pct || 0) - 30) * 1.35 : 15)))),
+  } : {
+    speed: 0,
+    power: 0,
+    agility: 0,
+    iq: 0,
+    endurance: 0,
+  });
 
   // Workload indicators
   const workloadEntries = workloadSnapshot.docs.map((d) => d.data());
@@ -763,7 +802,12 @@ export async function getFullScoutingAthleteProfile(athleteId: string): Promise<
       weight_kg: weightKg,
       wingspan_cm: wingspanCm,
       vertical_cm: verticalCm,
+      vertical_jump_cm: verticalCm,
+      vertical_leap_in: verticalInches,
     },
+    vertical_cm: verticalCm,
+    vertical_jump_cm: verticalCm,
+    vertical_leap_in: verticalInches,
 
     computed_metrics: {
       bmi,

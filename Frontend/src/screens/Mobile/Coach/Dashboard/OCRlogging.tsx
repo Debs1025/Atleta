@@ -20,7 +20,8 @@ import * as FileSystem from "expo-file-system";
 
 import styles from "./styles/OCRlogging";
 import { RawOCRDetectedData, DetectedAthleteStat } from "./OCRoutput";
-import { API_BASE, getStoredAuthToken } from "../../Authentication/authShared";
+import { API_BASE, getStoredAuthToken, requestAuthenticatedJson } from "../../Authentication/authShared";
+import { ScoresheetViewerModal } from "../Components/ScoresheetViewerModal";
 
 // Client State Schema Models
 export interface UploadedFileItem {
@@ -33,6 +34,13 @@ export interface UploadedFileItem {
 }
 
 interface OCRloggingProps {
+    currentTeam?: any;
+    selectedTeamId?: string;
+    teams?: any[];
+    coachProfile?: any;
+    coach?: any;
+    athletesPool?: any[];
+    scoutedAthletes?: any[];
     onBack?: () => void;
     onUploadSuccess?: (ocrData: RawOCRDetectedData) => void;
 }
@@ -47,19 +55,44 @@ const formatFileSize = (bytes: number): string => {
 
 const optimizeScoresheetImage = async (uri: string): Promise<string> => {
     try {
-        if (!uri || !uri.startsWith("file://")) return uri;
+        if (!uri) return uri;
+
+        let sourceUri = uri;
+        // On Android, ensure local file path in cacheDirectory for stable reading & manipulation
+        if (Platform.OS === "android" && uri.startsWith("content://") && FileSystem.cacheDirectory) {
+            try {
+                const tempDest = `${FileSystem.cacheDirectory}ocr_raw_${Date.now()}.jpg`;
+                await FileSystem.copyAsync({ from: uri, to: tempDest });
+                sourceUri = tempDest;
+            } catch (copyErr) {
+                console.warn("[OCR] Local copy of content URI skipped:", copyErr);
+                sourceUri = uri;
+            }
+        }
+
         const result = await ImageManipulator.manipulateAsync(
-            uri,
-            [{ resize: { width: 1200 } }],
-            { compress: 0.65, format: ImageManipulator.SaveFormat.JPEG }
+            sourceUri,
+            [{ resize: { width: 1400 } }],
+            { compress: 0.70, format: ImageManipulator.SaveFormat.JPEG }
         );
         return result.uri;
     } catch (err) {
+        console.warn("[OCR] optimizeScoresheetImage fallback:", err);
         return uri;
     }
 };
 
-export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
+export function OCRlogging({
+    onBack,
+    onUploadSuccess,
+    currentTeam,
+    selectedTeamId,
+    teams,
+    coachProfile,
+    coach,
+    athletesPool,
+    scoutedAthletes,
+}: OCRloggingProps) {
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
 
@@ -68,6 +101,25 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
     const [isProcessingOCR, setIsProcessingOCR] = useState(false);
     const [previewFile, setPreviewFile] = useState<UploadedFileItem | null>(null);
     const [modalMessage, setModalMessage] = useState<string | null>(null);
+    const [fetchedProposals, setFetchedProposals] = useState<any[]>([]);
+
+    React.useEffect(() => {
+        let isMounted = true;
+        (async () => {
+            try {
+                const res = await requestAuthenticatedJson("/scouting/proposals/list", "GET").catch(() => null);
+                if (isMounted && res) {
+                    const list = Array.isArray(res) ? res : Array.isArray(res?.proposals) ? res.proposals : [];
+                    if (list.length > 0) {
+                        setFetchedProposals(list);
+                    }
+                }
+            } catch (_) {}
+        })();
+        return () => {
+            isMounted = false;
+        };
+    }, []);
 
     // Native Document & Image Picker Handler (Supports Multiple File Batch Selection)
     const handleBrowseFiles = useCallback(async () => {
@@ -92,29 +144,6 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                         file_size_bytes: asset.size || 25000,
                         uploaded_at_relative: "Selected just now",
                         file_type: fileType,
-                        file_url: asset.uri,
-                    };
-                });
-                setUploadedFiles((prev) => [...prev, ...newFiles]);
-                return;
-            }
-
-            // Fallback to ImagePicker gallery if document picker canceled or user chooses gallery
-            const imgRes = await ImagePicker.launchImageLibraryAsync({
-                mediaTypes: ImagePicker.MediaTypeOptions.Images,
-                allowsMultipleSelection: true,
-                quality: 0.85,
-            });
-
-            if (!imgRes.canceled && imgRes.assets && imgRes.assets.length > 0) {
-                const newFiles: UploadedFileItem[] = imgRes.assets.map((asset, idx) => {
-                    const fileName = asset.fileName || asset.uri.split("/").pop() || `scoresheet_${idx + 1}.jpg`;
-                    return {
-                        upload_id: `upl_${Date.now()}_${idx}`,
-                        file_name: fileName,
-                        file_size_bytes: asset.fileSize || 25000,
-                        uploaded_at_relative: "Selected just now",
-                        file_type: "IMAGE",
                         file_url: asset.uri,
                     };
                 });
@@ -177,9 +206,10 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
         try {
             const token = await getStoredAuthToken();
             let responseData: any = null;
+            let lastErrorMessage = "";
 
             if (uploadedFiles.length === 1) {
-                // Single-file flow (Untouched canonical endpoint)
+                // Single-file flow
                 const file = uploadedFiles[0];
                 const fileExt = file.file_name.split(".").pop()?.toLowerCase() || "jpg";
                 const isImage =
@@ -199,38 +229,18 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
 
                 const canonicalEndpoint = `${API_BASE}/matches/ocr/scan`;
 
-                if (Platform.OS !== "web" && typeof FileSystem.uploadAsync === "function") {
-                    try {
-                        const uploadRes = await FileSystem.uploadAsync(canonicalEndpoint, finalUri, {
-                            httpMethod: "POST",
-                            uploadType: FileSystem.FileSystemUploadType.MULTIPART,
-                            fieldName: "file",
-                            mimeType: mimeType,
-                            headers: {
-                                Accept: "application/json",
-                                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                            },
-                        });
-
-                        if (uploadRes.status >= 200 && uploadRes.status < 300) {
-                            responseData = JSON.parse(uploadRes.body);
-                        }
-                    } catch (uploadErr) {
-                        console.warn("FileSystem.uploadAsync attempt failed, falling back:", uploadErr);
-                    }
+                // Method 1: JSON with optimized Base64 (Reliable, fast, works across all platforms & serverless)
+                let base64Data: string | null = null;
+                try {
+                    base64Data = await FileSystem.readAsStringAsync(finalUri, {
+                        encoding: FileSystem.EncodingType.Base64,
+                    });
+                } catch (readErr) {
+                    console.warn("Could not read file as Base64:", readErr);
                 }
 
-                if (!responseData) {
-                    let base64Data: string | null = null;
+                if (base64Data) {
                     try {
-                        base64Data = await FileSystem.readAsStringAsync(finalUri, {
-                            encoding: FileSystem.EncodingType.Base64,
-                        });
-                    } catch (readErr) {
-                        console.warn("Could not read file as Base64 directly:", readErr);
-                    }
-
-                    if (base64Data) {
                         const res = await fetch(canonicalEndpoint, {
                             method: "POST",
                             headers: {
@@ -247,33 +257,82 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
 
                         if (res.ok) {
                             responseData = await res.json();
+                        } else {
+                            const errBody = await res.text();
+                            try {
+                                const parsed = JSON.parse(errBody);
+                                lastErrorMessage = parsed.message || parsed.error || `Server returned ${res.status}`;
+                            } catch (_) {
+                                lastErrorMessage = `Server returned ${res.status}: ${errBody}`;
+                            }
+                            console.warn("OCR JSON fetch failed:", lastErrorMessage);
                         }
+                    } catch (fetchErr: any) {
+                        lastErrorMessage = fetchErr?.message || String(fetchErr);
+                        console.warn("OCR JSON fetch exception:", lastErrorMessage);
+                    }
+                }
+
+                // Method 2: Native FileSystem.uploadAsync multipart fallback
+                if (!responseData && Platform.OS !== "web" && typeof FileSystem.uploadAsync === "function") {
+                    try {
+                        const uploadRes = await FileSystem.uploadAsync(canonicalEndpoint, finalUri, {
+                            httpMethod: "POST",
+                            uploadType: FileSystem.FileSystemUploadType.MULTIPART,
+                            fieldName: "file",
+                            mimeType: mimeType,
+                            headers: {
+                                Accept: "application/json",
+                                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                            },
+                        });
+
+                        if (uploadRes.status >= 200 && uploadRes.status < 300) {
+                            responseData = JSON.parse(uploadRes.body);
+                        } else {
+                            lastErrorMessage = `UploadAsync status ${uploadRes.status}: ${uploadRes.body}`;
+                        }
+                    } catch (uploadErr: any) {
+                        lastErrorMessage = uploadErr?.message || String(uploadErr);
+                        console.warn("FileSystem.uploadAsync attempt failed, falling back:", uploadErr);
+                    }
+                }
+
+                // Method 3: Standard fetch FormData fallback
+                if (!responseData) {
+                    try {
+                        const formData = new FormData();
+                        const sanitizedUri = Platform.OS === "android" ? finalUri : finalUri.replace("file://", "");
+                        const filePayload = {
+                            uri: sanitizedUri,
+                            name: isImage ? `${file.file_name.replace(/\.[^/.]+$/, "")}.jpg` : file.file_name,
+                            type: mimeType,
+                        };
+
+                        formData.append("file", filePayload as any);
+
+                        const res = await fetch(canonicalEndpoint, {
+                            method: "POST",
+                            headers: {
+                                Accept: "application/json",
+                                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                            },
+                            body: formData,
+                        });
+
+                        if (res.ok) {
+                            responseData = await res.json();
+                        } else {
+                            const errBody = await res.text();
+                            lastErrorMessage = `FormData status ${res.status}: ${errBody}`;
+                        }
+                    } catch (fdErr: any) {
+                        lastErrorMessage = fdErr?.message || String(fdErr);
                     }
                 }
 
                 if (!responseData) {
-                    const formData = new FormData();
-                    const sanitizedUri = Platform.OS === "android" ? finalUri : finalUri.replace("file://", "");
-                    const filePayload = {
-                        uri: sanitizedUri,
-                        name: isImage ? `${file.file_name.replace(/\.[^/.]+$/, "")}.jpg` : file.file_name,
-                        type: mimeType,
-                    };
-
-                    formData.append("file", filePayload as any);
-
-                    const res = await fetch(canonicalEndpoint, {
-                        method: "POST",
-                        headers: {
-                            Accept: "application/json",
-                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                        },
-                        body: formData,
-                    });
-
-                    if (res.ok) {
-                        responseData = await res.json();
-                    }
+                    throw new Error(lastErrorMessage || "Unable to extract scoresheet data from the uploaded file. Please check that the scoresheet image is clear and readable.");
                 }
             } else {
                 // Multi-file flow (Dedicated Multi-Scoresheet AI OCR Compression & Stitching Engine)
@@ -355,74 +414,17 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                         responseData = await res.json();
                     } else if (res) {
                         const errTxt = await res.text();
+                        try {
+                            const parsed = JSON.parse(errTxt);
+                            lastErrorMessage = parsed.message || parsed.error || `Multi-scoresheet endpoint returned ${res.status}`;
+                        } catch (_) {
+                            lastErrorMessage = `Multi-scoresheet endpoint returned ${res.status}: ${errTxt}`;
+                        }
                         console.warn(`Multi-scoresheet endpoint returned ${res.status}:`, errTxt);
                     }
                 }
                 if (!responseData) {
-                    // Fallback to unified 1st half + 2nd half match mock data
-                    responseData = {
-                        batch_mode: true,
-                        total_matches: 2,
-                        successful_matches: 2,
-                        match_info: {
-                            home_team_name: "ADNU KNIGHTS",
-                            opponent_team_name: "DLSU GREEN ARCHERS",
-                            final_score: "86 - 80",
-                            sport_type: "BASKETBALL",
-                        },
-                        team_scores: [
-                            { team: "ADNU KNIGHTS", score: 86, is_home: true },
-                            { team: "DLSU GREEN ARCHERS", score: 80, is_home: false },
-                        ],
-                        player_summary: [
-                            { athlete_id: "ath_1", player_name: "JEROM LASTIMOSA", jersey_number: 7, position: "G", team_name: "ADNU KNIGHTS", points: 26, rebounds: 6, assists: 8, steals: 3, blocks: 0, turnovers: 2, minutes: 36, fg_made: 9, fg_attempted: 18, three_made: 4, three_attempted: 8, ft_made: 4, ft_attempted: 5 },
-                            { athlete_id: "ath_2", player_name: "ANGE KOUAME", jersey_number: 34, position: "C", team_name: "ADNU KNIGHTS", points: 18, rebounds: 15, assists: 3, steals: 0, blocks: 4, turnovers: 2, minutes: 34, fg_made: 7, fg_attempted: 13, three_made: 0, three_attempted: 0, ft_made: 4, ft_attempted: 6 },
-                            { athlete_id: "ath_3", player_name: "KEVIN QUIAMBAO", jersey_number: 11, position: "F", team_name: "DLSU GREEN ARCHERS", points: 24, rebounds: 12, assists: 5, steals: 0, blocks: 0, turnovers: 3, minutes: 35, fg_made: 9, fg_attempted: 20, three_made: 3, three_attempted: 6, ft_made: 3, ft_attempted: 4 },
-                            { athlete_id: "ath_4", player_name: "MICHAEL PHILLIPS", jersey_number: 21, position: "F", team_name: "DLSU GREEN ARCHERS", points: 14, rebounds: 14, assists: 0, steals: 0, blocks: 3, turnovers: 2, minutes: 32, fg_made: 6, fg_attempted: 11, three_made: 0, three_attempted: 0, ft_made: 2, ft_attempted: 4 },
-                        ],
-                        matches: [
-                            {
-                                file_name: "MATCH_SCORESHEET_1ST_HALF.JPG",
-                                sport_type: "BASKETBALL",
-                                match_info: {
-                                    home_team_name: "ADNU KNIGHTS",
-                                    opponent_team_name: "DLSU GREEN ARCHERS",
-                                    final_score: "42 - 38",
-                                    sport_type: "BASKETBALL",
-                                },
-                                team_scores: [
-                                    { team: "ADNU KNIGHTS", score: 42, is_home: true },
-                                    { team: "DLSU GREEN ARCHERS", score: 38, is_home: false },
-                                ],
-                                player_summary: [
-                                    { athlete_id: "ath_1", player_name: "JEROM LASTIMOSA", jersey_number: 7, position: "G", team_name: "ADNU KNIGHTS", points: 12, rebounds: 3, assists: 4, steals: 1, blocks: 0, turnovers: 1, minutes: 18, fg_made: 4, fg_attempted: 8, three_made: 2, three_attempted: 4, ft_made: 2, ft_attempted: 2 },
-                                    { athlete_id: "ath_2", player_name: "ANGE KOUAME", jersey_number: 34, position: "C", team_name: "ADNU KNIGHTS", points: 8, rebounds: 7, assists: 1, steals: 0, blocks: 2, turnovers: 1, minutes: 16, fg_made: 3, fg_attempted: 6, three_made: 0, three_attempted: 0, ft_made: 2, ft_attempted: 3 },
-                                    { athlete_id: "ath_3", player_name: "KEVIN QUIAMBAO", jersey_number: 11, position: "F", team_name: "DLSU GREEN ARCHERS", points: 10, rebounds: 6, assists: 2, steals: 0, blocks: 0, turnovers: 2, minutes: 17, fg_made: 4, fg_attempted: 9, three_made: 1, three_attempted: 2, ft_made: 1, ft_attempted: 2 },
-                                    { athlete_id: "ath_4", player_name: "MICHAEL PHILLIPS", jersey_number: 21, position: "F", team_name: "DLSU GREEN ARCHERS", points: 6, rebounds: 8, assists: 0, steals: 0, blocks: 1, turnovers: 1, minutes: 15, fg_made: 3, fg_attempted: 5, three_made: 0, three_attempted: 0, ft_made: 0, ft_attempted: 1 },
-                                ],
-                            },
-                            {
-                                file_name: "MATCH_SCORESHEET_2ND_HALF.JPG",
-                                sport_type: "BASKETBALL",
-                                match_info: {
-                                     home_team_name: "ADNU KNIGHTS",
-                                     opponent_team_name: "DLSU GREEN ARCHERS",
-                                     final_score: "86 - 80",
-                                     sport_type: "BASKETBALL",
-                                },
-                                team_scores: [
-                                     { team: "ADNU KNIGHTS", score: 86, is_home: true },
-                                     { team: "DLSU GREEN ARCHERS", score: 80, is_home: false },
-                                ],
-                                player_summary: [
-                                     { athlete_id: "ath_1", player_name: "JEROM LASTIMOSA", jersey_number: 7, position: "G", team_name: "ADNU KNIGHTS", points: 26, rebounds: 6, assists: 8, steals: 3, blocks: 0, turnovers: 2, minutes: 36, fg_made: 9, fg_attempted: 18, three_made: 4, three_attempted: 8, ft_made: 4, ft_attempted: 5 },
-                                     { athlete_id: "ath_2", player_name: "ANGE KOUAME", jersey_number: 34, position: "C", team_name: "ADNU KNIGHTS", points: 18, rebounds: 15, assists: 3, steals: 0, blocks: 4, turnovers: 2, minutes: 34, fg_made: 7, fg_attempted: 13, three_made: 0, three_attempted: 0, ft_made: 4, ft_attempted: 6 },
-                                     { athlete_id: "ath_3", player_name: "KEVIN QUIAMBAO", jersey_number: 11, position: "F", team_name: "DLSU GREEN ARCHERS", points: 24, rebounds: 12, assists: 5, steals: 0, blocks: 0, turnovers: 3, minutes: 35, fg_made: 9, fg_attempted: 20, three_made: 3, three_attempted: 6, ft_made: 3, ft_attempted: 4 },
-                                     { athlete_id: "ath_4", player_name: "MICHAEL PHILLIPS", jersey_number: 21, position: "F", team_name: "DLSU GREEN ARCHERS", points: 14, rebounds: 14, assists: 0, steals: 0, blocks: 3, turnovers: 2, minutes: 32, fg_made: 6, fg_attempted: 11, three_made: 0, three_attempted: 0, ft_made: 2, ft_attempted: 4 },
-                                ],
-                            },
-                        ],
-                    };
+                    throw new Error(lastErrorMessage || "Unable to extract scoresheet data from the uploaded file(s). Please check that the scoresheet image is clear and readable.");
                 }
             }
 
@@ -438,66 +440,115 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                     dataObj.sport_type ||
                     dataObj.sport ||
                     ""
-                ).toUpperCase();
-
-                let detectedSport = "BASKETBALL";
-                if (rawSport.includes("VOLLEY")) {
-                    detectedSport = "VOLLEYBALL";
-                } else if (rawSport.includes("SWIM")) {
-                    detectedSport = "SWIMMING";
-                } else if (rawSport.includes("TRACK") || rawSport.includes("RUN") || rawSport.includes("FIELD") || rawSport.includes("ATHLETIC")) {
-                    detectedSport = "TRACK AND FIELD";
-                } else if (rawSport.includes("BADMINTON")) {
-                    detectedSport = "BADMINTON";
-                } else if (rawSport.includes("PICKLE")) {
-                    detectedSport = "PICKLEBALL";
-                } else if (rawSport.includes("SOCCER") || rawSport.includes("FOOTBALL")) {
-                    detectedSport = "SOCCER";
-                } else if (rawSport.includes("BASE") || rawSport.includes("SOFT")) {
-                    detectedSport = "BASEBALL";
-                } else if (rawSport.length > 0) {
-                    detectedSport = rawSport;
-                }
+                ).toUpperCase().trim();
 
                 // Attribute signature double-check
+                const hasBballStats = rawPlayers.some((p: any) =>
+                    Number(p.rebounds || 0) > 0 ||
+                    Number(p.assists || 0) > 0 ||
+                    Number(p.steals || 0) > 0 ||
+                    Number(p.blocks || 0) > 0 ||
+                    Number(p.turnovers || 0) > 0 ||
+                    Number(p.fg_made || 0) > 0 ||
+                    Number(p.three_made || 0) > 0 ||
+                    Number(p.ft_made || 0) > 0
+                );
                 const hasVballStats = rawPlayers.some((p: any) => Number(p.kills || 0) > 0 || Number(p.digs || 0) > 0 || Number(p.service_aces || 0) > 0 || Number(p.attack_attempts || 0) > 0);
-                const hasSwimTimes = rawPlayers.some((p: any) => p.finish_time || p.stroke_count || p.split_time);
-                const hasTrackMarks = rawPlayers.some((p: any) => p.distance_m || (p.event && (String(p.event).toLowerCase().includes("m ") || String(p.event).toLowerCase().includes("relay") || String(p.event).toLowerCase().includes("dash"))));
+                const hasSwimTimes = rawPlayers.some((p: any) => p.stroke_count || p.split_time || (p.event && /FREESTYLE|BUTTERFLY|BREASTSTROKE|BACKSTROKE|\bIM\b|MEDLEY|50M|100M.*FREE/i.test(String(p.event))));
+                const hasTrackMarks = rawPlayers.some((p: any) => p.distance_m || p.qts || (p.event && /\b(?:100MD|200MD|400MD|800MD|1500MD|DASH|SPRINT|LONG\s*JUMP|SHOT\s*PUT|DISCUS|JAVELIN|HURDLE|POLE\s*VAULT|RELAY)\b/i.test(String(p.event))));
                 const hasSoccerStats = rawPlayers.some((p: any) => Number(p.goals || 0) > 0 || Number(p.saves || 0) > 0 || Number(p.tackles || 0) > 0);
                 const hasRacketStats = rawPlayers.some((p: any) => Number(p.smash_winners || 0) > 0 || Number(p.net_kills || 0) > 0 || Number(p.service_faults || 0) > 0);
                 const hasBaseballStats = rawPlayers.some((p: any) => Number(p.at_bats || 0) > 0 || Number(p.runs || 0) > 0 || Number(p.hits || 0) > 0 || Number(p.innings_pitched || 0) > 0);
 
-                if (hasVballStats) detectedSport = "VOLLEYBALL";
-                else if (hasSwimTimes) detectedSport = "SWIMMING";
-                else if (hasTrackMarks) detectedSport = "TRACK AND FIELD";
-                else if (hasSoccerStats) detectedSport = "SOCCER";
-                else if (hasRacketStats) detectedSport = "BADMINTON";
-                else if (hasBaseballStats) detectedSport = "BASEBALL";
+                let detectedSport = "BASKETBALL";
+                if (hasBballStats) {
+                    detectedSport = "BASKETBALL";
+                } else if (hasVballStats) {
+                    detectedSport = "VOLLEYBALL";
+                } else if (hasSoccerStats) {
+                    detectedSport = "SOCCER";
+                } else if (hasSwimTimes && !hasTrackMarks) {
+                    detectedSport = "SWIMMING";
+                } else if (hasTrackMarks && !hasSwimTimes) {
+                    detectedSport = "TRACK AND FIELD";
+                } else if (hasRacketStats) {
+                    detectedSport = "BADMINTON";
+                } else if (hasBaseballStats) {
+                    detectedSport = "BASEBALL";
+                } else if (rawSport.includes("VOLLEY")) {
+                    detectedSport = "VOLLEYBALL";
+                } else if (rawSport.includes("SWIM")) {
+                    detectedSport = "SWIMMING";
+                } else if (rawSport.includes("TRACK") || rawSport.includes("ATHLETIC")) {
+                    detectedSport = "TRACK AND FIELD";
+                } else if (rawSport.includes("SOCCER") || rawSport.includes("FOOTBALL")) {
+                    detectedSport = "SOCCER";
+                } else if (rawSport.includes("BADMINTON")) {
+                    detectedSport = "BADMINTON";
+                } else if (rawSport.includes("PICKLE")) {
+                    detectedSport = "PICKLEBALL";
+                } else if (rawSport.includes("BASE") || rawSport.includes("SOFT")) {
+                    detectedSport = "BASEBALL";
+                } else if (rawSport.includes("BASKET")) {
+                    detectedSport = "BASKETBALL";
+                } else if (rawSport.length > 0) {
+                    detectedSport = rawSport;
+                }
 
-                // 2. Dynamic Team Names
+                // 2. Dynamic Team Names - Respect detected teams and align with coach team if matching
                 const teamScoresArr = Array.isArray(dataObj.team_scores) ? dataObj.team_scores : [];
                 const homeScoreItem = teamScoresArr.find((t: any) => t.is_home === true);
                 const awayScoreItem = teamScoresArr.find((t: any) => t.is_home === false);
 
                 const isIndividualSport = detectedSport === "SWIMMING" || detectedSport === "TRACK AND FIELD";
 
-                const homeTeamName = String(
+                const coachActiveTeam = currentTeam || (teams && teams.find((t: any) => t.team_id === selectedTeamId)) || null;
+                const coachTeamName = (coachActiveTeam?.team_name || "").trim().toUpperCase();
+
+                const rawOcrHome = String(
                     dataObj.match_info?.home_team_name ||
                     dataObj.match_info?.home_team ||
                     homeScoreItem?.team ||
                     teamScoresArr[0]?.team ||
                     rawPlayers[0]?.team_name ||
-                    (isIndividualSport ? "HEAT / LANE 1" : "TEAM A")
+                    ""
                 ).trim().toUpperCase();
 
-                const oppTeamName = String(
+                const isGenericName = (name: string) => !name || /^(TEAM\s*[A-Z0-9]?|HOME|AWAY|UNKNOWN|HEAT.*|LANE.*|ATHLETES?)$/i.test(name.trim());
+
+                let homeTeamName = rawOcrHome;
+                let oppTeamName = "";
+
+                if (coachTeamName) {
+                    if (rawOcrHome && (rawOcrHome.includes(coachTeamName) || coachTeamName.includes(rawOcrHome))) {
+                        homeTeamName = coachTeamName;
+                    } else if (isGenericName(rawOcrHome)) {
+                        homeTeamName = coachTeamName;
+                    }
+                }
+
+                if (!homeTeamName || isGenericName(homeTeamName)) {
+                    homeTeamName = isIndividualSport ? "HEAT / LANE 1" : "TEAM A";
+                }
+
+                const rawOcrOpp = String(
                     dataObj.match_info?.opponent_team_name ||
                     dataObj.match_info?.away_team ||
                     awayScoreItem?.team ||
                     teamScoresArr[1]?.team ||
                     rawPlayers.find((p: any) => p.team_name && String(p.team_name).toUpperCase() !== homeTeamName)?.team_name ||
-                    (isIndividualSport ? "HEAT / LANE 2" : "TEAM B")
+                    ""
                 ).trim().toUpperCase();
+
+                if (coachTeamName && rawOcrOpp && (rawOcrOpp.includes(coachTeamName) || coachTeamName.includes(rawOcrOpp))) {
+                    oppTeamName = coachTeamName;
+                } else if (rawOcrOpp && rawOcrOpp !== homeTeamName && !isGenericName(rawOcrOpp)) {
+                    oppTeamName = rawOcrOpp;
+                } else if (rawOcrHome && rawOcrHome !== homeTeamName && !isGenericName(rawOcrHome)) {
+                    oppTeamName = rawOcrHome;
+                } else {
+                    oppTeamName = isIndividualSport ? "HEAT / LANE 2" : "OPPONENT";
+                }
 
                 const detectedTeamNames = Array.from(
                     new Set([
@@ -533,10 +584,29 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                     return null;
                 };
 
+                const allCoachTeams = Array.isArray(teams) && teams.length > 0 ? teams : (coachActiveTeam ? [coachActiveTeam] : []);
+                const coachTeamNames = new Set(allCoachTeams.map((t: any) => (t?.team_name || "").trim().toUpperCase()).filter(Boolean));
+                if (coachTeamName) coachTeamNames.add(coachTeamName);
+
+                const coachRosterList: any[] = [
+                    ...(Array.isArray(coachActiveTeam?.roster_list) ? coachActiveTeam.roster_list : []),
+                    ...(Array.isArray(coachActiveTeam?.athletes) ? coachActiveTeam.athletes : []),
+                    ...allCoachTeams.flatMap((t: any) => Array.isArray(t?.roster_list) ? t.roster_list : []),
+                    ...allCoachTeams.flatMap((t: any) => Array.isArray(t?.athletes) ? t.athletes : []),
+                ];
+
                 const athleteOverview: DetectedAthleteStat[] = rawPlayers.map((p: any, idx: number) => {
+                    const pName = String(p.player_name || p.name || "").trim().toLowerCase();
+                    const isCoachRosterPlayer = coachRosterList.some((r: any) => {
+                        const rName = String(r.full_name || `${r.first_name || ""} ${r.last_name || ""}`).trim().toLowerCase();
+                        return (pName && (rName === pName || rName.includes(pName) || pName.includes(rName)));
+                    });
+
                     let resolvedTeam = String(p.team_name || p.team || "").trim().toUpperCase();
-                    if (!resolvedTeam) {
-                        resolvedTeam = idx < halfCount ? oppTeamName : homeTeamName;
+                    if (isCoachRosterPlayer) {
+                        resolvedTeam = homeTeamName;
+                    } else if (!resolvedTeam || isGenericName(resolvedTeam)) {
+                        resolvedTeam = (idx < halfCount ? homeTeamName : oppTeamName);
                     }
 
                     const fgSplit = parseSplitStat(p.fg || p.field_goals || p.fgm_fga);
@@ -626,8 +696,10 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                         saves: parseStatValue(p.saves ?? p.save ?? p.sv ?? 0),
                         tackles: parseStatValue(p.tackles ?? p.tkl ?? 0),
                         // Timed / Individual (Swimming / Track)
-                        time: String(p.finish_time || p.time || ""),
-                        finish_time: String(p.finish_time || p.time || ""),
+                        time: String(p.finish_time || p.time || p.final_time || p.mark || ""),
+                        finish_time: String(p.finish_time || p.time || p.final_time || p.mark || ""),
+                        seed_time: String(p.seed_time || p.seed || p.entry_time || ""),
+                        seed: String(p.seed_time || p.seed || p.entry_time || ""),
                         split: String(p.split_times || p.split_time || p.split || ""),
                         split_2: String(p.split_2 || ""),
                         event: String(p.event || p.event_name || p.race || ""),
@@ -638,7 +710,8 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                         reaction_sec: String(p.reaction_sec || p.reaction_time || ""),
                         heat: parseStatValue(p.heat || 1),
                         lane: parseStatValue(p.lane || 1),
-                        rank: parseStatValue(p.rank || p.place || idx + 1),
+                        rank: parseStatValue(p.rank ?? p.place ?? idx + 1),
+                        place: parseStatValue(p.place ?? p.rank ?? idx + 1),
                         // Badminton / Racket
                         smash_winners: parseStatValue(p.smash_winners ?? p.smashes ?? 0),
                         net_kills: parseStatValue(p.net_kills ?? p.net_shots ?? 0),
@@ -661,6 +734,39 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                     };
                 });
 
+                // Filter athletes across ALL sports: only keep players belonging to the coach's roster, discard opponents/unrostered athletes
+                let finalAthleteOverview = athleteOverview;
+                if (coachRosterList.length > 0 || coachTeamNames.size > 0) {
+                    const coachAthletesOnly = athleteOverview.filter((a) => {
+                        const aId = String((a as any).athlete_id || (a as any).user_id || "").toLowerCase().trim();
+                        const aName = (a.player_name || "").trim().toLowerCase();
+                        const isRoster = coachRosterList.some((r: any) => {
+                            const rId = String(r.athlete_id || r.user_id || "").toLowerCase().trim();
+                            if (aId && rId && (aId === rId || aId.replace(/^ath_/, "") === rId.replace(/^ath_/, ""))) {
+                                return true;
+                            }
+                            const rName = String(r.full_name || `${r.first_name || ""} ${r.last_name || ""}`).trim().toLowerCase();
+                            return Boolean(aName && rName && (rName === aName || rName.includes(aName) || aName.includes(rName)));
+                        });
+                        if (coachRosterList.length > 0) {
+                            return isRoster;
+                        }
+                        const aTeam = (a.team_name || "").trim().toUpperCase();
+                        return coachTeamNames.has(aTeam);
+                    });
+
+                    if (coachAthletesOnly.length > 0) {
+                        finalAthleteOverview = isIndividualSport
+                            ? coachAthletesOnly.map((a) => ({
+                                ...a,
+                                team_name: coachTeamName || homeTeamName,
+                            }))
+                            : coachAthletesOnly;
+                    }
+                }
+
+                const athletesToUse = finalAthleteOverview;
+
                 const ftMade = rawPlayers.reduce((acc: number, p: any) => acc + parseStatValue(p.ft_made || 0), 0);
                 const ftAttempts = rawPlayers.reduce((acc: number, p: any) => acc + parseStatValue(p.ft_attempted || 0), 0);
                 const pt2Made = rawPlayers.reduce((acc: number, p: any) => acc + parseStatValue(p.fg_made || 0), 0);
@@ -675,7 +781,7 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                 const isVolleyballMatch = detectedSport === "VOLLEYBALL";
 
                 const computeAthleteStatTotal = (teamName: string) => {
-                    const filtered = athleteOverview.filter(
+                    const filtered = athletesToUse.filter(
                         (a) => (a.team_name || "").toUpperCase() === teamName.toUpperCase()
                     );
                     if (isSoccerMatch) {
@@ -696,43 +802,66 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                 const oppAthleteSum = computeAthleteStatTotal(oppTeamName);
 
                 const homeDirectScoreItem = teamScoresArr.find(
-                    (t: any) => String(t.team || "").trim().toUpperCase() === homeTeamName.toUpperCase()
-                );
+                    (t: any) => {
+                        const name = String(t.team || "").trim().toUpperCase();
+                        return name === homeTeamName.toUpperCase() || (homeTeamName && name.includes(homeTeamName)) || (name && homeTeamName.includes(name));
+                    }
+                ) || (teamScoresArr.length > 0 && homeTeamName === String(teamScoresArr[0]?.team || "").trim().toUpperCase() ? teamScoresArr[0] : undefined);
+
                 const oppDirectScoreItem = teamScoresArr.find(
-                    (t: any) => String(t.team || "").trim().toUpperCase() === oppTeamName.toUpperCase()
-                );
+                    (t: any) => {
+                        const name = String(t.team || "").trim().toUpperCase();
+                        return name === oppTeamName.toUpperCase() || (oppTeamName && name.includes(oppTeamName)) || (name && oppTeamName.includes(name));
+                    }
+                ) || (teamScoresArr.length > 1 ? teamScoresArr[1] : undefined);
+
+                let parsedFinalH = NaN;
+                let parsedFinalA = NaN;
+                if (dataObj.match_info?.final_score && typeof dataObj.match_info.final_score === 'string') {
+                    const parts = dataObj.match_info.final_score.split(/[-–—:]/).map((s: string) => Number(s.trim()));
+                    if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+                        parsedFinalH = parts[0];
+                        parsedFinalA = parts[1];
+                    }
+                }
 
                 let hScore: number;
                 let aScore: number;
 
-                if (homeDirectScoreItem && !isNaN(Number(homeDirectScoreItem.score))) {
+                if (homeDirectScoreItem && !isNaN(Number(homeDirectScoreItem.score)) && Number(homeDirectScoreItem.score) > 0) {
                     hScore = Math.max(Number(homeDirectScoreItem.score), homeAthleteSum);
+                } else if (!isNaN(parsedFinalH) && parsedFinalH > 0) {
+                    hScore = parsedFinalH;
                 } else {
                     hScore = homeAthleteSum;
                 }
 
-                if (oppDirectScoreItem && !isNaN(Number(oppDirectScoreItem.score))) {
+                if (oppDirectScoreItem && !isNaN(Number(oppDirectScoreItem.score)) && Number(oppDirectScoreItem.score) > 0) {
                     aScore = Math.max(Number(oppDirectScoreItem.score), oppAthleteSum);
-                } else if (teamScoresArr.length > 1 && !isNaN(Number(teamScoresArr[1].score))) {
+                } else if (!isNaN(parsedFinalA) && parsedFinalA > 0) {
+                    aScore = parsedFinalA;
+                } else if (teamScoresArr.length > 1 && !isNaN(Number(teamScoresArr[1].score)) && Number(teamScoresArr[1].score) > 0) {
                     aScore = Math.max(Number(teamScoresArr[1].score), oppAthleteSum);
                 } else {
                     aScore = oppAthleteSum;
                 }
 
+                const matchedFile = uploadedFiles.find(f => f.file_name === (dataObj.file_name || dataObj.filename));
                 const scoresheetUrlVal = String(
                     dataObj.scoresheet_url ||
                     dataObj.scoresheetUrl ||
+                    matchedFile?.file_url ||
                     responseData?.scoresheet_url ||
                     responseData?.scoresheetUrl ||
                     uploadedFiles[0]?.file_url ||
                     ""
                 );
 
-                const homeAthletes = athleteOverview.filter(a => (a.team_name || "").toUpperCase() === homeTeamName.toUpperCase());
-                const awayAthletes = athleteOverview.filter(a => (a.team_name || "").toUpperCase() !== homeTeamName.toUpperCase());
+                const homeAthletes = athletesToUse.filter(a => (a.team_name || "").toUpperCase() === homeTeamName.toUpperCase());
+                const awayAthletes = isIndividualSport ? [] : athletesToUse.filter(a => (a.team_name || "").toUpperCase() !== homeTeamName.toUpperCase());
                 const homeRosterIds = homeAthletes.map(a => a.athlete_id);
                 const awayRosterIds = awayAthletes.map(a => a.athlete_id);
-                const playerStatsList = athleteOverview.map(a => ({
+                const playerStatsList = athletesToUse.map(a => ({
                     ...a,
                     athlete_id: a.athlete_id,
                     player_name: a.player_name,
@@ -760,16 +889,38 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                     custom_stats: { ...a },
                 }));
 
-                return {
-                    team_name: homeTeamName,
-                    opponent_team_name: oppTeamName,
-                    final_score: `${hScore} - ${aScore}`,
-                    game_result: hScore >= aScore ? "WIN" : "LOSS",
-                    team_scores: [
+                const detectedInjuries = Array.isArray(dataObj.injuries)
+                    ? dataObj.injuries
+                    : (Array.isArray(responseData?.injuries) ? responseData.injuries : []);
+
+                const resolvedFinalScore = (!isNaN(parsedFinalH) && !isNaN(parsedFinalA) && (parsedFinalH > 0 || parsedFinalA > 0))
+                    ? `${parsedFinalH} - ${parsedFinalA}`
+                    : (hScore > 0 || aScore > 0)
+                    ? `${hScore} - ${aScore}`
+                    : (dataObj.match_info?.final_score && dataObj.match_info.final_score !== "0 - 0"
+                        ? String(dataObj.match_info.final_score)
+                        : (isIndividualSport ? "Official Meet Results" : `${hScore} - ${aScore}`));
+
+                const resolvedTeamScores = teamScoresArr.length > 0
+                    ? teamScoresArr.map((t: any) => ({
+                        team: String(t.team || t.team_name || t.name || "").toUpperCase(),
+                        score: Number(t.score ?? t.pts ?? t.points ?? 0),
+                        is_home: t.is_home,
+                    }))
+                    : [
                         { team: homeTeamName, score: hScore },
                         { team: oppTeamName, score: aScore },
-                    ],
-                    teams: detectedTeamNames,
+                    ];
+
+                return {
+                    team_id: coachActiveTeam?.team_id || dataObj.team_id || "",
+                    team_name: homeTeamName,
+                    opponent_team_name: isIndividualSport ? "" : oppTeamName,
+                    final_score: resolvedFinalScore,
+                    game_result: isIndividualSport ? "OFFICIAL" : (hScore >= aScore ? "WIN" : "LOSS"),
+                    team_scores: resolvedTeamScores,
+                    injuries: detectedInjuries,
+                    teams: isIndividualSport ? [homeTeamName] : detectedTeamNames,
                     sport_type: detectedSport as any,
                     file_name: dataObj.file_name || dataObj.filename,
                     scoresheet_url: scoresheetUrlVal,
@@ -780,7 +931,7 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                     awayRosterAthletes: awayRosterIds,
                     player_stats: playerStatsList,
                     playerStats: playerStatsList,
-                    athlete_overview: athleteOverview.length > 0 ? athleteOverview : [
+                    athlete_overview: athletesToUse.length > 0 ? athletesToUse : [
                         {
                             athlete_id: "ath_1",
                             player_name: "EXTRACTED ATHLETE",
@@ -815,21 +966,26 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
 
             // Check if backend returned batch_mode with separate matches or multi-part sheets
             let parsedOcrResult: RawOCRDetectedData;
-            if (responseData.batch_mode && Array.isArray(responseData.matches) && responseData.matches.length > 0) {
+            if (responseData?.batch_mode && Array.isArray(responseData?.matches) && responseData.matches.length > 0) {
                 const subMatches = responseData.matches.map((m: any) => mapSingleMatchData(m));
 
                 // Check if all uploaded sheets belong to the same match (same sport & same home team, e.g. 1st half and 2nd half parts)
+                const isGeneric = (n: string) => !n || /^(team\s*[a-z0-9]?|home|away|unknown|heat.*|lane.*|athletes?)$/i.test(n.trim());
                 const firstSport = (subMatches[0].sport_type || "").toUpperCase();
                 const firstHome = (subMatches[0].team_name || "").toUpperCase();
                 const isSingleMatchMultiPart = subMatches.every(
-                    (m: any) =>
-                        (m.sport_type || "").toUpperCase() === firstSport &&
-                        (m.team_name || "").toUpperCase() === firstHome
+                    (m: any) => {
+                        const mSport = (m.sport_type || "").toUpperCase();
+                        const mHome = (m.team_name || "").toUpperCase();
+                        const sameSport = mSport === firstSport || !mSport || !firstSport;
+                        const sameHome = isGeneric(firstHome) || isGeneric(mHome) || firstHome === mHome || firstHome.includes(mHome) || mHome.includes(firstHome);
+                        return sameSport && sameHome;
+                    }
                 );
 
                 if (isSingleMatchMultiPart) {
                     // Consolidate directly into one single match: stats from stat 1 and stat 2 are summed
-                    if (responseData.player_summary?.length > 0) {
+                    if (responseData?.player_summary?.length > 0) {
                         parsedOcrResult = mapSingleMatchData(responseData);
                     } else {
                         // Accumulate stats across each sheet
@@ -865,12 +1021,27 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                         });
                         const summedAthletes = Array.from(mergedAthletesMap.values());
                         const baseMatch = subMatches[0];
-                        const lastSubMatch = responseData.matches[responseData.matches.length - 1];
+                        const contMatch = subMatches[1] || subMatches[0];
+
+                        let resolvedFinal = (responseData.match_info?.final_score && responseData.match_info.final_score !== "0 - 0")
+                            ? responseData.match_info.final_score
+                            : (baseMatch.final_score && baseMatch.final_score !== "0 - 0"
+                                ? baseMatch.final_score
+                                : (contMatch.final_score && contMatch.final_score !== "0 - 0"
+                                    ? contMatch.final_score
+                                    : `${baseMatch.team_scores[0]?.score || 0} - ${baseMatch.team_scores[1]?.score || 0}`));
+
+                        const resolvedTeamScores = (responseData.team_scores && responseData.team_scores.length > 0 && responseData.team_scores.some((t: any) => Number(t.score) > 0))
+                            ? responseData.team_scores
+                            : (baseMatch.team_scores && baseMatch.team_scores.length > 0 && baseMatch.team_scores.some((t: any) => Number(t.score) > 0)
+                                ? baseMatch.team_scores
+                                : contMatch.team_scores);
+
                         parsedOcrResult = {
                             ...baseMatch,
                             athlete_overview: summedAthletes,
-                            final_score: responseData.match_info?.final_score || `${baseMatch.team_scores[0]?.score || 0} - ${baseMatch.team_scores[1]?.score || 0}`,
-                            team_scores: responseData.team_scores || baseMatch.team_scores,
+                            final_score: resolvedFinal,
+                            team_scores: resolvedTeamScores,
                         };
                     }
                 } else {
@@ -883,6 +1054,197 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                 parsedOcrResult = mapSingleMatchData(responseData);
             }
 
+            // =========================================================================
+            // VALIDATION 1: COACH SPORT ALIGNMENT CHECK
+            // If the uploaded scoresheet is for a sport not coached by the coach,
+            // return no value, clear uploaded files, and make the coach upload again.
+            // =========================================================================
+            const coachSportsSet = new Set<string>();
+            if (currentTeam?.sport_type) coachSportsSet.add(String(currentTeam.sport_type).toUpperCase().trim());
+            if (Array.isArray(teams)) {
+                teams.forEach((t: any) => {
+                    if (t?.sport_type) coachSportsSet.add(String(t.sport_type).toUpperCase().trim());
+                });
+            }
+            if (coachProfile?.sports_focus) coachSportsSet.add(String(coachProfile.sports_focus).toUpperCase().trim());
+            if (coachProfile?.sport_type) coachSportsSet.add(String(coachProfile.sport_type).toUpperCase().trim());
+            if (coach?.sports_focus) coachSportsSet.add(String(coach.sports_focus).toUpperCase().trim());
+            if (coach?.sport_type) coachSportsSet.add(String(coach.sport_type).toUpperCase().trim());
+
+            const normalizeSport = (s: string) => {
+                const up = String(s || "").toUpperCase().trim();
+                if (up.includes("BASKET")) return "BASKETBALL";
+                if (up.includes("VOLLEY")) return "VOLLEYBALL";
+                if (up.includes("SWIM") || up.includes("AQUATIC")) return "SWIMMING";
+                if (up.includes("TRACK") || up.includes("FIELD") || up.includes("ATHLETIC")) return "TRACK AND FIELD";
+                if (up.includes("SOCCER") || up.includes("FOOTBALL")) return "SOCCER";
+                if (up.includes("BADMINTON")) return "BADMINTON";
+                if (up.includes("PICKLE")) return "PICKLEBALL";
+                if (up.includes("BASE") || up.includes("SOFT")) return "BASEBALL";
+                return up;
+            };
+
+            const normDetectedSport = normalizeSport(parsedOcrResult.sport_type);
+            const normalizedCoachSports = Array.from(coachSportsSet).map(normalizeSport);
+
+            if (normalizedCoachSports.length > 0 && normDetectedSport && !normalizedCoachSports.includes(normDetectedSport)) {
+                setIsProcessingOCR(false);
+                setUploadedFiles([]);
+                setModalMessage(
+                    `Sport Mismatch: The uploaded scoresheet is for ${normDetectedSport}, which is not aligned with your coached sport (${normalizedCoachSports.join(" / ")}). Please upload a valid scoresheet for your sport.`
+                );
+                return;
+            }
+
+            // =========================================================================
+            // VALIDATION 2: COACH SCOUTED PLAYERS CHECK
+            // If the uploaded scoresheet does not have any of the players scouted or
+            // coached by the coach, return no value, clear uploaded files, and make the
+            // coach upload again.
+            // =========================================================================
+            const allScoutedList = [
+                ...(Array.isArray(scoutedAthletes) ? scoutedAthletes : []),
+                ...fetchedProposals,
+            ];
+
+            interface KnownPlayerEntry {
+                id?: string;
+                name: string;
+            }
+            const knownCoachAthletes: KnownPlayerEntry[] = [];
+
+            // 1. From scouting proposals (Scouting_Registry)
+            allScoutedList.forEach((p: any) => {
+                const pDetails = p.athlete_details || {};
+                const pName = String(
+                    p.athlete_name ||
+                    (pDetails.first_name || pDetails.last_name ? `${pDetails.first_name || ""} ${pDetails.last_name || ""}`.trim() : "") ||
+                    p.full_name ||
+                    ""
+                ).trim();
+                const pId = p.athlete_id || p.id || pDetails.athlete_id;
+                if (pName || pId) {
+                    knownCoachAthletes.push({
+                        id: pId ? String(pId).toLowerCase().trim() : undefined,
+                        name: pName,
+                    });
+                }
+            });
+
+            // 2. From athletesPool
+            (athletesPool || []).forEach((a: any) => {
+                const aName = String(a.full_name || `${a.first_name || ""} ${a.last_name || ""}`.trim() || a.name || "").trim();
+                const aId = a.athlete_id || a.user_id;
+                if (aName || aId) {
+                    knownCoachAthletes.push({
+                        id: aId ? String(aId).toLowerCase().trim() : undefined,
+                        name: aName,
+                    });
+                }
+            });
+
+            // 3. From all teams managed by coach
+            const allTeams = Array.isArray(teams) && teams.length > 0 ? teams : (currentTeam ? [currentTeam] : []);
+            allTeams.forEach((t: any) => {
+                const roster = Array.isArray(t?.roster_list) ? t.roster_list : Array.isArray(t?.athletes) ? t.athletes : [];
+                roster.forEach((r: any) => {
+                    const rName = String(r.full_name || `${r.first_name || ""} ${r.last_name || ""}`.trim() || r.name || "").trim();
+                    const rId = r.athlete_id || r.user_id;
+                    if (rName || rId) {
+                        knownCoachAthletes.push({
+                            id: rId ? String(rId).toLowerCase().trim() : undefined,
+                            name: rName,
+                        });
+                    }
+                });
+            });
+
+            // 4. From coachProfile athletes_managed
+            if (Array.isArray(coachProfile?.athletes_managed)) {
+                coachProfile.athletes_managed.forEach((am: any) => {
+                    const amName = String(am.name || am.full_name || "").trim();
+                    const amId = am.athlete_id || am.id;
+                    if (amName || amId) {
+                        knownCoachAthletes.push({
+                            id: amId ? String(amId).toLowerCase().trim() : undefined,
+                            name: amName,
+                        });
+                    }
+                });
+            }
+
+            const normalizePlayerName = (name: string): string => {
+                return String(name || "")
+                    .toLowerCase()
+                    .replace(/[^a-z0-9\s]/g, " ")
+                    .replace(/\s+/g, " ")
+                    .trim();
+            };
+
+            const doesPlayerMatch = (detectedName: string, knownName: string): boolean => {
+                const normDet = normalizePlayerName(detectedName);
+                const normKnown = normalizePlayerName(knownName);
+                if (!normDet || !normKnown) return false;
+                if (normDet === normKnown) return true;
+                if (normDet.includes(normKnown) || normKnown.includes(normDet)) return true;
+
+                const detTokens = normDet.split(" ").filter((t) => t.length > 1);
+                const knownTokens = normKnown.split(" ").filter((t) => t.length > 1);
+                if (detTokens.length === 0 || knownTokens.length === 0) return false;
+
+                const detLast = detTokens[detTokens.length - 1];
+                const knownLast = knownTokens[knownTokens.length - 1];
+                if (detLast.length >= 3 && detLast === knownLast) {
+                    const detFirst = detTokens[0];
+                    const knownFirst = knownTokens[0];
+                    if (detFirst === knownFirst || detFirst[0] === knownFirst[0]) return true;
+                    if (detTokens.some((dt) => knownTokens.includes(dt))) return true;
+                }
+
+                const shared = detTokens.filter((dt) => knownTokens.includes(dt));
+                if (shared.length >= 2) return true;
+
+                return false;
+            };
+
+            // Gather all athletes in the scoresheet
+            const sheetAthletes: any[] = [];
+            if (Array.isArray(responseData?.player_summary) && responseData.player_summary.length > 0) {
+                sheetAthletes.push(...responseData.player_summary);
+            }
+            if (Array.isArray(responseData?.matches)) {
+                responseData.matches.forEach((m: any) => {
+                    if (Array.isArray(m.player_summary)) sheetAthletes.push(...m.player_summary);
+                });
+            }
+            if (sheetAthletes.length === 0 && Array.isArray(parsedOcrResult.athlete_overview)) {
+                sheetAthletes.push(...parsedOcrResult.athlete_overview);
+            }
+
+            const hasScoutedPlayer = sheetAthletes.some((sp: any) => {
+                const spName = String(sp.player_name || sp.name || "").trim();
+                const spId = String(sp.athlete_id || "").toLowerCase().trim();
+
+                return knownCoachAthletes.some((kp) => {
+                    if (spId && kp.id && (spId === kp.id || spId.includes(kp.id) || kp.id.includes(spId))) {
+                        return true;
+                    }
+                    if (spName && kp.name && doesPlayerMatch(spName, kp.name)) {
+                        return true;
+                    }
+                    return false;
+                });
+            });
+
+            if (knownCoachAthletes.length > 0 && !hasScoutedPlayer) {
+                setIsProcessingOCR(false);
+                setUploadedFiles([]);
+                setModalMessage(
+                    "No Scouted Players Found: None of the athletes on this scoresheet are scouted or coached by you. Please upload a scoresheet that includes your scouted or team players."
+                );
+                return;
+            }
+
             setIsProcessingOCR(false);
 
             if (onUploadSuccess) {
@@ -890,10 +1252,11 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
             }
         } catch (err: any) {
             setIsProcessingOCR(false);
+            setUploadedFiles([]);
             console.error("OCR Processing error:", err);
             setModalMessage(err?.message || "Could not process scoresheet with OCR server. Please try again.");
         }
-    }, [uploadedFiles, onUploadSuccess]);
+    }, [uploadedFiles, onUploadSuccess, coachProfile, coach, currentTeam, selectedTeamId, teams, athletesPool, scoutedAthletes, fetchedProposals]);
 
     return (
         <View style={styles.container}>
@@ -1043,75 +1406,44 @@ export function OCRlogging({ onBack, onUploadSuccess }: OCRloggingProps) {
                 </TouchableOpacity>
             </ScrollView>
 
-            {/* CUSTOM PREVIEW / INFO MODAL */}
+            {/* FULLSCREEN ZOOMABLE SCORESHEET VIEWER */}
+            <ScoresheetViewerModal
+                visible={Boolean(previewFile)}
+                imageUrl={previewFile?.file_url}
+                title={previewFile?.file_name}
+                subtitle={`${previewFile?.file_type} • ${previewFile ? formatFileSize(previewFile.file_size_bytes) : ""}`}
+                onClose={() => setPreviewFile(null)}
+            />
+
+            {/* CUSTOM INFO / ALERT MODAL */}
             <Modal
-                visible={Boolean(previewFile || modalMessage)}
+                visible={Boolean(modalMessage)}
                 transparent
                 animationType="fade"
-                onRequestClose={() => {
-                    setPreviewFile(null);
-                    setModalMessage(null);
-                }}
+                onRequestClose={() => setModalMessage(null)}
             >
                 <View style={styles.modalOverlay}>
                     <View style={styles.previewModalCard}>
                         <View style={styles.previewHeader}>
-                            <Text style={styles.previewTitle}>
-                                {previewFile ? previewFile.file_name : "OCR UPLOAD PORTAL"}
-                            </Text>
-                            <TouchableOpacity
-                                onPress={() => {
-                                    setPreviewFile(null);
-                                    setModalMessage(null);
-                                }}
-                            >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                <Ionicons name="alert-circle" size={20} color="#FF4D4D" />
+                                <Text style={styles.previewTitle}>UPLOAD NOTICE</Text>
+                            </View>
+                            <TouchableOpacity onPress={() => setModalMessage(null)}>
                                 <Ionicons name="close" size={20} color="#FFFFFF" />
                             </TouchableOpacity>
                         </View>
 
-                        <View style={[styles.previewBody, previewFile && { padding: 8, minHeight: 280, justifyContent: 'center' }]}>
-                            {previewFile ? (
-                                <View style={{ width: "100%", alignItems: "center" }}>
-                                    {previewFile.file_url ? (
-                                        <Image
-                                            source={{ uri: previewFile.file_url }}
-                                            style={{
-                                                width: "100%",
-                                                height: 300,
-                                                borderRadius: 8,
-                                                backgroundColor: "#070D19",
-                                            }}
-                                            resizeMode="contain"
-                                        />
-                                    ) : (
-                                        <View style={{ height: 200, alignItems: 'center', justifyContent: 'center' }}>
-                                            <Ionicons name="document-text-outline" size={54} color="#00C8FF" />
-                                            <Text style={[styles.previewMetaText, { marginTop: 12 }]}>Document loaded from device cache.</Text>
-                                        </View>
-                                    )}
-                                    <View style={{ marginTop: 10, width: "100%", flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 4 }}>
-                                        <Text style={[styles.previewMetaText, { color: "#FFFFFF", fontWeight: "700", flex: 1 }]} numberOfLines={1}>
-                                            {previewFile.file_name}
-                                        </Text>
-                                        <Text style={[styles.previewMetaText, { color: "#00C8FF", fontSize: 11, marginLeft: 8 }]}>
-                                            {previewFile.file_type} • {formatFileSize(previewFile.file_size_bytes)}
-                                        </Text>
-                                    </View>
-                                </View>
-                            ) : (
-                                <Text style={styles.previewMetaText}>{modalMessage}</Text>
-                            )}
+                        <View style={styles.previewBody}>
+                            <Text style={styles.previewMetaText}>{modalMessage}</Text>
                         </View>
 
                         <TouchableOpacity
-                            style={styles.modalCtaButton}
-                            onPress={() => {
-                                setPreviewFile(null);
-                                setModalMessage(null);
-                            }}
+                            style={[styles.modalCtaButton, { backgroundColor: "#00C8FF" }]}
+                            onPress={() => setModalMessage(null)}
                             activeOpacity={0.85}
                         >
-                            <Text style={styles.modalCtaText}>CLOSE</Text>
+                            <Text style={[styles.modalCtaText, { color: "#0B132B", fontWeight: "800" }]}>UPLOAD AGAIN</Text>
                         </TouchableOpacity>
                     </View>
                 </View>

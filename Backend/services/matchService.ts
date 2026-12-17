@@ -104,7 +104,7 @@ export function calculateIndividualSportMetrics(stats: Record<string, any>): {
   const secs = ((finishTimeMs % 60000) / 1000).toFixed(2);
   const formattedTime = stats.formatted_time || stats.time || (finishTimeMs > 0 ? `${mins > 0 ? mins + ':' : ''}${Number(secs) < 10 && mins > 0 ? '0' : ''}${secs}s` : '00:00.00');
 
-  const eventName = String(stats.event_name || stats.event || `${distanceMeters}m Event`).trim();
+  const eventName = String(stats.eventType || stats.event_type || stats.event_name || stats.event || `${distanceMeters}m Event`).trim();
   const splitTimesMs = Array.isArray(stats.split_times_ms)
     ? stats.split_times_ms.map(Number)
     : Array.isArray(stats.split_times)
@@ -127,6 +127,8 @@ export function calculateIndividualSportMetrics(stats: Record<string, any>): {
 
   const enrichedStats: any = {
     ...stats,
+    eventType: eventName,
+    event_type: eventName,
     event_name: eventName,
     distance_meters: distanceMeters,
     distance: distance,
@@ -176,6 +178,23 @@ export function calculateDynamicSportMetrics(stats: Record<string, any>): {
 
 // ─── Service Core Functions ──────────────────────────────────────────────────
 
+async function timedGet<T>(promise: Promise<T>, timeoutMs: number = 2000): Promise<T | null> {
+  let timer: any;
+  try {
+    const result = await Promise.race([
+      promise,
+      new Promise<null>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('READ_TIMEOUT')), timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    return result as T;
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
 /**
  * Submit live game log session and stats payload.
  * POST /api/v1/matches
@@ -191,83 +210,142 @@ export async function submitMatchSession(
 ) {
   const key = idempotencyKey.trim();
 
-  // Check idempotency cache in Firestore
-  const idempotencyDoc = await db.collection('Idempotency_Keys').doc(key).get();
-  if (idempotencyDoc.exists) {
+  const cleanCoachRawId = String(coachId || (payload as any).coach_id || (payload as any).logged_by_coach_id || '').replace(/^coach_/, '') || 'coach_default';
+  const canonicalCoachId = cleanCoachRawId !== 'coach_default' ? `coach_${cleanCoachRawId}` : 'coach_default';
+
+  const explicitMatchId = (payload as any).match_id;
+  const now = new Date().toISOString();
+
+  const isTimedSport = String(payload.sport_type || '').toUpperCase().includes('SWIM') || 
+                       String(payload.sport_type || '').toUpperCase().includes('TRACK') || 
+                       String(payload.sport_type || '').toUpperCase().includes('FIELD');
+
+  // Resolve Home Team and Away Team names
+  const homeTeamName = ((payload as any).home_team_name || (payload as any).home_team || payload.team_id || (isTimedSport ? 'ATLETA' : 'CELTICS')).trim();
+  const oppTeamName = ((payload as any).away_team_name || (payload as any).away_team || payload.opponent_team_name || (isTimedSport ? '' : 'HAWKS')).trim();
+  const defaultMatchTitle = isTimedSport ? `${homeTeamName} Meet` : `${homeTeamName} vs ${oppTeamName}`;
+
+  // Run initial idempotency check & explicit team lookups in parallel
+  const possibleCoachIds = Array.from(new Set([coachId, canonicalCoachId, cleanCoachRawId].filter(Boolean)));
+  const explicitHomeId = payload.team_id || '';
+  let oppTeamId = (payload as any).away_team_id || '';
+
+  const [idempotencyDoc, explicitTeamDoc, coachTeamsSnap, explicitOppDoc] = await Promise.all([
+    timedGet(db.collection('Idempotency_Keys').doc(key).get(), 1500).catch(() => null),
+    explicitHomeId ? timedGet(db.collection('Teams').doc(explicitHomeId).get(), 3000).catch(() => null) : Promise.resolve(null),
+    !explicitHomeId && possibleCoachIds.length > 0
+      ? timedGet(db.collection('Teams').where('coach_id', 'in', possibleCoachIds).get(), 3500).catch(() => null)
+      : Promise.resolve(null),
+    oppTeamName && oppTeamId ? timedGet(db.collection('Teams').doc(oppTeamId).get(), 2500).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  if (idempotencyDoc && idempotencyDoc.exists) {
     console.log(`ℹ️ [IDEMPOTENCY REPLAY] Returning cached result for key '${key}'`);
     return idempotencyDoc.data()!.response;
   }
 
-  // Check if match_id was explicitly supplied and already exists in Match_Logs
-  const explicitMatchId = (payload as any).match_id;
-  if (explicitMatchId) {
-    const existingMatch = await db.collection('Match_Logs').doc(explicitMatchId).get();
-    if (existingMatch.exists) {
-      console.log(`ℹ️ [DEDUPLICATION] Match '${explicitMatchId}' already exists. Returning existing record.`);
-      return {
-        message: 'Match log already recorded (duplicate eliminated).',
-        match: existingMatch.data(),
-        total_players_logged: 0,
-        performance_metrics: [],
-      };
+  const matchId = explicitMatchId || (await generateStandardId('MATCH'));
+
+  // Resolve Home and Away Scores
+  const homeScore = isTimedSport
+    ? null
+    : ((payload as any).home_score !== undefined && (payload as any).home_score !== null
+        ? Number((payload as any).home_score)
+        : 107);
+  const awayScore = isTimedSport
+    ? null
+    : ((payload as any).away_score !== undefined && (payload as any).away_score !== null
+        ? Number((payload as any).away_score)
+        : 103);
+
+  // Resolve Home Team & Opponent Team using parallel lookups (at most 1 fallback scan shared across both)
+  let homeTeamId = explicitHomeId;
+  let resolvedHomeTeamData: any = null;
+  if (explicitTeamDoc && explicitTeamDoc.exists) {
+    resolvedHomeTeamData = explicitTeamDoc.data();
+  } else {
+    homeTeamId = '';
+  }
+
+  if (!homeTeamId && coachTeamsSnap && !coachTeamsSnap.empty) {
+    const normHomeName = homeTeamName.toLowerCase().trim();
+    const normSport = String(payload.sport_type || '').toLowerCase().trim();
+    const exactMatch = coachTeamsSnap.docs.find((d: any) => String(d.data().team_name || '').toLowerCase().trim() === normHomeName);
+    const sportMatch = coachTeamsSnap.docs.find((d: any) => {
+      const tSport = String(d.data().sport_type || '').toLowerCase().trim();
+      const tName = String(d.data().team_name || '').toLowerCase().trim();
+      return tSport === normSport && (normHomeName.includes(tName) || tName.includes(normHomeName));
+    });
+    const chosen = exactMatch || sportMatch;
+    if (chosen) {
+      homeTeamId = chosen.id;
+      resolvedHomeTeamData = chosen.data();
     }
   }
 
-  const matchId = explicitMatchId || (await generateStandardId('MATCH'));
-  const now = new Date().toISOString();
+  if (oppTeamName && !(explicitOppDoc && explicitOppDoc.exists)) {
+    oppTeamId = '';
+  }
 
-  // Resolve Home Team and Away Team names
-  const homeTeamName = ((payload as any).home_team_name || (payload as any).home_team || payload.team_id || 'CELTICS').trim();
-  const oppTeamName = ((payload as any).away_team_name || (payload as any).away_team || payload.opponent_team_name || 'HAWKS').trim();
+  // Only scan Teams ONCE if either Home or Opponent still needs case-insensitive resolution
+  if (!homeTeamId || (oppTeamName && !oppTeamId)) {
+    try {
+      const allTeamsSnap = await timedGet(db.collection('Teams').get(), 4000);
+      if (allTeamsSnap && !allTeamsSnap.empty) {
+        if (!homeTeamId) {
+          const normHomeName = homeTeamName.toLowerCase().trim();
+          const normSport = String(payload.sport_type || '').toLowerCase().trim();
+          const matchedDoc = allTeamsSnap.docs.find((d: any) => {
+            const tName = String(d.data().team_name || '').toLowerCase().trim();
+            const tSport = String(d.data().sport_type || '').toLowerCase().trim();
+            return tName === normHomeName && (tSport === normSport || !normSport || !tSport);
+          });
+          if (matchedDoc) {
+            homeTeamId = matchedDoc.id;
+            resolvedHomeTeamData = matchedDoc.data();
+          }
+        }
+        if (oppTeamName && !oppTeamId) {
+          const normOppName = oppTeamName.toLowerCase().trim();
+          const matchedOpp = allTeamsSnap.docs.find((d: any) => String(d.data().team_name || '').toLowerCase().trim() === normOppName);
+          if (matchedOpp) oppTeamId = matchedOpp.id;
+        }
+      }
+    } catch (err: any) {
+      console.warn('⚠️ [SUBMIT MATCH] Teams query fallback:', err?.message || err);
+    }
+  }
 
-  // Resolve Home and Away Scores
-  const homeScore = (payload as any).home_score !== undefined ? Number((payload as any).home_score) : 107;
-  const awayScore = (payload as any).away_score !== undefined ? Number((payload as any).away_score) : 103;
-
-  // Resolve or create Home Team doc in Teams collection
-  let homeTeamId = payload.team_id;
-  const homeTeamQuery = await db.collection('Teams')
-    .where('team_name', '==', homeTeamName)
-    .limit(1)
-    .get();
-
-  if (!homeTeamQuery.empty) {
-    homeTeamId = homeTeamQuery.docs[0].id;
-  } else {
+  const teamCreationPromises: Promise<any>[] = [];
+  if (!homeTeamId) {
     homeTeamId = await generateStandardId('TEAM');
-    await db.collection('Teams').doc(homeTeamId).set({
+    resolvedHomeTeamData = {
       team_id: homeTeamId,
       team_name: homeTeamName,
       sport_type: payload.sport_type,
       division: 'Varsity Division',
       coach_id: coachId,
-      season_record: { wins: homeScore >= awayScore ? 1 : 0, losses: homeScore < awayScore ? 1 : 0 },
+      season_record: { wins: (homeScore ?? 0) >= (awayScore ?? 0) ? 1 : 0, losses: (homeScore ?? 0) < (awayScore ?? 0) ? 1 : 0 },
       roster_list: [],
       created_at: now,
-    });
+    };
+    teamCreationPromises.push(db.collection('Teams').doc(homeTeamId).set(resolvedHomeTeamData));
   }
-
-  // Resolve or create Opponent / Away Team doc in Teams collection
-  let oppTeamId = (payload as any).away_team_id || '';
-  const oppTeamQuery = await db.collection('Teams')
-    .where('team_name', '==', oppTeamName)
-    .limit(1)
-    .get();
-
-  if (!oppTeamQuery.empty) {
-    oppTeamId = oppTeamQuery.docs[0].id;
-  } else {
+  if (oppTeamName && !oppTeamId) {
     oppTeamId = await generateStandardId('TEAM');
-    await db.collection('Teams').doc(oppTeamId).set({
+    teamCreationPromises.push(db.collection('Teams').doc(oppTeamId).set({
       team_id: oppTeamId,
       team_name: oppTeamName,
       sport_type: payload.sport_type,
       division: 'Varsity Division',
       coach_id: coachId,
-      season_record: { wins: awayScore > homeScore ? 1 : 0, losses: awayScore <= homeScore ? 1 : 0 },
+      season_record: { wins: (awayScore ?? 0) > (homeScore ?? 0) ? 1 : 0, losses: (awayScore ?? 0) <= (homeScore ?? 0) ? 1 : 0 },
       roster_list: [],
       created_at: now,
-    });
+    }));
+  }
+  if (teamCreationPromises.length > 0) {
+    await Promise.all(teamCreationPromises).catch(() => null);
   }
 
   const performanceMetrics: any[] = [];
@@ -280,6 +358,60 @@ export async function submitMatchSession(
   const playerStatsList = (Array.isArray(payload.playerStats) && payload.playerStats.length > 0)
     ? payload.playerStats
     : (payload.player_stats || []);
+
+  // Pre-load coach's active team roster & explicit player athlete docs in parallel
+  let homeTeamRosterProfiles: Array<{ id: string; ref: FirebaseFirestore.DocumentReference; data: any }> = [];
+  const preFetchedAthleteDocs = new Map<string, any>();
+  const explicitIdsToPrefetch = Array.from(
+    new Set(
+      playerStatsList
+        .map((it: any) => it?.athlete_id)
+        .filter((id: any): id is string => typeof id === 'string' && id.trim().length > 0)
+    )
+  );
+  try {
+    const [teamDocSnap, byTeamSnap, ...explicitDocs] = await Promise.all([
+      resolvedHomeTeamData ? Promise.resolve(null) : (homeTeamId ? timedGet(db.collection('Teams').doc(homeTeamId).get(), 1500) : Promise.resolve(null)),
+      homeTeamId
+        ? timedGet(db.collection('Athlete_Profiles').where('team_id', '==', homeTeamId).limit(50).get(), 1500)
+        : Promise.resolve(null),
+      ...explicitIdsToPrefetch.map((id) => timedGet(db.collection('Athlete_Profiles').doc(id).get(), 1500).catch(() => null)),
+    ]);
+
+    explicitIdsToPrefetch.forEach((id, i) => {
+      if (explicitDocs[i]) preFetchedAthleteDocs.set(id, explicitDocs[i]);
+    });
+
+    const tData = resolvedHomeTeamData || (teamDocSnap && teamDocSnap.exists ? teamDocSnap.data() : null);
+    const map = new Map<string, { id: string; ref: FirebaseFirestore.DocumentReference; data: any }>();
+
+    if (tData && Array.isArray(tData.roster_list)) {
+      for (const item of tData.roster_list) {
+        if (typeof item === 'object' && item) {
+          const athId = item.athlete_id || item.id || item.user_id;
+          if (athId && !map.has(athId)) {
+            map.set(athId, {
+              id: athId,
+              ref: db.collection('Athlete_Profiles').doc(athId),
+              data: item,
+            });
+          }
+        }
+      }
+    }
+
+    if (byTeamSnap && !byTeamSnap.empty) {
+      byTeamSnap.docs.forEach((d: any) => {
+        map.set(d.id, { id: d.id, ref: d.ref, data: d.data() });
+        preFetchedAthleteDocs.set(d.id, d);
+      });
+    }
+    homeTeamRosterProfiles = Array.from(map.values());
+  } catch (err: any) {
+    console.warn('⚠️ [SUBMIT MATCH] Could not pre-fetch team roster profiles:', err?.message || err);
+  }
+  const queuedAthleteProfileUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, any> }> = [];
+
   for (let idx = 0; idx < playerStatsList.length; idx++) {
     const item = playerStatsList[idx];
     const athleteId = item.athlete_id || `ath_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -318,8 +450,8 @@ export async function submitMatchSession(
       shots: Number((item as any).shots ?? 0),
       saves: Number((item as any).saves ?? 0),
       tackles: Number((item as any).tackles ?? 0),
-      finish_time: (item as any).formatted_time || (item as any).finish_time || (item as any).time,
-      time: (item as any).formatted_time || (item as any).time || (item as any).finish_time,
+      finish_time: (item as any).formatted_time || (item as any).finish_time || (item as any).time || null,
+      time: (item as any).formatted_time || (item as any).time || (item as any).finish_time || null,
       distance_meters: Number((item as any).distance_meters ?? (item as any).distance_m ?? 0),
       split_times: (item as any).split_times || (item as any).split || [],
       stroke_count: Number((item as any).stroke_count ?? 0),
@@ -335,8 +467,23 @@ export async function submitMatchSession(
       : `metric_${matchId}_${athleteId}_${idx}`;
     const pName = (item as any).player_name || 'Athlete';
     const rawTeam = ((item as any).team_name || (item as any).team || homeTeamName).trim();
-    const isHomePlayer = rawTeam.toUpperCase() === homeTeamName.toUpperCase();
+    const isTeamMatch = rawTeam.toUpperCase() === homeTeamName.toUpperCase();
+    const isRosterMatch = homeTeamRosterProfiles.some((p) => {
+      const pFullName = `${p.data?.first_name || ''} ${p.data?.last_name || ''}`.trim().toLowerCase();
+      const athName = String((item as any).player_name || '').trim().toLowerCase();
+      return athName && (pFullName === athName || pFullName.includes(athName) || athName.includes(pFullName));
+    });
+    const isHomePlayer = isTeamMatch || isRosterMatch;
     const pTeam = isHomePlayer ? homeTeamName : oppTeamName;
+
+    const sportLower = String(payload.sport_type || '').toLowerCase();
+    const isTimedSport = sportLower.includes('swim') || sportLower.includes('track') || sportLower.includes('field') || sportLower.includes('run');
+
+    // In swimming and track & field, only record athletes from coach's team; no need to mention other athletes
+    if (isTimedSport && !isHomePlayer) {
+      console.log(`[MATCH SERVICE] Skipping other team's athlete for timed individual sport: ${pName} (${rawTeam})`);
+      continue;
+    }
 
     if (isHomePlayer) {
       if (!homeRosterIds.includes(athleteId)) homeRosterIds.push(athleteId);
@@ -361,21 +508,34 @@ export async function submitMatchSession(
       enrichedStats = computed.enrichedStats;
     }
 
-    const finishTime = (item as any).finish_time || (item as any).time || rawStats.finish_time || rawStats.time || null;
-    const splitTime = (item as any).split || (item as any).split_time || rawStats.split || rawStats.split_time || null;
-    const placementRank = (item as any).placement_rank ?? (item as any).rank ?? rawStats.placement_rank ?? rawStats.rank ?? null;
+    const rawFinishTime = (item as any).finish_time || (item as any).time || (item as any).formatted_time || rawStats.finish_time || rawStats.time || rawStats.formatted_time || (rawStats.timer_seconds ? `${rawStats.timer_seconds}s` : null);
+    const rawSplitTime = (item as any).split || (item as any).split_time || rawStats.split || rawStats.split_time || null;
+    const placementRank = (item as any).placement_rank ?? (item as any).rank ?? (item as any).place ?? rawStats.placement_rank ?? rawStats.rank ?? rawStats.place ?? null;
     const heatVal = (item as any).heat ?? rawStats.heat ?? null;
     const laneVal = (item as any).lane ?? rawStats.lane ?? null;
+
+    const parsedRank = placementRank !== null && placementRank !== undefined && !isNaN(Number(String(placementRank).replace(/[^\d]/g, '')))
+      ? Number(String(placementRank).replace(/[^\d]/g, ''))
+      : null;
+    const isTop3 = parsedRank !== null ? (parsedRank >= 1 && parsedRank <= 3) : true;
+
+    // Record all performances for all participating athletes
+    const finishTime = rawFinishTime;
+    const splitTime = rawSplitTime;
+    const displayTime = rawFinishTime || '-';
 
     const structuredSportStats: any = {
       pts: Number(rawStats.points ?? rawStats.pts ?? (item as any).pts ?? (item as any).points ?? 0),
       ast: Number(rawStats.assists ?? rawStats.ast ?? (item as any).ast ?? (item as any).assists ?? 0),
       reb: Number(rawStats.rebounds ?? rawStats.reb ?? (item as any).reb ?? (item as any).rebounds ?? 0),
       fg_pct: Number(rawStats.fg_pct ?? rawStats.field_goal_percentage ?? 0),
+      time: displayTime,
+      finish_time: finishTime,
+      formatted_time: finishTime,
+      split: splitTime,
       ...enrichedStats,
     };
 
-    const sportLower = String(payload.sport_type || '').toLowerCase();
     if (sportLower.includes('basket')) {
       structuredSportStats.basketball = {
         total_field_goals_made: Number(rawStats.fg_made ?? rawStats.fgm ?? 0),
@@ -393,20 +553,27 @@ export async function submitMatchSession(
       };
     } else if (sportLower.includes('swim')) {
       structuredSportStats.swimming = {
-        target_distance: Number(rawStats.target_distance ?? rawStats.distance ?? 0),
+        eventType: String(eventName || rawStats.eventType || rawStats.event_type || '50m Freestyle'),
+        event_type: String(eventName || rawStats.eventType || rawStats.event_type || '50m Freestyle'),
+        target_distance: Number(rawStats.target_distance ?? rawStats.distance ?? rawStats.distance_meters ?? 0),
         stroke_count: Number(rawStats.stroke_count ?? 0),
         stroke_rate: Number(rawStats.stroke_rate ?? 0),
         distance_per_stroke: Number(rawStats.distance_per_stroke ?? 0),
         reaction_time: Number(rawStats.reaction_time ?? 0),
         lap_time: Number(rawStats.lap_time ?? 0),
-        finish_time: Number(rawStats.finish_time ?? 0),
+        finish_time: rawFinishTime || 0,
+        time: displayTime,
+        formatted_time: rawFinishTime || '',
       };
     } else if (sportLower.includes('track') || sportLower.includes('field') || sportLower.includes('run')) {
       structuredSportStats.track_and_field = {
-        event_type: String(eventName || rawStats.event_type || 'Sprint'),
-        target_distance: Number(rawStats.target_distance ?? rawStats.distance ?? 0),
+        eventType: String(eventName || rawStats.eventType || rawStats.event_type || '100m Dash'),
+        event_type: String(eventName || rawStats.eventType || rawStats.event_type || '100m Dash'),
+        target_distance: Number(rawStats.target_distance ?? rawStats.distance ?? rawStats.distance_meters ?? 0),
         lap_time: Number(rawStats.lap_time ?? 0),
-        finish_time: Number(rawStats.finish_time ?? 0),
+        finish_time: rawFinishTime || 0,
+        time: displayTime,
+        formatted_time: rawFinishTime || '',
       };
     }
 
@@ -418,14 +585,22 @@ export async function submitMatchSession(
       team_name: pTeam,
       jersey_number: (item as any).jersey_number ?? null,
       sport_category: payload.sport_type,
+      eventType: eventName,
+      event_type: eventName,
       event: eventName,
       event_id: eventId,
       heat: heatVal,
       lane: laneVal,
       rank: placementRank,
       placement_rank: placementRank,
+      place: parsedRank || placementRank,
+      placement: (payload as any).placement || (parsedRank === 1 ? '1st Place' : parsedRank === 2 ? '2nd Place' : parsedRank === 3 ? '3rd Place' : `${parsedRank || 1}th Place`),
+      result_badge_text: (payload as any).result_badge_text || (parsedRank === 1 ? '1ST PLACE' : parsedRank === 2 ? '2ND PLACE' : parsedRank === 3 ? '3RD PLACE' : `RANK #${parsedRank || 1}`),
+      coach_id: coachId,
+      meet_name: (((payload as any).customGameTitle || (payload as any).custom_game_title || (payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || defaultMatchTitle,
+      match_date: payload.match_date,
       finish_time: finishTime,
-      time: finishTime,
+      time: displayTime,
       split: splitTime,
       sport_stats: structuredSportStats,
       custom_stats: {
@@ -444,12 +619,17 @@ export async function submitMatchSession(
       player_name: pName,
       team_name: pTeam,
       jersey_number: (item as any).jersey_number ?? null,
+      eventType: eventName,
+      event_type: eventName,
+      event_name: eventName,
       event: eventName,
       event_id: eventId,
       heat: heatVal,
       lane: laneVal,
       placement_rank: placementRank,
+      rank: placementRank,
       finish_time: finishTime,
+      time: displayTime,
       split: splitTime,
       pts: Number(rawStats.points ?? rawStats.pts ?? (item as any).pts ?? (item as any).points ?? 0),
       points: Number(rawStats.points ?? rawStats.pts ?? (item as any).pts ?? (item as any).points ?? 0),
@@ -494,9 +674,9 @@ export async function submitMatchSession(
       },
     });
 
-    // Ensure Athlete Profile exists in Athlete_Profiles and update their career averages
+    // Resolve Athlete Profile from pre-fetched map (avoid serial per-player read)
     const athleteRef = db.collection('Athlete_Profiles').doc(athleteId);
-    const athleteDoc = await athleteRef.get();
+    const athleteDoc: any = preFetchedAthleteDocs.get(athleteId) ?? null;
     
     const gamePts = Number(rawStats.points ?? rawStats.pts ?? (item as any).pts ?? (item as any).points ?? 0);
     const gameAst = Number(rawStats.assists ?? rawStats.ast ?? (item as any).ast ?? (item as any).assists ?? 0);
@@ -523,16 +703,58 @@ export async function submitMatchSession(
     }
 
     // Verify whether this player exists and is an officially registered athlete in Firestore
-    let registeredAthleteDoc = athleteDoc.exists ? athleteDoc : null;
+    let registeredAthleteDoc = (athleteDoc && athleteDoc.exists) ? athleteDoc : null;
     let targetAthleteRef = athleteRef;
 
+    // 1. High-precision roster lookup against coach's managed home team
+    if (!registeredAthleteDoc && isHomePlayer && homeTeamRosterProfiles.length > 0) {
+      const itemJersey = (item as any).jersey_number !== undefined && (item as any).jersey_number !== null
+        ? Number((item as any).jersey_number)
+        : null;
+      const cleanPName = String(pName || '').trim().toLowerCase();
+
+      const matchedRosterProfile = homeTeamRosterProfiles.find(rp => {
+        const d = rp.data;
+        const rpId = rp.id;
+        const rpRawId = rpId.replace(/^ath_/, '');
+        const athRawId = athleteId.replace(/^ath_/, '');
+        if (rpId === athleteId || rpRawId === athRawId) return true;
+
+        const fullName = String(d.full_name || `${d.first_name || ''} ${d.last_name || ''}`).trim().toLowerCase();
+        const firstLast = `${String(d.first_name || '').trim()} ${String(d.last_name || '').trim()}`.toLowerCase();
+        const lastName = String(d.last_name || '').trim().toLowerCase();
+
+        // Exact full name match or first/last match
+        if (cleanPName && (cleanPName === fullName || cleanPName === firstLast || cleanPName === lastName)) {
+          return true;
+        }
+
+        // Jersey number match within coach's active team roster
+        if (itemJersey !== null && d.jersey_number !== undefined && Number(d.jersey_number) === itemJersey) {
+          if (!cleanPName || cleanPName.includes('player') || cleanPName === fullName || cleanPName.includes(lastName)) {
+            return true;
+          }
+        }
+
+        return false;
+      });
+
+      if (matchedRosterProfile) {
+        registeredAthleteDoc = { exists: true, data: () => matchedRosterProfile.data, id: matchedRosterProfile.id, ref: matchedRosterProfile.ref } as any;
+        targetAthleteRef = matchedRosterProfile.ref;
+        if (!homeRosterIds.includes(matchedRosterProfile.id)) {
+          homeRosterIds.push(matchedRosterProfile.id);
+        }
+      }
+    }
+
+    // 2. Global fallback lookup (canonical ID, raw UID, user doc, or full name)
     if (!registeredAthleteDoc) {
-      // Check canonical or raw UID variants and Users collection
       const rawUid = athleteId.replace(/^ath_/, '');
       const [altDoc1, altDoc2, userDoc] = await Promise.all([
-        db.collection('Athlete_Profiles').doc(rawUid).get().catch(() => null),
-        db.collection('Athlete_Profiles').doc(`ath_${rawUid}`).get().catch(() => null),
-        db.collection('Users').doc(rawUid).get().catch(() => null),
+        timedGet(db.collection('Athlete_Profiles').doc(rawUid).get(), 1000),
+        timedGet(db.collection('Athlete_Profiles').doc(`ath_${rawUid}`).get(), 1000),
+        timedGet(db.collection('Users').doc(rawUid).get(), 1000),
       ]);
 
       if (altDoc1 && altDoc1.exists) {
@@ -545,11 +767,10 @@ export async function submitMatchSession(
         registeredAthleteDoc = userDoc;
         targetAthleteRef = db.collection('Athlete_Profiles').doc(`ath_${rawUid}`);
       } else if (pName && pName.trim().length > 0) {
-        // Fallback: match by player full name if player is used again under a different/generic ID
         const trimmedName = pName.trim();
         const [profileByName, userByName] = await Promise.all([
-          db.collection('Athlete_Profiles').where('full_name', '==', trimmedName).limit(1).get().catch(() => null),
-          db.collection('Users').where('full_name', '==', trimmedName).limit(1).get().catch(() => null),
+          timedGet(db.collection('Athlete_Profiles').where('full_name', '==', trimmedName).limit(1).get(), 1000),
+          timedGet(db.collection('Users').where('full_name', '==', trimmedName).limit(1).get(), 1000),
         ]);
         if (profileByName && !profileByName.empty) {
           registeredAthleteDoc = profileByName.docs[0];
@@ -562,48 +783,228 @@ export async function submitMatchSession(
     }
 
     if (registeredAthleteDoc && registeredAthleteDoc.exists) {
-      // Verified registered player: update career averages and match statistics!
+      // Verified registered player: aggregate career totals, averages, and match statistics!
       const currentData = registeredAthleteDoc.data() || {};
       const currentAvg = currentData.averages || currentData.stats || {};
-      const prevGames = Number(currentAvg.games_played || 1);
+      const currentTotals = currentData.career_totals || currentData.stats?.career_totals || {};
+      
+      const prevGames = Number(currentTotals.games_played || currentAvg.games_played || currentData.stats?.games_played || 0);
       const newGames = prevGames + 1;
-      
-      const prevPpg = Number(currentAvg.ppg || currentAvg.pts || gamePts);
-      const prevApg = Number(currentAvg.apg || currentAvg.ast || gameAst);
-      const prevRpg = Number(currentAvg.rpg || currentAvg.reb || gameReb);
-      
-      const newPpg = Number(((prevPpg * prevGames + gamePts) / newGames).toFixed(1));
-      const newApg = Number(((prevApg * prevGames + gameAst) / newGames).toFixed(1));
-      const newRpg = Number(((prevRpg * prevGames + gameReb) / newGames).toFixed(1));
-      
+
+      // Extract Game Stats for this match
+      const gamePts = Number(rawStats.points ?? rawStats.pts ?? (item as any).pts ?? (item as any).points ?? 0);
+      const gameAst = Number(rawStats.assists ?? rawStats.ast ?? (item as any).ast ?? (item as any).assists ?? 0);
+      const gameReb = Number(rawStats.rebounds ?? rawStats.reb ?? (item as any).reb ?? (item as any).rebounds ?? 0);
+      const gameStl = Number(rawStats.steals ?? rawStats.stl ?? (item as any).stl ?? 0);
+      const gameBlk = Number(rawStats.blocks ?? rawStats.blk ?? (item as any).blk ?? (item as any).block_points ?? 0);
+      const gameTo = Number(rawStats.turnovers ?? rawStats.to ?? (item as any).to ?? 0);
+      const gameFouls = Number(rawStats.fouls ?? rawStats.pf ?? (item as any).pf ?? 0);
+      const gameFgm = Number(rawStats.fg_made ?? rawStats.fgm ?? (item as any).fgm ?? 0);
+      const gameFga = Number(rawStats.fg_attempted ?? rawStats.fga ?? (item as any).fga ?? 0);
+      const game3pm = Number(rawStats.three_made ?? (item as any).three_made ?? 0);
+      const game3pa = Number(rawStats.three_attempted ?? (item as any).three_attempted ?? 0);
+      const gameFtm = Number(rawStats.ft_made ?? rawStats.ftm ?? (item as any).ftm ?? 0);
+      const gameFta = Number(rawStats.ft_attempted ?? rawStats.fta ?? (item as any).fta ?? 0);
+      const gameMin = Number(rawStats.minutes ?? rawStats.min ?? (item as any).min ?? 0);
+
+      // Sport-specific Volleyball stats (aligned with System Admin SPORT-004 schema)
+      const isVolleyMatch = String(payload.sport_type || currentData.sport_type || '').toUpperCase().includes('VOLLEY');
+      const gameKills = Number(rawStats.kills ?? rawStats.spike_kills ?? (item as any).kills ?? (item as any).spike_kills ?? (isVolleyMatch ? gamePts : 0));
+      const gameVolleyBlocks = Number(rawStats.blocks ?? rawStats.block_points ?? (item as any).blocks ?? (item as any).block_points ?? gameBlk);
+      const gameAces = Number(rawStats.aces ?? rawStats.service_aces ?? (item as any).aces ?? (item as any).service_aces ?? (isVolleyMatch ? gameAst : 0));
+      const gameDigs = Number(rawStats.digs ?? (item as any).digs ?? (isVolleyMatch ? gameReb : 0));
+      const gameVolleyAssists = Number(rawStats.assists ?? (item as any).assists ?? (isVolleyMatch ? gameStl : 0));
+      const gameServiceErrors = Number(rawStats.service_errors ?? (item as any).service_errors ?? 0);
+      const gameAttackAttempts = Number(rawStats.attack_attempts ?? (item as any).attack_attempts ?? 0);
+
+      // Aggregate Career Totals
+      const totalPts = Number(currentTotals.points ?? currentData.stats?.total_points ?? (Number(currentAvg.ppg || 0) * prevGames)) + gamePts;
+      const totalAst = Number(currentTotals.assists ?? currentData.stats?.total_assists ?? (Number(currentAvg.apg || 0) * prevGames)) + gameAst;
+      const totalReb = Number(currentTotals.rebounds ?? currentData.stats?.total_rebounds ?? (Number(currentAvg.rpg || 0) * prevGames)) + gameReb;
+      const totalStl = Number(currentTotals.steals ?? currentData.stats?.total_steals ?? 0) + gameStl;
+      const totalBlk = Number(currentTotals.blocks ?? currentData.stats?.total_blocks ?? 0) + gameBlk;
+      const totalTo = Number(currentTotals.turnovers ?? currentData.stats?.total_turnovers ?? 0) + gameTo;
+      const totalFouls = Number(currentTotals.fouls ?? currentData.stats?.total_fouls ?? 0) + gameFouls;
+      const totalFgm = Number(currentTotals.fg_made ?? currentData.stats?.total_fgm ?? 0) + gameFgm;
+      const totalFga = Number(currentTotals.fg_attempted ?? currentData.stats?.total_fga ?? 0) + gameFga;
+      const total3pm = Number(currentTotals.three_made ?? currentData.stats?.total_3pm ?? 0) + game3pm;
+      const total3pa = Number(currentTotals.three_attempted ?? currentData.stats?.total_3pa ?? 0) + game3pa;
+      const totalFtm = Number(currentTotals.ft_made ?? currentData.stats?.total_ftm ?? 0) + gameFtm;
+      const totalFta = Number(currentTotals.ft_attempted ?? currentData.stats?.total_fta ?? 0) + gameFta;
+      const totalMin = Number(currentTotals.minutes ?? currentData.stats?.total_minutes ?? 0) + gameMin;
+
+      const totalKills = Number(currentTotals.kills ?? (Number(currentAvg.kills || currentAvg.spike_kills || 0) * prevGames)) + gameKills;
+      const totalVolleyBlocks = Number(currentTotals.block_points ?? (Number(currentAvg.blocks || currentAvg.block_points || 0) * prevGames)) + gameVolleyBlocks;
+      const totalAces = Number(currentTotals.service_aces ?? (Number(currentAvg.aces || currentAvg.service_aces || 0) * prevGames)) + gameAces;
+      const totalDigs = Number(currentTotals.digs ?? (Number(currentAvg.digs || 0) * prevGames)) + gameDigs;
+      const totalServiceErrors = Number(currentTotals.service_errors ?? 0) + gameServiceErrors;
+      const totalAttackAttempts = Number(currentTotals.attack_attempts ?? 0) + gameAttackAttempts;
+
+      // Calculate Updated Career Averages
+      const newPpg = Number((totalPts / newGames).toFixed(1));
+      const newApg = Number((totalAst / newGames).toFixed(1));
+      const newRpg = Number((totalReb / newGames).toFixed(1));
+      const newSpg = Number((totalStl / newGames).toFixed(1));
+      const newBpg = Number((totalBlk / newGames).toFixed(1));
+
+      const volleyTotals = isVolleyMatch
+        ? {
+            kills: totalKills,
+            spike_kills: totalKills,
+            block_points: totalVolleyBlocks,
+            aces: totalAces,
+            service_aces: totalAces,
+            digs: totalDigs,
+            service_errors: totalServiceErrors,
+            attack_attempts: totalAttackAttempts,
+          }
+        : {};
+
+      const volleyAverages = isVolleyMatch
+        ? {
+            kills: Number((totalKills / newGames).toFixed(1)),
+            spike_kills: Number((totalKills / newGames).toFixed(1)),
+            blocks: Number((totalVolleyBlocks / newGames).toFixed(1)),
+            block_points: Number((totalVolleyBlocks / newGames).toFixed(1)),
+            aces: Number((totalAces / newGames).toFixed(1)),
+            service_aces: Number((totalAces / newGames).toFixed(1)),
+            digs: Number((totalDigs / newGames).toFixed(1)),
+            assists: Number((((Number(currentAvg.assists || 0) * prevGames) + gameVolleyAssists) / newGames).toFixed(1)),
+            service_errors: Number((totalServiceErrors / newGames).toFixed(1)),
+            ...(totalAttackAttempts > 0
+              ? { spike_accuracy: Number(((totalKills / totalAttackAttempts) * 100).toFixed(1)) }
+              : {}),
+          }
+        : {};
+
+      const updatedTotals = {
+        points: totalPts,
+        total_points: totalPts,
+        assists: totalAst,
+        total_assists: totalAst,
+        rebounds: totalReb,
+        total_rebounds: totalReb,
+        steals: totalStl,
+        total_steals: totalStl,
+        blocks: totalBlk,
+        total_blocks: totalBlk,
+        turnovers: totalTo,
+        total_turnovers: totalTo,
+        fouls: totalFouls,
+        total_fouls: totalFouls,
+        fg_made: totalFgm,
+        total_fgm: totalFgm,
+        fg_attempted: totalFga,
+        total_fga: totalFga,
+        three_made: total3pm,
+        total_3pm: total3pm,
+        three_attempted: total3pa,
+        total_3pa: total3pa,
+        ft_made: totalFtm,
+        total_ftm: totalFtm,
+        ft_attempted: totalFta,
+        total_fta: totalFta,
+        minutes: totalMin,
+        total_minutes: totalMin,
+        games_played: newGames,
+        ...volleyTotals,
+      };
+
+      const newFgPct = totalFga > 0
+        ? Math.round((totalFgm / totalFga) * 100)
+        : Number(currentAvg.fg_percentage ?? currentAvg.fg_pct ?? 0);
+
+      const updatedAverages = {
+        ...currentAvg,
+        ppg: newPpg,
+        apg: newApg,
+        rpg: newRpg,
+        spg: newSpg,
+        bpg: newBpg,
+        fg_pct: newFgPct,
+        fg_percentage: newFgPct,
+        games_played: newGames,
+        ...volleyAverages,
+        ...dynamicAverages,
+      };
+
       const prevTrends: number[] = Array.isArray(currentData.scoring_trends_last_10)
         ? currentData.scoring_trends_last_10
-        : [prevPpg];
+        : [];
       const newTrends = [...prevTrends, gamePts].slice(-10);
 
-      await targetAthleteRef.set({
-        averages: {
-          ...currentAvg,
-          ppg: newPpg,
-          apg: newApg,
-          rpg: newRpg,
-          games_played: newGames,
-          ...dynamicAverages,
-        },
+      const profileUpdate: Record<string, any> = {
+        career_totals: updatedTotals,
+        career_averages: updatedAverages,
+        averages: updatedAverages,
         stats: {
           ...(currentData.stats || {}),
-          ppg: newPpg,
-          apg: newApg,
-          rpg: newRpg,
-          games_played: newGames,
+          ...updatedAverages,
+          total_points: totalPts,
+          total_assists: totalAst,
+          total_rebounds: totalReb,
+          total_steals: totalStl,
+          total_blocks: totalBlk,
+          total_turnovers: totalTo,
+          total_fouls: totalFouls,
+          career_totals: updatedTotals,
           ...dynamicAverages,
         },
         scoring_trends_last_10: newTrends,
         updated_at: now,
-      }, { merge: true });
+      };
+
+      queuedAthleteProfileUpdates.push({ ref: targetAthleteRef, data: profileUpdate });
     } else {
-      // Unregistered / guest opponent player: skip creating database user profiles
+      // Unregistered / guest opponent player: skip creating database user profiles or orphaned documents
       console.log(`[OCR / MATCH LOG] Skipping user profile creation for unregistered guest player: ${pName} (${athleteId})`);
+    }
+  }
+
+  let bestRankSession: number | null = null;
+  if ((payload as any).rank !== undefined && (payload as any).rank !== null && !isNaN(Number((payload as any).rank))) {
+    bestRankSession = Number((payload as any).rank);
+  } else if ((payload as any).place !== undefined && (payload as any).place !== null && !isNaN(Number((payload as any).place))) {
+    bestRankSession = Number((payload as any).place);
+  } else if ((payload as any).placement_rank !== undefined && (payload as any).placement_rank !== null && !isNaN(Number((payload as any).placement_rank))) {
+    bestRankSession = Number((payload as any).placement_rank);
+  }
+  if (bestRankSession === null && Array.isArray(enrichedPlayerStats) && enrichedPlayerStats.length > 0) {
+    const validRanks = enrichedPlayerStats
+      .map((p: any) => {
+        const r = p.rank ?? p.place ?? p.placement_rank ?? p.stats?.rank ?? p.stats?.place ?? p.sport_stats?.rank ?? p.sport_stats?.place;
+        const num = Number(r);
+        return !isNaN(num) && num > 0 ? num : null;
+      })
+      .filter((r): r is number => r !== null);
+    if (validRanks.length > 0) {
+      bestRankSession = Math.min(...validRanks);
+    }
+  }
+
+  let finalBadgeText = (payload as any).result_badge_text || (payload as any).resultBadgeText || '';
+  if (!finalBadgeText) {
+    if (isTimedSport) {
+      if (bestRankSession === 1) finalBadgeText = '1ST PLACE';
+      else if (bestRankSession === 2) finalBadgeText = '2ND PLACE';
+      else if (bestRankSession === 3) finalBadgeText = '3RD PLACE';
+      else if (bestRankSession !== null && bestRankSession > 3) finalBadgeText = `${bestRankSession}TH PLACE`;
+      else finalBadgeText = 'COMPLETED';
+    } else {
+      finalBadgeText = (homeScore !== null && awayScore !== null ? (homeScore >= awayScore ? 'RESULT WIN' : 'RESULT LOSS') : 'RESULT WIN');
+    }
+  }
+
+  let finalGameResult: any = payload.game_result;
+  if (!finalGameResult) {
+    if (isTimedSport) {
+      if (bestRankSession === 1) finalGameResult = '1st Place';
+      else if (bestRankSession === 2) finalGameResult = '2nd Place';
+      else if (bestRankSession === 3) finalGameResult = '3rd Place';
+      else if (bestRankSession !== null && bestRankSession > 3) finalGameResult = `${bestRankSession}th Place`;
+      else finalGameResult = 'COMPLETED';
+    } else {
+      finalGameResult = (homeScore !== null && awayScore !== null ? (homeScore >= awayScore ? 'WIN' : 'LOSS') : 'WIN');
     }
   }
 
@@ -613,17 +1014,25 @@ export async function submitMatchSession(
     home_team_id: homeTeamId,
     away_team_id: oppTeamId,
     home_team_name: homeTeamName,
-    away_team_name: oppTeamName,
-    opponent_team_name: oppTeamName,
-    teams: [homeTeamName, oppTeamName],
-    home_score: homeScore,
-    away_score: awayScore,
-    logged_by_coach_id: coachId,
+    away_team_name: isTimedSport ? '' : oppTeamName,
+    opponent_team_name: isTimedSport ? '' : oppTeamName,
+    teams: isTimedSport ? [homeTeamName] : [homeTeamName, oppTeamName],
+    home_score: isTimedSport ? null : homeScore,
+    away_score: isTimedSport ? null : awayScore,
+    coach_id: canonicalCoachId,
+    logged_by_coach_id: cleanCoachRawId,
+    coaching_staff: [cleanCoachRawId, canonicalCoachId].filter(Boolean),
+    assigned_coaches: [cleanCoachRawId, canonicalCoachId].filter(Boolean),
     sport_type: payload.sport_type,
-    match_type: payload.match_type.trim(),
-    match_date: payload.match_date,
-    location: payload.location.trim(),
-    game_result: homeScore >= awayScore ? 'WIN' : 'LOSS',
+    match_type: String(payload.match_type || 'Championship').trim(),
+    match_date: payload.match_date || now,
+    location: String(payload.location || 'Stadium').trim(),
+    rank: bestRankSession !== null ? bestRankSession : ((payload as any).rank ?? null),
+    place: bestRankSession !== null ? bestRankSession : ((payload as any).place ?? null),
+    placement_rank: bestRankSession !== null ? bestRankSession : ((payload as any).placement_rank ?? null),
+    result_badge_text: finalBadgeText,
+    resultBadgeText: finalBadgeText,
+    game_result: finalGameResult,
     home_roster_athletes: homeRosterIds,
     away_roster_athletes: awayRosterIds,
     roster_athletes: (payload.roster_athletes && payload.roster_athletes.length > 0) ? payload.roster_athletes : [...homeRosterIds, ...awayRosterIds],
@@ -637,16 +1046,26 @@ export async function submitMatchSession(
     playerStats: (payload.playerStats && Array.isArray(payload.playerStats) && payload.playerStats.length > 0)
       ? payload.playerStats
       : enrichedPlayerStats,
+    score_or_time_summary: isTimedSport
+      ? `${(enrichedPlayerStats.length > 0 ? enrichedPlayerStats.length : homeRosterIds.length)} Athletes Logged`
+      : (homeScore !== null && awayScore !== null ? `${homeScore} - ${awayScore}` : 'Official'),
+    leaderboard_entries: Array.isArray((payload as any).leaderboard_entries) && (payload as any).leaderboard_entries.length > 0
+      ? (payload as any).leaderboard_entries
+      : enrichedPlayerStats.map((p: any, idx: number) => ({
+          rank: p.rank ?? p.placement_rank ?? p.place ?? (idx + 1),
+          athlete_id: p.athlete_id,
+          name: p.player_name || p.name || 'Athlete',
+          detail: p.event || p.event_name || p.team_name || homeTeamName,
+          time_or_score: p.time || p.finish_time || p.mark || (p.pts !== undefined ? `${p.pts} pts` : '-'),
+          time: p.time || p.finish_time || '',
+          finish_time: p.finish_time || p.time || '',
+          mark: p.mark || '',
+          distance_meters: p.distance_meters || 0,
+        })),
     scoresheet_url: payload.scoresheet_url || payload.scoresheetUrl || '',
-    scoresheetUrl: payload.scoresheetUrl || payload.scoresheet_url || '',
-    notes: payload.notes ? payload.notes.trim() : `OCR Logged: ${homeTeamName} vs ${oppTeamName} (${homeScore} - ${awayScore})`,
-    matchName: (((payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || `${homeTeamName} vs ${oppTeamName}`,
-    match_name: (((payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || `${homeTeamName} vs ${oppTeamName}`,
-    gameName: (((payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || `${homeTeamName} vs ${oppTeamName}`,
-    game_name: (((payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || `${homeTeamName} vs ${oppTeamName}`,
-    gameReferenceId: (((payload as any).gameReferenceId || (payload as any).matchName || '') as string).trim() || undefined,
+    game_name: (((payload as any).customGameTitle || (payload as any).custom_game_title || (payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || defaultMatchTitle,
+    match_name: (((payload as any).customGameTitle || (payload as any).custom_game_title || (payload as any).matchName || (payload as any).gameReferenceId || payload.match_name || payload.game_name || (payload as any).gameName || '') as string).trim() || defaultMatchTitle,
     tournament_id: payload.tournament_id || null,
-    assigned_coaches: payload.assigned_coaches || (coachId ? [coachId] : []),
     official_id: payload.official_id || null,
     reference_id: payload.reference_id || matchId,
     ocr_extracted_data_url: payload.ocr_extracted_data_url || null,
@@ -659,14 +1078,31 @@ export async function submitMatchSession(
     updated_at: now,
   };
 
-  // Execute atomic batch write: Match Log + Performance Metrics + Idempotency Record
+  // Execute atomic batch write: Match Log + Performance Metrics + Athlete Profiles + Idempotency Record
   const batch = db.batch();
   const matchRef = db.collection('Match_Logs').doc(matchId);
   batch.set(matchRef, matchLog);
 
+  for (const upd of queuedAthleteProfileUpdates) {
+    batch.set(upd.ref, upd.data, { merge: true });
+  }
+
   for (const metric of performanceMetrics) {
     const metricRef = db.collection('Performance_Metrics').doc(metric.metric_id);
     batch.set(metricRef, metric);
+    if (metric.athlete_id) {
+      const rawAid = String(metric.athlete_id).replace(/^ath_/, '');
+      const canAid = `ath_${rawAid}`;
+      batch.set(db.collection('Athlete_Profiles').doc(canAid).collection('match_history').doc(matchId), metric, { merge: true });
+      batch.set(db.collection('Athlete_Profiles').doc(rawAid).collection('match_history').doc(matchId), metric, { merge: true });
+    }
+  }
+
+  if (homeTeamId) {
+    batch.set(db.collection('Teams').doc(homeTeamId), {
+      total_matches: FieldValue.increment(1),
+      updated_at: now,
+    }, { merge: true });
   }
 
   const responsePayload = {
@@ -685,16 +1121,15 @@ export async function submitMatchSession(
   });
 
   // Increment coach's matches_logged and total_matches_logged
-  if (coachId && coachId !== 'coach_default') {
-    const rawCoachId = coachId.replace(/^coach_/, '');
-    const canonicalCoachId = `coach_${rawCoachId}`;
+  if (cleanCoachRawId && cleanCoachRawId !== 'coach_default') {
     const incData = {
+      metric_logs: FieldValue.increment(1),
       matches_logged: FieldValue.increment(1),
       total_matches_logged: FieldValue.increment(1),
       updated_at: now,
     };
     batch.set(db.collection('Coach_Profiles').doc(canonicalCoachId), incData, { merge: true });
-    batch.set(db.collection('Coach_Profiles').doc(rawCoachId), incData, { merge: true });
+    batch.set(db.collection('Coach_Profiles').doc(cleanCoachRawId), incData, { merge: true });
   }
 
   await batch.commit();
@@ -789,10 +1224,10 @@ export function extractJsonFromAiText(content: string): any {
 
 const OCR_MODEL_WATERFALL = [
   'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite',
   'gemini-3.5-flash',
   'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.6-flash',
   'gemini-flash-latest',
 ];
 
@@ -919,10 +1354,12 @@ export function normalizeExtractedPlayer(item: any, idx: number, matchId?: strin
 
   // Timed / Individual Stats (Swimming / Track & Field)
   const eventName = String(item.event ?? item.event_name ?? item.discipline ?? item.race ?? item.stroke ?? '').trim();
-  const finishTime = String(item.finish_time ?? item.time ?? item.final_time ?? item.mark ?? item.result ?? item.best_time ?? '').trim();
+  const timeOrDistance = String(item.time_or_distance ?? item.time ?? item.distance ?? item.mark ?? item.finish_time ?? item.final_time ?? '').trim();
+  const qts = String(item.qts ?? item.qualifying_time ?? item.seed_time ?? item.seed ?? '').trim();
+  const finishTime = String(item.finish_time ?? item.time ?? item.final_time ?? item.mark ?? item.result ?? item.best_time ?? timeOrDistance).trim();
   const splitTime = String(item.split_time ?? item.split ?? item.split_1 ?? item.split_times ?? '').trim();
   const split2 = String(item.split_2 ?? item.split_second ?? '').trim();
-  const seedTime = String(item.seed_time ?? item.seed ?? item.entry_time ?? '').trim();
+  const seedTime = String(item.seed_time ?? item.seed ?? item.entry_time ?? qts).trim();
   const pace = String(item.pace ?? item.avg_pace ?? '').trim();
   const distanceM = parseStatNum(item.distance_m ?? item.distance ?? item.top_distance ?? item.dist, 0, 100000);
   const strokeCount = parseStatNum(item.stroke_count ?? item.strokes, 0, 500);
@@ -975,12 +1412,14 @@ export function normalizeExtractedPlayer(item: any, idx: number, matchId?: strin
   const resolvedFgMade = fgMade > 0 ? fgMade : (kills > 0 ? kills : (goals > 0 ? goals : (hits > 0 ? hits : (smashWinners + netKills))));
   const resolvedFgAttempted = fgAttempted > 0 ? fgAttempted : (attackAttempts > 0 ? attackAttempts : (shots > 0 ? shots : (atBats > 0 ? atBats : resolvedFgMade)));
 
-  const teamName = item.team_name || item.team || defaultTeam || '';
+  const teamName = item.team_name || item.team || item.school || defaultTeam || '';
 
   return {
+    index: item.index ?? (idx + 1),
     athlete_id: item.athlete_id || `ath_ocr_${matchId || 'scan'}_${idx + 1}`,
     player_name: rawName,
     team_name: teamName,
+    school: teamName,
     jersey_number: jerseyNum,
     position: item.position || item.pos || 'G',
     points,
@@ -1041,15 +1480,18 @@ export function normalizeExtractedPlayer(item: any, idx: number, matchId?: strin
     unforced_errors: unforcedErrors,
     service_faults: serviceFaults,
     games_won: gamesWon,
-    // Timed / Individual specific
+    // Timed / Individual specific (Track & Field / Swimming)
     event: eventName,
     event_name: eventName,
-    finish_time: finishTime,
-    time: finishTime,
+    time_or_distance: timeOrDistance || finishTime,
+    qts: qts || seedTime,
+    finish_time: finishTime || timeOrDistance,
+    time: finishTime || timeOrDistance,
+    distance: distanceM > 0 ? String(distanceM) : (timeOrDistance || ''),
     split_time: splitTime,
     split: splitTime,
     split_2: split2,
-    seed_time: seedTime,
+    seed_time: seedTime || qts,
     pace,
     distance_m: distanceM,
     stroke_count: strokeCount,
@@ -1082,10 +1524,10 @@ Do NOT omit any player rows or stat columns. If stats are written as tally marks
 
 SPORT IDENTIFICATION & VERIFICATION (MANDATORY):
 Examine the scoresheet column headers, terminology, and structure to definitively determine sport_type:
+- "TRACK AND FIELD": When document contains 100m/200m/400m/800m/1500m Dash (or 100MD, 200MD, 400MD, 800MD, 1500MD), Sprint, Long Jump, Shot Put, Discus, Javelin, Relay (4x100m, 4x400m), Hurdles, Track, Field, Distance, QTS (Qualifying Time/Standard), School/Team, Rank/Place.
+- "SWIMMING": ONLY when document explicitly pertains to water pool swimming and contains swim strokes (Freestyle / Free, Butterfly / Fly, Breaststroke / Breast, Backstroke / Back, IM / Medley, 50m Free, Pool). If the document contains Dash, Sprints, Run, Long Jump, Shot Put, Discus, Javelin, Relay, Track, or Field, it is NEVER Swimming; it is ALWAYS TRACK AND FIELD!
 - "VOLLEYBALL": When document contains Kills (K), Attacks (TA/E), Digs (D), Sets (SP), Blocks (BS/BA), Aces (SA/SE), Rotation numbers, or Libero (L).
 - "SOCCER": When document contains Goals (G), Shots (SH), SOG, Saves (SV), Fouls (FC), Offsides, Cards (YC/RC).
-- "SWIMMING": When document contains Stroke (Free, Fly, Breast, Back, IM), Heat, Lane, Splits, Finish Time, Seed Time.
-- "TRACK AND FIELD": When document contains Distance, 100m/200m/400m/Hurdles, Heat, Lane, Mark, Time.
 - "BADMINTON" / "PICKLEBALL" / "TENNIS": When document contains Smashes, Net Kills, Faults, Aces, Rallies.
 - "BASEBALL": When document contains AB, R, H, RBI, HR, BB, SO/K, IP, ER.
 - "BASKETBALL": When document contains FGM/FGA, 3PM/3PA, FTM/FTA, PTS, REB, AST, STL, BLK, TO, PF.
@@ -1102,11 +1544,14 @@ SPORT-SPECIFIC PARSING GUIDELINES:
 3. SOCCER / FOOTBALL:
    - Extract: jersey_number, player_name, team_name, goals (G), assists (A), shots (SH), shots_on_target (SOG), fouls_committed (FC), yellow_cards (YC), red_cards (RC), saves (SV), tackles (TKL), offsides (OFF), minutes (MIN).
    - Derivation: points = goals.
-4. SWIMMING & TRACK / FIELD:
-   - Extract: rank (Place), player_name, team_name (School/Club), event (e.g. 50m Free, 100m Dash, 4x100m Relay, Long Jump), heat, lane, finish_time (e.g. 00:24.35, 1:02.14, 10.42s), split_time, seed_time, distance_m, stroke_count, points (team points scored).
-5. BADMINTON, PICKLEBALL, TENNIS:
+4. TRACK & FIELD:
+   - Extract: rank (Place/Rank), player_name (Athlete Name), team_name (School / Team Name, e.g. "Morada-Ramos ES", "Grandview ES", "Minds That Matter"), event (e.g. 100m Dash, 100MD, 1500MD, Long Jump, Shot Put, Discus, Javelin, 4x100m Relay), time_or_distance (Time or Distance recorded, e.g. "10.12s", "3.28m", "6:31.71"), qts (Qualifying Time / Standard, e.g. "12.33", "5.0", "4:59.00", "25.79m"), points.
+   - Note: In official Track & Field scoresheets, the standard columns are: RANK (Place), NAME OF PLAYER, SCHOOL (Team), TIME / DISTANCE, QTS. Extract all of them faithfully!
+5. SWIMMING:
+   - Extract: rank (Place), player_name, team_name (School/Club), event (e.g. 50m Free, 100m Fly), heat, lane, finish_time (e.g. 00:24.35, 1:02.14), split_time, seed_time, points.
+6. BADMINTON, PICKLEBALL, TENNIS:
    - Extract: player_name, team_name, points (total rally points), smash_winners, net_kills, unforced_errors, service_faults, service_aces, games_won.
-6. BASEBALL / SOFTBALL:
+7. BASEBALL / SOFTBALL:
    - Extract: jersey_number, player_name, at_bats (AB), runs (R), hits (H), rbi (RBI), home_runs (HR), walks (BB), strikeouts (SO/K), innings_pitched (IP), earned_runs (ER).
 
 Return the extraction in this exact JSON structure:
@@ -1181,6 +1626,16 @@ Return the extraction in this exact JSON structure:
       "distance_m": 100,
       "rank": 1
     }
+  ],
+  "injuries": [
+    {
+      "player_name": "Player Full Name",
+      "team": "Team Name",
+      "quarter_or_set": "Q2 / Set 3",
+      "injury_type": "Ankle Sprain / Hamstring Strain / Knee / Cramps / Concussion",
+      "status": "Out / Sidelined / Day-to-Day",
+      "notes": "Left match in 2nd quarter"
+    }
   ]
 }
 
@@ -1192,7 +1647,8 @@ CRITICAL RULES:
 5. PRESERVE REAL NAMES & NUMBERS: Extract exact jersey numbers and names as written.
 6. NUMERICAL ACCURACY & MULTI-DIGIT PRESERVATION: NEVER drop or truncate digits (e.g., '14' must never be truncated to '4', '28' must not become '8', '102' must not become '10'). For split formats like '5/12' or '3-8', extract made and attempted counts separately.
 7. SECONDARY STATISTICS PERSISTENCE: Guarantee all secondary box-score columns are explicitly mapped and populated rather than defaulting to 0 or null.
-8. RETURN ONLY VALID JSON OBJECT. No markdown backticks, no explanatory text.`;
+8. INJURIES & SIDELINED ATHLETES: If the document notes, remarks, foul column, or player table indicates any injured, sidelined, medical withdrawal, or DNP-injury players, extract them into the "injuries" array. If none are written, return an empty array [].
+9. RETURN ONLY VALID JSON OBJECT. No markdown backticks, no explanatory text.`;
 
 function isTesseractAvailable(): boolean {
   try {
@@ -1243,7 +1699,7 @@ function parseScoresheetWithTesseract(file?: Express.Multer.File): string {
     else if (upperAll.includes('BADMINTON')) sportType = 'BADMINTON';
     else if (upperAll.includes('VOLLEY')) sportType = 'VOLLEYBALL';
     else if (upperAll.includes('SWIM')) sportType = 'SWIMMING';
-    else if (upperAll.includes('TRACK') || upperAll.includes('FIELD')) sportType = 'TRACK AND FIELD';
+    else if (/\b(?:TRACK\s*AND\s*FIELD|ATHLETICS?|100MD|200MD|400MD|800MD|1500MD|DASH|SPRINT|LONG\s*JUMP|SHOT\s*PUT|DISCUS|JAVELIN|HURDLES?|POLE\s*VAULT|RELAY)\b/i.test(upperAll)) sportType = 'TRACK AND FIELD';
     else if (upperAll.includes('PICKLE')) sportType = 'PICKLEBALL';
 
     let homeTeam = 'Home Team';
@@ -1393,38 +1849,35 @@ function parseScoresheetWithTesseract(file?: Express.Multer.File): string {
     return JSON.stringify(fallbackJson);
 }
 
-const FALLBACK_BACKEND_KEY = Buffer.from('QVEuQWI4Uk42S0c2TERYSVVJMERoc2xRNHlTTm9VdzRqZDlkSzVmaXBDeTlFaFZENmQ0b3c=', 'base64').toString('utf-8');
-
 export function sanitizeGeminiKey(raw?: string): string {
-  if (!raw) return FALLBACK_BACKEND_KEY;
-  let k = String(raw).trim().replace(/^["']|["']$/g, '');
-  if (k.includes('LDXYIUI0')) {
-    k = k.replace('LDXYIUI0', 'LDXIUI0');
-  }
-  return k || FALLBACK_BACKEND_KEY;
-}
-
-async function callGeminiWithWaterfall(requestBody: any, rawKey?: string, file?: Express.Multer.File): Promise<string> {
-  let geminiKey = sanitizeGeminiKey(
-    rawKey ||
+  const envKey = (
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
     process.env.GEMINI_KEY ||
-    FALLBACK_BACKEND_KEY
-  );
+    ''
+  ).trim();
+  if (!raw) return envKey;
+  let k = String(raw).trim().replace(/^["']|["']$/g, '');
+  return k || envKey;
+}
+
+async function callGeminiWithWaterfall(requestBody: any, rawKey?: string, file?: Express.Multer.File): Promise<string> {
+  let geminiKey = sanitizeGeminiKey(rawKey);
 
   let lastErrorMsg = '';
-  let triedFallback = false;
 
   for (let i = 0; i < OCR_MODEL_WATERFALL.length; i++) {
     const model = OCR_MODEL_WATERFALL[i];
     try {
       const payloadToSend = JSON.parse(JSON.stringify(requestBody));
+      if (!payloadToSend.generationConfig) {
+        payloadToSend.generationConfig = {};
+      }
       if (model.includes('flash-lite')) {
-        if (payloadToSend.generationConfig?.thinkingConfig) {
-          delete payloadToSend.generationConfig.thinkingConfig;
-        }
+        delete payloadToSend.generationConfig.thinkingConfig;
+      } else {
+        payloadToSend.generationConfig.thinkingConfig = { thinkingBudget: 0 };
       }
 
       const response = await fetch(
@@ -1433,17 +1886,9 @@ async function callGeminiWithWaterfall(requestBody: any, rawKey?: string, file?:
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payloadToSend),
-          signal: (AbortSignal as any).timeout ? (AbortSignal as any).timeout(28000) : undefined,
+          signal: (AbortSignal as any).timeout ? (AbortSignal as any).timeout(20000) : undefined,
         }
       );
-
-      if (response.status === 401 && !triedFallback && geminiKey !== FALLBACK_BACKEND_KEY) {
-        console.warn(`⚠️ [OCR WATERFALL] Gemini key returned 401 Unauthorized. Auto-switching to verified fallback key...`);
-        geminiKey = FALLBACK_BACKEND_KEY;
-        triedFallback = true;
-        i--;
-        continue;
-      }
 
       if (response.ok) {
         const jsonRes: any = await response.json();
@@ -1504,14 +1949,87 @@ export async function uploadScoresheetFileToStorage(matchId: string, file: Expre
     const sharp = require('sharp');
     if (mime.startsWith('image/')) {
       bufferToEncode = await sharp(file.buffer)
-        .resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 75 })
+        .resize({ width: 1000, height: 1000, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 65 })
         .toBuffer();
       encodeMime = 'image/jpeg';
     }
   } catch {}
 
   return `data:${encodeMime};base64,${bufferToEncode.toString('base64')}`;
+}
+
+/**
+ * Accurately resolves sport type from OCR data using strong player attribute signatures
+ * and explicit event keywords, avoiding false-positive keyword overrides.
+ */
+export function resolveDetectedSport(rawSport: string = '', rawPlayers: any[] = [], eventName: string = ''): string {
+  const normRaw = String(rawSport || '').trim().toUpperCase();
+
+  // 1. Unequivocal player stat signatures from boxscores
+  const hasBasketballStats = rawPlayers.some((p: any) =>
+    Number(p.rebounds || 0) > 0 ||
+    Number(p.assists || 0) > 0 ||
+    Number(p.steals || 0) > 0 ||
+    Number(p.blocks || 0) > 0 ||
+    Number(p.turnovers || 0) > 0 ||
+    Number(p.fg_made || 0) > 0 ||
+    Number(p.three_made || 0) > 0 ||
+    Number(p.ft_made || 0) > 0 ||
+    Number(p.personal_fouls || 0) > 0
+  );
+  if (hasBasketballStats) return 'BASKETBALL';
+
+  const hasVolleyballStats = rawPlayers.some((p: any) =>
+    Number(p.kills || 0) > 0 ||
+    Number(p.digs || 0) > 0 ||
+    Number(p.service_aces || 0) > 0 ||
+    Number(p.attack_attempts || 0) > 0 ||
+    Number(p.sets_played || 0) > 0
+  );
+  if (hasVolleyballStats) return 'VOLLEYBALL';
+
+  const hasSoccerStats = rawPlayers.some((p: any) =>
+    Number(p.goals || 0) > 0 ||
+    Number(p.saves || 0) > 0 ||
+    Number(p.tackles || 0) > 0 ||
+    Number(p.yellow_cards || 0) > 0
+  );
+  if (hasSoccerStats) return 'SOCCER';
+
+  const hasBaseballStats = rawPlayers.some((p: any) =>
+    Number(p.at_bats || 0) > 0 ||
+    Number(p.runs || 0) > 0 ||
+    Number(p.hits || 0) > 0 ||
+    Number(p.innings_pitched || 0) > 0
+  );
+  if (hasBaseballStats) return 'BASEBALL';
+
+  // 2. Disambiguate individual timed events (Swim vs Track) based on event labels (strictly ignoring team names)
+  const playerEvents = rawPlayers.map((p: any) => `${p.event || ''} ${p.event_name || ''}`).join(' ').toUpperCase();
+  const allEvents = `${eventName || ''} ${playerEvents}`.toUpperCase();
+
+  const hasSwimKeywords = /FREESTYLE|BUTTERFLY|BREASTSTROKE|BACKSTROKE|\bIM\b|MEDLEY|50M\s*FREE|100M\s*FREE|POOL|\bHEAT\b|\bLANE\b/i.test(allEvents) ||
+    rawPlayers.some((p: any) => p.stroke_count || p.split_time);
+
+  const hasTrackKeywords = /\b(?:100MD|200MD|400MD|800MD|1500MD|DASH|SPRINT|LONG\s*JUMP|LONGJUMP|SHOT\s*PUT|SHOTPUT|DISCUS|JAVELIN|HURDLES?|POLE\s*VAULT|TRIPLE\s*JUMP|HIGH\s*JUMP|RELAY|4X100|4X400)\b/i.test(allEvents) ||
+    rawPlayers.some((p: any) => p.distance_m || p.qts);
+
+  if (hasSwimKeywords && !hasTrackKeywords) return 'SWIMMING';
+  if (hasTrackKeywords && !hasSwimKeywords) return 'TRACK AND FIELD';
+
+  // 3. Honor AI detected sport if provided
+  if (normRaw.includes('VOLLEY')) return 'VOLLEYBALL';
+  if (normRaw.includes('BASKET')) return 'BASKETBALL';
+  if (normRaw.includes('SWIM')) return 'SWIMMING';
+  if (normRaw.includes('TRACK') || normRaw.includes('ATHLETIC')) return 'TRACK AND FIELD';
+  if (normRaw.includes('SOCCER') || normRaw.includes('FOOTBALL')) return 'SOCCER';
+  if (normRaw.includes('BADMINTON')) return 'BADMINTON';
+  if (normRaw.includes('PICKLE')) return 'PICKLEBALL';
+  if (normRaw.includes('BASE') || normRaw.includes('SOFT')) return 'BASEBALL';
+  if (normRaw.includes('TENNIS')) return 'TENNIS';
+
+  return normRaw || 'BASKETBALL';
 }
 
 /**
@@ -1540,14 +2058,7 @@ export async function processScoresheetOCR(matchId: string, file?: Express.Multe
     require('dotenv').config();
   } catch {}
 
-  const geminiKey = sanitizeGeminiKey(
-    customKey ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.GEMINI_KEY ||
-    FALLBACK_BACKEND_KEY
-  );
+  const geminiKey = sanitizeGeminiKey(customKey);
 
   try {
     if (!geminiKey) {
@@ -1749,9 +2260,17 @@ export async function processScoresheetOCR(matchId: string, file?: Express.Multe
     });
 
     // Save scoresheet_url, scoresheet_data, and parsed_tables directly onto Match_Logs (without polluting Performance_Metrics)
+    const detectedSportMatch = resolveDetectedSport(
+      aiParsed.match_info?.sport_type || matchData.sport_type,
+      rawPlayerSummary,
+      aiParsed.match_info?.event_name || matchData.event_name
+    );
+
     const updatePayload: any = {
       scoresheet_url: scoresheetUrl,
       scoresheetUrl: scoresheetUrl,
+      sport_type: detectedSportMatch,
+      sportType: detectedSportMatch,
       player_stats: formattedPlayerStats,
       playerStats: formattedPlayerStats,
       roster_athletes: [...ocrHomeRosterIds, ...ocrAwayRosterIds],
@@ -1769,7 +2288,12 @@ export async function processScoresheetOCR(matchId: string, file?: Express.Multe
       updated_at: now,
     };
 
-    if (teamScores.length >= 2) {
+    if (!aiParsed.match_info) aiParsed.match_info = {};
+    aiParsed.match_info.sport_type = detectedSportMatch;
+
+    const currentSportUpper = String(detectedSportMatch).toUpperCase();
+    const isTimedSportLocal = currentSportUpper.includes('SWIM') || currentSportUpper.includes('TRACK') || currentSportUpper.includes('RUN') || currentSportUpper.includes('ATHLETIC');
+    if (teamScores.length >= 2 && !isTimedSportLocal) {
       updatePayload.home_score = Number(teamScores[0].score);
       updatePayload.away_score = Number(teamScores[1].score);
       updatePayload.game_result = Number(teamScores[0].score) >= Number(teamScores[1].score) ? 'WIN' : 'LOSS';
@@ -1785,6 +2309,8 @@ export async function processScoresheetOCR(matchId: string, file?: Express.Multe
     if (detectedHome || detectedAway) {
       updatePayload.teams = [homeTeamName, awayTeamName];
       const existingMatchName = String(
+        matchData.customGameTitle ||
+        matchData.custom_game_title ||
         matchData.matchName ||
         matchData.match_name ||
         matchData.game_name ||
@@ -1799,6 +2325,8 @@ export async function processScoresheetOCR(matchId: string, file?: Express.Multe
         updatePayload.gameName = `${homeTeamName} vs ${awayTeamName}`;
       } else {
         // Strictly preserve user-defined custom match name
+        updatePayload.customGameTitle = existingMatchName;
+        updatePayload.custom_game_title = existingMatchName;
         updatePayload.match_name = existingMatchName;
         updatePayload.game_name = existingMatchName;
         updatePayload.matchName = existingMatchName;
@@ -1851,14 +2379,7 @@ export async function scanScoresheetStandalone(file?: Express.Multer.File, custo
     require('dotenv').config();
   } catch {}
 
-  const geminiKey = sanitizeGeminiKey(
-    customKey ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.GEMINI_KEY ||
-    FALLBACK_BACKEND_KEY
-  );
+  const geminiKey = sanitizeGeminiKey(customKey);
 
   if (!geminiKey) {
     throw new Error('GEMINI_API_KEY is not configured in environment');
@@ -1964,11 +2485,20 @@ export async function scanScoresheetStandalone(file?: Express.Multer.File, custo
       }
     }
 
-    const detectedSport = parsedData.match_info?.sport_type || parsedData.sport_type || 'Basketball';
+    const detectedSport = resolveDetectedSport(
+      parsedData.match_info?.sport_type || parsedData.sport_type,
+      rawPlayerSummary,
+      parsedData.match_info?.event_name
+    );
+    if (!parsedData.match_info) parsedData.match_info = {};
+    parsedData.match_info.sport_type = detectedSport;
+    parsedData.sport_type = detectedSport;
+
     const isBasketball = String(detectedSport).toLowerCase().includes('basket');
-    const isIndividual = String(detectedSport).toLowerCase().includes('swim') || String(detectedSport).toLowerCase().includes('track') || String(detectedSport).toLowerCase().includes('field');
+    const isIndividual = String(detectedSport).toLowerCase().includes('swim') || String(detectedSport).toLowerCase().includes('track') || String(detectedSport).toLowerCase().includes('run');
 
     const resolvedMatchInfo = parsedData.match_info || {};
+    resolvedMatchInfo.sport_type = detectedSport;
     if (!resolvedMatchInfo.final_score || resolvedMatchInfo.final_score === '0 - 0') {
       if (teamScores.length >= 2 && (teamScores[0].score > 0 || teamScores[1].score > 0)) {
         resolvedMatchInfo.final_score = `${teamScores[0].score} - ${teamScores[1].score}`;
@@ -1998,6 +2528,23 @@ export async function scanScoresheetStandalone(file?: Express.Multer.File, custo
       };
     });
 
+    const raceResultsList = isIndividual
+      ? enrichedPlayers.map((p: any, idx: number) => ({
+          placement_rank: String(p.rank || p.place || p.placement_rank || idx + 1),
+          athlete_name: String(p.player_name || p.athlete_name || p.name || `Athlete ${idx + 1}`).toUpperCase(),
+          team_name: p.team_name || p.team || p.school || resolvedMatchInfo.home_team_name || 'Individual',
+          time_or_distance: p.time_or_distance || p.time || p.distance || p.finish_time || '00:00.00',
+          qts: p.qts || p.seed_time || p.seed || '—',
+          distance: p.event || p.event_name || p.distance || '100m',
+          finish_time: p.finish_time || p.time || p.formatted_time || '00:00.00',
+          seed_time: p.seed_time || p.seed || p.qts || 'NT',
+          points: Number(p.points ?? p.pts ?? 0),
+          split_times: Array.isArray(p.splits || p.split_times) ? (p.splits || p.split_times) : [String(p.split_time || '—')],
+          efficiency: p.calculated_efficiency || p.efficiency || 100,
+          is_disqualified: Boolean(p.is_disqualified),
+        }))
+      : (Array.isArray(parsedData.race_results) ? parsedData.race_results : []);
+
     return {
       filename,
       file_size_bytes: file.size,
@@ -2009,9 +2556,13 @@ export async function scanScoresheetStandalone(file?: Express.Multer.File, custo
       player_summary: enrichedPlayers,
       player_stats: enrichedPlayers,
       playerStats: enrichedPlayers,
+      race_results: raceResultsList,
+      injuries: Array.isArray(parsedData.injuries) ? parsedData.injuries : [],
       parsed_tables: {
         team_scores: teamScores,
         player_summary: enrichedPlayers,
+        race_results: raceResultsList,
+        injuries: Array.isArray(parsedData.injuries) ? parsedData.injuries : [],
       },
     };
   } catch (aiErr: any) {
@@ -2119,14 +2670,7 @@ export async function scanMultipleScoresheetsStandalone(
     require('dotenv').config();
   } catch {}
 
-  const geminiKey = sanitizeGeminiKey(
-    customKey ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.GEMINI_KEY ||
-    FALLBACK_BACKEND_KEY
-  );
+  const geminiKey = sanitizeGeminiKey(customKey);
 
   if (!geminiKey) {
     throw new Error('GEMINI_API_KEY is not configured in environment');
@@ -2181,7 +2725,20 @@ export async function scanMultipleScoresheetsStandalone(
 
   const isContinuation = parsedMatches.length > 1 && parsedMatches.slice(1).every((m) => {
     const fileName = String(m.file_name || '').toLowerCase();
-    const isExplicitPart = fileName.includes('part2') || fileName.includes('half2') || fileName.includes('2nd_half') || fileName.includes('continuation') || fileName.includes('page2') || fileName.includes('set2') || fileName.includes('set3');
+    const isExplicitPart =
+      fileName.includes('part') ||
+      fileName.includes('half') ||
+      fileName.includes('2nd_half') ||
+      fileName.includes('continuation') ||
+      fileName.includes('page') ||
+      fileName.includes('sheet') ||
+      fileName.includes('starter') ||
+      fileName.includes('bench') ||
+      fileName.includes('sub') ||
+      fileName.includes('set') ||
+      fileName.includes('p1') ||
+      fileName.includes('p2') ||
+      fileName.includes('doc');
     if (isExplicitPart) return true;
 
     const mSport = getSport(m);
@@ -2189,38 +2746,53 @@ export async function scanMultipleScoresheetsStandalone(
 
     const mHome = getHome(m);
     const mAway = getAway(m);
-    if (firstHome && mHome) {
-      const matchHome = firstHome === mHome || firstHome.includes(mHome) || mHome.includes(firstHome);
-      const matchAway = !firstAway || !mAway || firstAway === mAway || firstAway.includes(mAway) || mAway.includes(firstAway);
-      return matchHome || matchAway;
-    }
-    return false;
+    // If either mHome or firstHome is empty, assume continuation since continuation sheets (e.g. Bench) often omit the title banner
+    if (!mHome || !firstHome) return true;
+
+    const matchHome = firstHome === mHome || firstHome.includes(mHome) || mHome.includes(firstHome);
+    const matchAway = !firstAway || !mAway || firstAway === mAway || firstAway.includes(mAway) || mAway.includes(firstAway);
+    return matchHome || matchAway;
   });
 
-  const allPlayers = isContinuation ? parsedMatches.flatMap((m) => m.player_summary || []) : (primaryMatch?.player_summary || []);
+  const allPlayers = isContinuation
+    ? parsedMatches.flatMap((m) => m.player_summary || m.player_stats || m.playerStats || m.parsed_tables?.player_summary || [])
+    : (primaryMatch?.player_summary || primaryMatch?.player_stats || primaryMatch?.playerStats || primaryMatch?.parsed_tables?.player_summary || []);
   const allTeamScores = isContinuation ? parsedMatches.flatMap((m) => m.team_scores || []) : (primaryMatch?.team_scores || []);
 
   const NON_ADDITIVE_KEYS = new Set([
     'jersey_number', 'number', 'athlete_id', 'rank', 'place', 'heat', 'lane',
     'player_name', 'team_name', 'position', 'pos', 'event', 'event_name',
-    'finish_time', 'time', 'split_time', 'split', 'seed_time', 'pace'
+    'finish_time', 'time', 'split_time', 'split', 'seed_time', 'pace', 'index'
   ]);
+
+  const defaultHomeTeam = primaryMatch?.match_info?.home_team_name || firstHome || 'Home Team';
 
   // Sum stats from sheet 1 and sheet 2 for players appearing across continuation scoresheets
   const mergedPlayerMap = new Map<string, any>();
   for (const p of allPlayers) {
-    const pName = String(p.player_name || '').trim().toLowerCase();
-    const pTeam = String(p.team_name || '').trim().toLowerCase();
+    const pName = String(p.player_name || p.name || '').trim();
+    const pTeam = (p.team_name || p.team || defaultHomeTeam).trim();
     const pJersey = p.jersey_number ?? p.number;
     const pEvent = String(p.event || p.event_name || p.event_id || p.discipline || '').trim().toLowerCase();
     const pHeat = p.heat !== undefined && p.heat !== null ? `_h${p.heat}` : '';
+
+    const normTeam = pTeam.toLowerCase();
+    const normName = pName.toLowerCase().replace(/[^a-z0-9]/g, '');
+
     // Disambiguate multi-event entries so same athlete across different events (e.g. 50m vs 100m) are never collapsed
-    const key = pEvent
-      ? `${pTeam}_${pName}_${pEvent}${pHeat}`
-      : (pJersey !== undefined ? `${pTeam}_#${pJersey}` : `${pTeam}_${pName}`);
+    let key: string;
+    if (pEvent) {
+      key = `${normTeam}_${normName}_${pEvent}${pHeat}`;
+    } else if (normName) {
+      key = `${normTeam}_${normName}`;
+    } else if (pJersey !== undefined && pJersey !== null && pJersey !== '') {
+      key = `${normTeam}_#${pJersey}`;
+    } else {
+      key = `${normTeam}_row_${mergedPlayerMap.size + 1}`;
+    }
 
     if (!mergedPlayerMap.has(key)) {
-      mergedPlayerMap.set(key, { ...p });
+      mergedPlayerMap.set(key, { ...p, team_name: pTeam, player_name: pName });
     } else {
       const existing = mergedPlayerMap.get(key);
       const exPts = Number(existing.points ?? existing.pts ?? 0);
@@ -2261,7 +2833,92 @@ export async function scanMultipleScoresheetsStandalone(
     }
   }
 
-  const mergedPlayers = Array.from(mergedPlayerMap.values());
+  const isBasketball = String(firstSport || primaryMatch?.match_info?.sport_type || 'basketball').toLowerCase().includes('basket');
+
+  const mergedPlayers = Array.from(mergedPlayerMap.values()).map((p, idx) => {
+    const teamName = p.team_name || p.team || defaultHomeTeam;
+    const jerseyNumber = p.jersey_number ?? p.number ?? (idx + 1);
+    const position = p.position || p.pos || 'G';
+    const points = Number(p.points ?? p.pts ?? 0);
+    const fouls = Number(p.fouls ?? p.pf ?? p.personal_fouls ?? 0);
+    const assists = Number(p.assists ?? p.ast ?? 0);
+    const rebounds = Number(p.rebounds ?? p.reb ?? (Number(p.offensive_rebounds || 0) + Number(p.defensive_rebounds || 0)));
+    const oReb = Number(p.offensive_rebounds ?? 0);
+    const dReb = Number(p.defensive_rebounds ?? (rebounds >= oReb ? rebounds - oReb : 0));
+    const steals = Number(p.steals ?? p.stl ?? 0);
+    const blocks = Number(p.blocks ?? p.blk ?? 0);
+    const turnovers = Number(p.turnovers ?? p.to ?? p.tov ?? 0);
+    const minutes = Number(p.minutes ?? p.min ?? 0);
+    const fgMade = Number(p.fg_made ?? p.fgm ?? 0);
+    const fgAttempted = Number(p.fg_attempted ?? p.fga ?? (fgMade > 0 ? fgMade : 0));
+    const threeMade = Number(p.three_made ?? 0);
+    const threeAttempted = Number(p.three_attempted ?? (threeMade > 0 ? threeMade : 0));
+    const ftMade = Number(p.ft_made ?? p.ftm ?? 0);
+    const ftAttempted = Number(p.ft_attempted ?? p.fta ?? (ftMade > 0 ? ftMade : 0));
+    const fgPct = fgAttempted > 0 ? Number(((fgMade / fgAttempted) * 100).toFixed(1)) : 0;
+    const tsPct = (fgAttempted + 0.44 * ftAttempted > 0)
+      ? Number(((points / (2 * (fgAttempted + 0.44 * ftAttempted))) * 100).toFixed(1))
+      : 0;
+
+    const baseItem = {
+      ...p,
+      index: idx + 1,
+      athlete_id: `ath_ocr_unified_${idx + 1}`,
+      player_name: p.player_name || p.name || `Player ${idx + 1}`,
+      team_name: teamName,
+      jersey_number: jerseyNumber,
+      position,
+      points,
+      pts: points,
+      fouls,
+      pf: fouls,
+      assists,
+      ast: assists,
+      rebounds,
+      reb: rebounds,
+      offensive_rebounds: oReb,
+      defensive_rebounds: dReb,
+      steals,
+      stl: steals,
+      blocks,
+      blk: blocks,
+      turnovers,
+      to: turnovers,
+      minutes,
+      min: minutes,
+      fg_made: fgMade,
+      fgm: fgMade,
+      fg_attempted: fgAttempted,
+      fga: fgAttempted,
+      fg_pct: fgPct,
+      three_made: threeMade,
+      three_attempted: threeAttempted,
+      ft_made: ftMade,
+      ftm: ftMade,
+      ft_attempted: ftAttempted,
+      fta: ftAttempted,
+      true_shooting_pct: tsPct,
+    };
+
+    if (isBasketball) {
+      const computed = calculateBasketballMetrics(baseItem);
+      return {
+        ...baseItem,
+        stats: { ...baseItem },
+        sport_stats: computed.enrichedStats || baseItem,
+        calculated_efficiency: computed.efficiency,
+        calculated_player_efficiency: computed.efficiency,
+      };
+    }
+
+    return {
+      ...baseItem,
+      stats: { ...baseItem },
+      sport_stats: { ...baseItem },
+      calculated_efficiency: points + rebounds + assists + steals + blocks - fouls - turnovers,
+      calculated_player_efficiency: points + rebounds + assists + steals + blocks - fouls - turnovers,
+    };
+  });
 
   // Aggregate final team scores by summing scores from each continuation sheet part
   const mergedTeamScoresMap = new Map<string, any>();
@@ -2299,6 +2956,16 @@ export async function scanMultipleScoresheetsStandalone(
     ? `${homeScoreItem.score || 0} - ${awayScoreItem.score || 0}`
     : primaryMatch?.match_info?.final_score || '';
 
+  const allInjuriesRaw = parsedMatches.flatMap((m) => m.injuries || m.parsed_tables?.injuries || []);
+  const mergedInjuriesMap = new Map<string, any>();
+  for (const inj of allInjuriesRaw) {
+    const key = String(inj.player_name || inj.name || '').trim().toLowerCase();
+    if (key && !mergedInjuriesMap.has(key)) {
+      mergedInjuriesMap.set(key, inj);
+    }
+  }
+  const mergedInjuries = Array.from(mergedInjuriesMap.values());
+
   return {
     batch_mode: true,
     is_continuation: isContinuation,
@@ -2315,11 +2982,17 @@ export async function scanMultipleScoresheetsStandalone(
     },
     team_scores: mergedTeamScores.length > 0 ? mergedTeamScores : primaryMatch?.team_scores || [],
     player_summary: mergedPlayers.length > 0 ? mergedPlayers : primaryMatch?.player_summary || [],
+    player_stats: mergedPlayers.length > 0 ? mergedPlayers : primaryMatch?.player_summary || [],
+    playerStats: mergedPlayers.length > 0 ? mergedPlayers : primaryMatch?.player_summary || [],
     race_results: mergedRaceResults.length > 0 ? mergedRaceResults : (primaryMatch?.race_results || primaryMatch?.parsed_tables?.race_results || []),
+    injuries: mergedInjuries.length > 0 ? mergedInjuries : (primaryMatch?.injuries || []),
     parsed_tables: {
       team_scores: mergedTeamScores,
-      player_summary: mergedPlayers,
+      player_summary: mergedPlayers.length > 0 ? mergedPlayers : primaryMatch?.player_summary || [],
+      player_stats: mergedPlayers.length > 0 ? mergedPlayers : primaryMatch?.player_summary || [],
+      playerStats: mergedPlayers.length > 0 ? mergedPlayers : primaryMatch?.player_summary || [],
       race_results: mergedRaceResults.length > 0 ? mergedRaceResults : (primaryMatch?.race_results || primaryMatch?.parsed_tables?.race_results || []),
+      injuries: mergedInjuries.length > 0 ? mergedInjuries : (primaryMatch?.injuries || []),
     },
   };
 }
@@ -2479,8 +3152,8 @@ export async function getMatchBoxscore(matchId: string): Promise<BoxscoreRespons
  * 1. Requests referencing a non-existent match ID return HTTP 404 Not Found.
  */
 export async function getMatchResultDetails(matchId: string): Promise<any> {
-  const matchDoc = await db.collection('Match_Logs').doc(matchId).get();
-  if (!matchDoc.exists) {
+  const matchDoc = await timedGet(db.collection('Match_Logs').doc(matchId).get(), 2000);
+  if (!matchDoc || !matchDoc.exists) {
     throw new ServiceError(`Match with ID '${matchId}' was not found.`, 404);
   }
 
@@ -2491,8 +3164,8 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
 
   if (!scoresheetUrl || !resolvedNotes) {
     try {
-      const auditSnap = await db.collection('Official_Audits').where('match_id', '==', matchId).limit(1).get();
-      if (!auditSnap.empty) {
+      const auditSnap = await timedGet(db.collection('Official_Audits').where('match_id', '==', matchId).limit(1).get(), 1000);
+      if (auditSnap && !auditSnap.empty) {
         const auditData = auditSnap.docs[0].data();
         if (!scoresheetUrl) {
           scoresheetUrl = auditData?.scoresheet_url || '';
@@ -2507,102 +3180,208 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
   // Fetch team summary
   let teamName = matchData.home_team_name || 'Home Team';
   if (matchData.team_id && teamName === 'Home Team') {
-    const teamDoc = await db.collection('Teams').doc(matchData.team_id).get();
-    if (teamDoc.exists) {
-      teamName = teamDoc.data()!.team_name || teamName;
-    }
+    try {
+      const teamDoc = await timedGet(db.collection('Teams').doc(matchData.team_id).get(), 1000);
+      if (teamDoc && teamDoc.exists) {
+        teamName = teamDoc.data()!.team_name || teamName;
+      }
+    } catch (_) {}
   }
 
   // Fetch all player performance metrics for this match
-  const metricsSnapshot = await db
-    .collection('Performance_Metrics')
-    .where('match_id', '==', matchId)
-    .get();
+  let metricsSnapshot: any = null;
+  try {
+    metricsSnapshot = await timedGet(db
+      .collection('Performance_Metrics')
+      .where('match_id', '==', matchId)
+      .get(), 1500);
+  } catch (_) {}
 
   const playerMetrics: any[] = [];
-  for (const doc of metricsSnapshot.docs) {
-    const data = doc.data() as any;
-    const athleteId = data.athlete_id;
+  if (metricsSnapshot && !metricsSnapshot.empty) {
+    for (const doc of metricsSnapshot.docs) {
+      const data = doc.data() as any;
+      const athleteId = data.athlete_id;
 
-    const profileDoc = await db.collection('Athlete_Profiles').doc(athleteId).get();
-    const profileData = profileDoc.exists ? profileDoc.data()! : {};
+      let profileData: any = {};
+      try {
+        const profileDoc = await timedGet(db.collection('Athlete_Profiles').doc(athleteId).get(), 800);
+        profileData = profileDoc && profileDoc.exists ? profileDoc.data()! : {};
+      } catch (_) {}
 
-    let firstName = profileData.first_name || '';
-    let lastName = profileData.last_name || '';
+      let firstName = profileData.first_name || '';
+      let lastName = profileData.last_name || '';
 
-    if (!firstName || !lastName) {
-      const userDoc = await db.collection('Users').doc(profileData.user_id || athleteId).get();
-      if (userDoc.exists) {
-        const u = userDoc.data()!;
-        firstName = firstName || u.first_name || 'Athlete';
-        lastName = lastName || u.last_name || '';
+      if (!firstName || !lastName) {
+        try {
+          const userDoc = await timedGet(db.collection('Users').doc(profileData.user_id || athleteId).get(), 800);
+          if (userDoc && userDoc.exists) {
+            const u = userDoc.data()!;
+            firstName = firstName || u.first_name || 'Athlete';
+            lastName = lastName || u.last_name || '';
+          }
+        } catch (_) {}
       }
+
+      const pTeam = data.team_name || profileData.team_name || (data.team || '');
+      const pFullName = data.player_name || profileData.full_name || `${firstName} ${lastName}`.trim() || 'Athlete';
+      const pJersey = profileData.jersey_number ?? data.jersey_number ?? null;
+      const pPosition = profileData.position || data.position || 'Unassigned';
+
+      playerMetrics.push({
+        metric_id: data.metric_id,
+        athlete_id: athleteId,
+        user_id: profileData.user_id || athleteId,
+        player_name: pFullName,
+        first_name: firstName || data.player_name || 'Athlete',
+        last_name: lastName || '',
+        team_name: pTeam,
+        position: pPosition,
+        jersey_number: pJersey,
+        rank: data.rank ?? data.placement_rank ?? data.place ?? null,
+        placement_rank: data.placement_rank ?? data.rank ?? data.place ?? null,
+        place: data.place ?? data.placement_rank ?? data.rank ?? null,
+        finish_time: data.finish_time || data.time || data.sport_stats?.finish_time || data.sport_stats?.time || data.sport_stats?.formatted_time || null,
+        time: data.time || data.finish_time || data.sport_stats?.time || data.sport_stats?.finish_time || data.sport_stats?.formatted_time || null,
+        formatted_time: data.formatted_time || data.finish_time || data.time || data.sport_stats?.formatted_time || data.sport_stats?.finish_time || null,
+        sport_stats: data.sport_stats || {},
+        calculated_player_efficiency: data.calculated_player_efficiency || 0,
+      });
     }
-
-    const pTeam = data.team_name || profileData.team_name || (data.team || '');
-    const pFullName = data.player_name || profileData.full_name || `${firstName} ${lastName}`.trim() || 'Athlete';
-    const pJersey = profileData.jersey_number ?? data.jersey_number ?? null;
-    const pPosition = profileData.position || data.position || 'Unassigned';
-
-    playerMetrics.push({
-      metric_id: data.metric_id,
-      athlete_id: athleteId,
-      user_id: profileData.user_id || athleteId,
-      player_name: pFullName,
-      first_name: firstName || data.player_name || 'Athlete',
-      last_name: lastName || '',
-      team_name: pTeam,
-      position: pPosition,
-      jersey_number: pJersey,
-      sport_stats: data.sport_stats || {},
-      calculated_player_efficiency: data.calculated_player_efficiency || 0,
-    });
   }
 
   // Fallback to matchData.player_stats or scoresheet_data if Performance_Metrics were not queried or written yet
-  const detailsFallbackList: any[] = Array.isArray(matchData.player_stats) && matchData.player_stats.length > 0
+  let detailsFallbackList: any[] = Array.isArray(matchData.player_stats) && matchData.player_stats.length > 0
     ? matchData.player_stats
     : (Array.isArray(matchData.scoresheet_data?.player_summary) && matchData.scoresheet_data.player_summary.length > 0
       ? matchData.scoresheet_data.player_summary
       : (Array.isArray(matchData.parsed_tables?.player_summary) ? matchData.parsed_tables.player_summary : []));
 
-  if (playerMetrics.length === 0 && detailsFallbackList.length > 0) {
-    for (const item of detailsFallbackList) {
-      const pName = String(item.player_name || 'Athlete');
-      const nameParts = pName.split(/\s+/);
-      const rawStats = item.stats || item.sport_stats || {
-        points: Number(item.points ?? item.pts ?? 0),
-        rebounds: Number(((item.offensive_rebounds || 0) + (item.defensive_rebounds || 0)) || (item.rebounds ?? item.reb ?? 0)),
-        assists: Number(item.assists ?? item.ast ?? 0),
-        steals: Number(item.steals ?? item.stl ?? 0),
-        blocks: Number(item.blocks ?? item.blk ?? 0),
-        turnovers: Number(item.turnovers ?? item.to ?? 0),
-        fouls: Number(item.fouls ?? item.pf ?? 0),
-        fg_made: Number(item.fg_made ?? item.fgm ?? 0),
-        fg_attempted: Number(item.fg_attempted ?? item.fga ?? 0),
-        ft_made: Number(item.ft_made ?? item.ftm ?? 0),
-        ft_attempted: Number(item.ft_attempted ?? item.fta ?? 0),
-      };
+  const sportType = matchData.sport_type || 'Basketball';
+  const sportLower = String(sportType).toLowerCase();
+  const isTimedSport = sportLower.includes('swim') || sportLower.includes('track') || sportLower.includes('field') || sportLower.includes('run');
 
-      const computed = calculateBasketballMetrics(rawStats);
+  if (isTimedSport) {
+    const homeTeamUpper = String(matchData.home_team_name || teamName || '').trim().toUpperCase();
+    const homeRosterSet = new Set((matchData.home_roster_athletes || matchData.roster_athletes || []).map((id: string) => String(id).toLowerCase()));
+
+    // Filter fallback list so opposing or external athletes are never returned for coach meet results
+    detailsFallbackList = detailsFallbackList.filter((item: any) => {
+      const aId = String(item.athlete_id || item.user_id || '').toLowerCase();
+      if (aId && homeRosterSet.has(aId)) return true;
+      const t = String(item.team_name || item.team || '').trim().toUpperCase();
+      if (homeTeamUpper && t) return t === homeTeamUpper;
+      return homeRosterSet.size === 0;
+    });
+  }
+
+  // Check if playerMetrics consists entirely of dummy placeholder records (e.g. "Player 1", "Player 2" or missing timing stats for timed sports)
+  const isDummyMetrics = playerMetrics.length > 0 && playerMetrics.every((p) => {
+    const isPlaceholderName = /^Player\s*\d+$/i.test(p.player_name || '') || /^Player\s*\d+$/i.test(p.first_name || '');
+    const missingTime = isTimedSport && !p.sport_stats?.time && !p.sport_stats?.finish_time && !p.sport_stats?.formatted_time && !p.sport_stats?.finish_time_ms;
+    return isPlaceholderName || missingTime;
+  });
+
+  if ((playerMetrics.length === 0 || isDummyMetrics) && detailsFallbackList.length > 0) {
+    if (isDummyMetrics) {
+      playerMetrics.length = 0; // Clear dummy metrics in favor of authentic match player_stats
+    }
+    for (let idx = 0; idx < detailsFallbackList.length; idx++) {
+      const item = detailsFallbackList[idx];
+      const pName = String(item.player_name || item.name || item.athlete_name || item.full_name || `Athlete ${idx + 1}`);
+      const nameParts = pName.split(/\s+/);
+      const athleteId = item.athlete_id || `ath_${matchId}_${idx + 1}`;
+      const pTeam = item.team_name || item.team || teamName;
+
+      let enrichedSportStats: any;
+      let efficiency = 0;
+
+      if (isTimedSport) {
+        const isValidTimeStr = (t: any) => t && typeof t === 'string' && t.trim() !== '' && t.trim() !== '-' && t.trim() !== '--' && t.trim() !== '00:00.00';
+        const timeVal = [
+          item.finish_time,
+          item.time,
+          item.formatted_time,
+          item.mark,
+          item.distance_meters ? `${item.distance_meters}m` : null,
+          item.distance_m ? `${item.distance_m}m` : null,
+          item.sport_stats?.finish_time,
+          item.sport_stats?.time,
+          item.sport_stats?.formatted_time,
+          item.sport_stats?.mark,
+          item.stats?.finish_time,
+          item.stats?.time,
+          item.stats?.formatted_time,
+          item.stats?.mark,
+          item.stats?.time_or_distance,
+        ].find(isValidTimeStr) || null;
+        const rankVal = item.rank ?? item.place ?? item.placement_rank ?? item.stats?.rank ?? item.stats?.place ?? item.sport_stats?.rank ?? item.sport_stats?.placement_rank ?? (idx + 1);
+        const eventVal = item.event || item.event_name || item.stats?.event || item.stats?.event_name || item.sport_stats?.event || item.sport_stats?.event_name || matchData.event_name || null;
+        const splitVal = item.split_time || item.split || item.stats?.split_time || item.stats?.split || item.sport_stats?.split_time || item.sport_stats?.split || null;
+        const distVal = item.distance_m || item.distance_meters || item.distance || item.stats?.distance_meters || item.sport_stats?.distance_meters || item.sport_stats?.distance || null;
+
+        let timeMs = Number(item.finish_time_ms || item.sport_stats?.finish_time_ms || 0);
+        if (!timeMs && timeVal) {
+          const parts = String(timeVal).replace(/s$/i, '').split(':');
+          if (parts.length === 2) {
+            timeMs = Math.round((parseFloat(parts[0]) * 60 + parseFloat(parts[1])) * 1000);
+          } else if (parts.length === 1 && !isNaN(parseFloat(parts[0]))) {
+            timeMs = Math.round(parseFloat(parts[0]) * 1000);
+          }
+        }
+
+        enrichedSportStats = {
+          time: timeVal,
+          finish_time: timeVal,
+          formatted_time: timeVal,
+          finish_time_ms: timeMs,
+          event_name: eventVal,
+          event: eventVal,
+          rank: rankVal,
+          placement_rank: rankVal,
+          split_time: splitVal,
+          distance_meters: distVal,
+          lane: item.lane ?? item.sport_stats?.lane ?? 0,
+          heat: item.heat ?? item.sport_stats?.heat ?? 0,
+          ...(item.sport_stats || item.stats || {}),
+        };
+        efficiency = item.calculated_efficiency || item.calculated_player_efficiency || 0;
+      } else {
+        const rawStats = item.stats || item.sport_stats || {
+          points: Number(item.points ?? item.pts ?? 0),
+          rebounds: Number(((item.offensive_rebounds || 0) + (item.defensive_rebounds || 0)) || (item.rebounds ?? item.reb ?? 0)),
+          assists: Number(item.assists ?? item.ast ?? 0),
+          steals: Number(item.steals ?? item.stl ?? 0),
+          blocks: Number(item.blocks ?? item.blk ?? 0),
+          turnovers: Number(item.turnovers ?? item.to ?? 0),
+          fouls: Number(item.fouls ?? item.pf ?? 0),
+          fg_made: Number(item.fg_made ?? item.fgm ?? 0),
+          fg_attempted: Number(item.fg_attempted ?? item.fga ?? 0),
+          ft_made: Number(item.ft_made ?? item.ftm ?? 0),
+          ft_attempted: Number(item.ft_attempted ?? item.fta ?? 0),
+        };
+
+        const computed = calculateBasketballMetrics(rawStats);
+        enrichedSportStats = { ...rawStats, ...computed.enrichedStats };
+        efficiency = item.calculated_efficiency || item.calculated_player_efficiency || computed.efficiency || 0;
+      }
 
       playerMetrics.push({
-        metric_id: `metric_${matchId}_${item.athlete_id || item.jersey_number || 'player'}`,
-        athlete_id: item.athlete_id || 'athlete_id',
-        user_id: item.athlete_id || 'user_id',
+        metric_id: `metric_${matchId}_${athleteId}`,
+        athlete_id: athleteId,
+        user_id: item.user_id || athleteId,
         first_name: nameParts[0] || 'Athlete',
         last_name: nameParts.slice(1).join(' ') || '',
         player_name: pName,
-        team_name: item.team_name || item.team || '',
-        position: item.position || 'Player',
+        team_name: pTeam,
+        position: item.position || (isTimedSport ? (sportLower.includes('swim') ? 'Swimmer' : 'Runner') : 'Player'),
         jersey_number: item.jersey_number !== undefined ? Number(item.jersey_number) : null,
-        sport_stats: computed.enrichedStats,
-        calculated_player_efficiency: item.calculated_efficiency || item.calculated_player_efficiency || computed.efficiency || 0,
+        sport_stats: enrichedSportStats,
+        calculated_player_efficiency: efficiency,
       });
     }
   }
 
-  const sportType = matchData.sport_type || 'Basketball';
   let sportSpecificDetails: any;
 
   if (sportType === 'Basketball') {
@@ -2671,7 +3450,7 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
       },
       box_score: boxScore,
     };
-  } else if (sportType === 'Swimming' || sportType === 'Track & Field') {
+  } else if (isTimedSport || sportType === 'Swimming' || sportType === 'Track & Field' || sportType === 'Track and Field') {
     const raceResults = playerMetrics.map((p, idx) => {
       const s = p.sport_stats || {};
       let timeMs = Number(s.finish_time_ms || 0);
@@ -2681,18 +3460,18 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
       const distance = `${distanceMeters}m`;
       const mins = Math.floor(timeMs / 60000);
       const secs = ((timeMs % 60000) / 1000).toFixed(2);
-      const formattedTime = s.formatted_time || s.time || (timeMs > 0 ? `${mins > 0 ? mins + ':' : ''}${Number(secs) < 10 && mins > 0 ? '0' : ''}${secs}s` : '00:00.00');
+      const formattedTime = s.formatted_time || s.time || s.finish_time || (timeMs > 0 ? `${mins > 0 ? mins + ':' : ''}${Number(secs) < 10 && mins > 0 ? '0' : ''}${secs}s` : '-');
 
       return {
         athlete_id: p.athlete_id,
-        athlete_name: `${p.first_name} ${p.last_name}`.trim(),
-        placement_rank: s.placement_rank || (idx + 1),
+        athlete_name: (p.player_name || `${p.first_name} ${p.last_name}`).trim() || 'Athlete',
+        placement_rank: s.placement_rank || s.rank || (idx + 1),
         distance_meters: distanceMeters,
         distance: distance,
         finish_time_ms: timeMs,
         formatted_finish_time: formattedTime,
         time: formattedTime,
-        split_times: s.split_times || [],
+        split_times: s.split_times || (s.split_time ? [s.split_time] : []),
         split_times_ms: s.split_times_ms || [],
         is_disqualified: Boolean(s.is_disqualified),
         calculated_player_efficiency: p.calculated_player_efficiency,
@@ -2701,7 +3480,7 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
 
     sportSpecificDetails = {
       sport_category: sportType,
-      event_name: matchData.event_name || (playerMetrics[0]?.sport_stats?.event_name) || `${playerMetrics[0]?.sport_stats?.distance_meters || 100}m Event`,
+      event_name: matchData.event_name || (playerMetrics[0]?.sport_stats?.event_name) || (playerMetrics[0]?.sport_stats?.event) || `${playerMetrics[0]?.sport_stats?.distance_meters || 100}m Event`,
       race_results: raceResults,
     };
   } else {
@@ -2738,12 +3517,10 @@ export async function getMatchResultDetails(matchId: string): Promise<any> {
     home_team_name: matchData.home_team_name || teamName,
     away_team_name: matchData.away_team_name || matchData.opponent_team_name || '',
     home_score: matchData.home_score !== undefined ? matchData.home_score : null,
-    matchName: matchData.matchName || matchData.gameReferenceId || matchData.match_name || matchData.game_name || matchData.gameName || `${matchData.home_team_name || teamName} vs ${matchData.away_team_name || matchData.opponent_team_name || ''}`,
-    match_name: matchData.matchName || matchData.gameReferenceId || matchData.match_name || matchData.game_name || matchData.gameName || `${matchData.home_team_name || teamName} vs ${matchData.away_team_name || matchData.opponent_team_name || ''}`,
-    gameName: matchData.matchName || matchData.gameReferenceId || matchData.match_name || matchData.game_name || matchData.gameName || `${matchData.home_team_name || teamName} vs ${matchData.away_team_name || matchData.opponent_team_name || ''}`,
-    game_name: matchData.matchName || matchData.gameReferenceId || matchData.match_name || matchData.game_name || matchData.gameName || `${matchData.home_team_name || teamName} vs ${matchData.away_team_name || matchData.opponent_team_name || ''}`,
-    gameReferenceId: matchData.gameReferenceId || matchData.matchName || undefined,
+    game_name: matchData.game_name || matchData.match_name || matchData.matchName || matchData.gameReferenceId || matchData.gameName || `${matchData.home_team_name || teamName} vs ${matchData.away_team_name || matchData.opponent_team_name || ''}`,
+    match_name: matchData.match_name || matchData.game_name || matchData.matchName || matchData.gameReferenceId || matchData.gameName || `${matchData.home_team_name || teamName} vs ${matchData.away_team_name || matchData.opponent_team_name || ''}`,
     player_stats: matchData.player_stats || [],
+    leaderboard_entries: matchData.leaderboard_entries || [],
     scoresheet_data: matchData.scoresheet_data || null,
     parsed_tables: matchData.parsed_tables || null,
     assigned_coaches: matchData.assigned_coaches || [],

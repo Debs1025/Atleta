@@ -137,11 +137,6 @@ export function ViewAllPlayers({
   const handleViewStats = useCallback((player: RosterAthlete) => {
     if (onSelectAthlete) {
       onSelectAthlete(player);
-    } else {
-      Alert.alert(
-        "Player Profile & Stats",
-        `Viewing official performance stats for ${player.full_name} (${player.position} #${player.jersey_number})`
-      );
     }
   }, [onSelectAthlete]);
 
@@ -238,19 +233,27 @@ export function ViewAllPlayers({
             </View>
           ) : (
             filteredPlayers.map((player, index) => {
-              const teamName = athleteTeamMap[player.athlete_id] || player.sport_type;
+              const rawTeam = athleteTeamMap[player.athlete_id] || (player as any).team_name || "";
+              const cleanTeam = (!rawTeam || rawTeam.toLowerCase().includes("opponent") || rawTeam.toLowerCase().includes("various schools")) ? "" : rawTeam;
+              const sportName = String(player.sport_type || "").trim();
+              const tagText = cleanTeam ? (sportName ? `${sportName} • ${cleanTeam}` : cleanTeam) : sportName;
+              const eventType = (player as any).event_type || (player as any).eventType || "";
+              const rawPos = player.position || "";
+              const isUnassigned = !rawPos || rawPos.toLowerCase() === "unassigned";
+              const effectivePos = (!isUnassigned && rawPos) ? rawPos : (eventType || "");
+              const posUpper = effectivePos.toUpperCase();
               const formattedPos =
-                player.position === "PG"
+                posUpper === "PG"
                   ? "POINT GUARD"
-                  : player.position === "SG"
+                  : posUpper === "SG"
                   ? "SHOOTING GUARD"
-                  : player.position === "SF"
+                  : posUpper === "SF"
                   ? "SMALL FORWARD"
-                  : player.position === "PF"
+                  : posUpper === "PF"
                   ? "POWER FORWARD"
-                  : player.position === "C"
+                  : posUpper === "C"
                   ? "CENTER"
-                  : player.position;
+                  : effectivePos;
 
               return (
                 <View
@@ -262,10 +265,15 @@ export function ViewAllPlayers({
                 >
                   <View style={{ flex: 1, marginRight: 12 }}>
                     <Text style={styles.playerName}>{player.full_name}</Text>
-                    <Text style={styles.playerMeta}>
-                      {formattedPos} • #{player.jersey_number}
-                    </Text>
-                    <Text style={styles.teamTag}>{teamName}</Text>
+                    {(() => {
+                      const hasJersey = Boolean(player.jersey_number && player.jersey_number !== "0" && player.jersey_number !== "null");
+                      const isSameAsSport = formattedPos.toUpperCase() === sportName.toUpperCase();
+                      const metaText = (!formattedPos || isSameAsSport)
+                        ? (hasJersey ? `#${player.jersey_number}` : "")
+                        : `${formattedPos}${hasJersey ? ` • #${player.jersey_number}` : ""}`;
+                      return metaText ? <Text style={styles.playerMeta}>{metaText}</Text> : null;
+                    })()}
+                    <Text style={styles.teamTag}>{tagText}</Text>
                   </View>
 
                   <TouchableOpacity
@@ -273,7 +281,7 @@ export function ViewAllPlayers({
                     onPress={() => handleViewStats(player)}
                     activeOpacity={0.7}
                   >
-                    <Text style={styles.viewStatsText}>View Stats</Text>
+                    <Text style={styles.viewStatsText}>View Profile</Text>
                   </TouchableOpacity>
                 </View>
               );

@@ -2,6 +2,7 @@ import React from 'react';
 import {
   View,
   Text,
+  Image,
   TouchableOpacity,
   ScrollView,
 } from 'react-native';
@@ -9,6 +10,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDiscovery } from './DiscoveryContext';
 import { styles } from './styles/recruits';
+import { AtletaAvatar } from '../../../../components/AtletaAvatar';
 
 interface RecruitsProps {
   onBack: () => void;
@@ -59,9 +61,11 @@ export const RecruitsPage: React.FC<RecruitsProps> = ({ onBack }) => {
             return (
               <View key={item.scout_id} style={styles.recruitCard}>
                 <View style={styles.leftGroup}>
-                  <View style={styles.avatarCircle}>
-                    <Ionicons name="person" size={18} color="#00C8FF" />
-                  </View>
+                  <AtletaAvatar
+                    url={matchedAthlete?.avatar_url || (item as any).avatar_url || (matchedAthlete as any)?.profile_image}
+                    name={item.athlete_name}
+                    size={38}
+                  />
 
                   <View style={{ flex: 1 }}>
                     <Text style={styles.recruitName}>{item.athlete_name}</Text>

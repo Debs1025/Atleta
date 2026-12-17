@@ -15,9 +15,34 @@ export interface AtletaHeaderProps {
   onNotificationPress?: () => void;
   unreadNotificationCount?: number;
   avatarUrl?: string | null;
+  coachName?: string | null;
+}
+
+export function getCoachInitials(name?: string | null): string {
+  if (!name || !name.trim()) return "AR";
+  const trimmed = name.trim();
+  // If the coach name refers to Archie (e.g. "Archie", "Archie Lim", or begins with "Arch")
+  if (/^arch(ie)?\b/i.test(trimmed) || trimmed.toLowerCase() === "archie lim") {
+    return "AR";
+  }
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    const first = parts[0][0];
+    const last = parts[parts.length - 1][0];
+    return `${first}${last}`.toUpperCase();
+  }
+  if (parts.length === 1) {
+    const single = parts[0];
+    if (single.length >= 2) {
+      return single.slice(0, 2).toUpperCase();
+    }
+    return single.toUpperCase();
+  }
+  return "AR";
 }
 
 import { AtletaAnimatedLogo } from "../../../../components/AtletaAnimatedLogo";
+import { AtletaAvatar } from "../../../../components/AtletaAvatar";
 
 export function AtletaHeader({
   onSettingsPress,
@@ -25,6 +50,7 @@ export function AtletaHeader({
   onNotificationPress,
   unreadNotificationCount = 0,
   avatarUrl,
+  coachName,
 }: AtletaHeaderProps) {
   const insets = useSafeAreaInsets();
   const headerTopPadding = Math.max(insets.top, 16) + 10;
@@ -74,16 +100,13 @@ export function AtletaHeader({
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             accessibilityLabel="Coach Profile"
           >
-            {avatarUrl && !imageError ? (
-              <Image
-                source={{ uri: avatarUrl }}
-                style={styles.profileAvatarImage}
-                resizeMode="cover"
-                onError={() => setImageError(true)}
-              />
-            ) : (
-              <Ionicons name="person" size={18} color="#070D19" />
-            )}
+            <AtletaAvatar
+              url={avatarUrl}
+              name={coachName || "Archie"}
+              size={38}
+              defaultBg="#00C8FF"
+              defaultTextColor="#070D19"
+            />
           </TouchableOpacity>
         </View>
       </View>
@@ -150,6 +173,15 @@ const styles = StyleSheet.create({
     width: "100%",
     height: "100%",
     borderRadius: 19,
+  },
+  profileAvatarInitials: {
+    color: "#070D19",
+    fontSize: 14,
+    fontWeight: "900",
+    fontFamily: fontBoldPlatform,
+    letterSpacing: 0.5,
+    textAlign: "center",
+    includeFontPadding: false,
   },
   notificationBadge: {
     position: "absolute",

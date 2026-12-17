@@ -11,6 +11,7 @@ import {
   changeCoachPasswordHandler,
   getCoachAthletesHandler,
   resubmitCoachCredentialsHandler,
+  getActiveCoachSportsHandler,
 } from '../controllers/coachInquiryController';
 import { getScoutingAthleteProfileController } from '../controllers/scoutingController';
 import { postSrpeLog, getAthleteWorkloadHandler } from '../controllers/workloadController';
@@ -24,10 +25,10 @@ const upload = multer({
 });
 
 // Coach Registration & Auth (Named and Root Routes)
-router.post('/register-coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/register', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/coach', authRateLimiter, upload.single('professional_documents'), registerCoach);
-router.post('/', authRateLimiter, upload.single('professional_documents'), registerCoach);
+router.post('/register-coach', authRateLimiter, upload.any(), registerCoach);
+router.post('/register', authRateLimiter, upload.any(), registerCoach);
+router.post('/coach', authRateLimiter, upload.any(), registerCoach);
+router.post('/', authRateLimiter, upload.any(), registerCoach);
 router.post('/login', authRateLimiter, loginUser);
 
 // Coach Re-Application & Credential Resubmission
@@ -37,6 +38,7 @@ router.post('/reapply', upload.any(), resubmitCoachCredentialsHandler);
 // Clean Token-Based Routes (No Coach ID required)
 router.get('/me', authenticate, getCoachProfileHandler);
 router.get('/profile', authenticate, getCoachProfileHandler);
+router.get('/active-sports', getActiveCoachSportsHandler);
 
 // Coach Settings
 router.get('/me/settings', authenticate, getCoachSettingsHandler);
