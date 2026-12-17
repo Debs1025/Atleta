@@ -310,6 +310,7 @@ export function createDefaultSingleEliminationBracket(
     format: (format as any) || 'single_elimination',
     status: 'Active',
     stages,
+    is_public: false,
     created_at: now,
     updated_at: now,
   };
@@ -364,6 +365,12 @@ export async function saveTournamentBracket(
     stages = defaultBracket.stages;
   }
 
+  const existing = await getTournamentBracketById(bracketId);
+  const resolvedPublic =
+    typeof bracketData.is_public === 'boolean'
+      ? bracketData.is_public
+      : Boolean(existing?.is_public);
+
   const payload: TournamentBracket = {
     bracket_id: bracketId,
     tournament_name: bracketData.tournament_name || 'Tournament Championship',
@@ -373,6 +380,7 @@ export async function saveTournamentBracket(
     status: bracketData.status || 'Active',
     stages,
     champion_team: bracketData.champion_team || '',
+    is_public: resolvedPublic,
     created_by: userId,
     created_at: bracketData.created_at || now,
     updated_at: now,

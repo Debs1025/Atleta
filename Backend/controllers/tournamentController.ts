@@ -9,10 +9,30 @@ import {
   deleteTournamentBracket,
 } from '../services/tournamentService';
 
+function sanitizeBracketForPublic(bracket: any): any {
+  if (!bracket || typeof bracket !== 'object') return bracket;
+  const stages = Array.isArray(bracket.stages)
+    ? bracket.stages.map((stage: any) => ({
+        ...stage,
+        matches: Array.isArray(stage.matches)
+          ? stage.matches.map((match: any) => {
+              if (!match || typeof match !== 'object') return match;
+              const { scoresheet_url: _su, linked_match_id: _lm, ...publicMatch } = match;
+              return publicMatch;
+            })
+          : stage.matches,
+      }))
+    : bracket.stages;
+  return { ...bracket, stages };
+}
+
 export async function getBracketsHandler(req: AuthRequest, res: Response): Promise<void> {
   try {
     const sport = (req.query.sport as string) || undefined;
-    const brackets = await getTournamentBrackets(sport);
+    const rawBrackets = await getTournamentBrackets(sport);
+    const brackets = !req.user
+      ? rawBrackets.filter((b) => Boolean(b.is_public)).map(sanitizeBracketForPublic)
+      : rawBrackets;
     res.status(200).json({ brackets });
   } catch (error: any) {
     console.error('getBracketsHandler error:', error);
@@ -29,11 +49,11 @@ export async function getBracketByIdHandler(req: AuthRequest, res: Response): Pr
       return;
     }
     const bracket = await getTournamentBracketById(bracketId);
-    if (!bracket) {
+    if (!bracket || (!req.user && !bracket.is_public)) {
       res.status(404).json({ error: 'Bracket not found.' });
       return;
     }
-    res.status(200).json({ bracket });
+    res.status(200).json({ bracket: !req.user ? sanitizeBracketForPublic(bracket) : bracket });
   } catch (error: any) {
     console.error('getBracketByIdHandler error:', error);
     res.status(500).json({ error: 'Failed to fetch bracket.', details: error?.message });

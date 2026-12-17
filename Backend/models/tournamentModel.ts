@@ -39,6 +39,7 @@ export interface TournamentBracket {
   status: 'Draft' | 'Active' | 'Completed';
   stages: BracketStage[];
   champion_team?: string;
+  is_public?: boolean;
   created_by?: string;
   created_at: string;
   updated_at: string;
