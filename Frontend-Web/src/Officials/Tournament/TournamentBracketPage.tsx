@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
-import { Trophy, ArrowLeft, Award, RefreshCw, Plus, Edit2, Trash2, AlertCircle, X, GripVertical, FileText, CloudUpload } from 'lucide-react';
+import { Trophy, ArrowLeft, Award, RefreshCw, Plus, Edit2, Trash2, AlertCircle, X, GripVertical, FileText, CloudUpload, Globe, Lock } from 'lucide-react';
 import { Navbar } from '../Components/Navbar';
 import { Sidebar } from '../Components/Sidebar';
 import {
@@ -13,6 +13,7 @@ import {
   updateTournamentBracket,
   advanceBracketTeam,
   deleteTournamentBracket,
+  resolveBracketIsPublic,
   TournamentBracket,
   BracketMatch,
   BracketStage,
@@ -829,6 +830,43 @@ export const TournamentBracketPage: React.FC = () => {
 
             {bracket && (
               <>
+                {(() => {
+                  const isPublic = resolveBracketIsPublic(bracket);
+                  return (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextPublic = !isPublic;
+                        setBracket({ ...bracket, is_public: nextPublic });
+                        try {
+                          await updateTournamentBracket(bracket.bracket_id, { is_public: nextPublic });
+                        } catch {}
+                      }}
+                      title={isPublic ? 'Turn OFF public landing page sharing' : 'Turn ON public landing page sharing'}
+                      style={{
+                        ...styles.publicToggleBtn,
+                        ...(isPublic ? styles.publicToggleBtnOn : {}),
+                      }}
+                    >
+                      {isPublic ? <Globe size={14} /> : <Lock size={14} />}
+                      <span>{isPublic ? 'PUBLIC: ON' : 'PUBLIC: OFF'}</span>
+                      <span
+                        style={{
+                          ...styles.toggleTrack,
+                          ...(isPublic ? styles.toggleTrackOn : {}),
+                        }}
+                      >
+                        <span
+                          style={{
+                            ...styles.toggleKnob,
+                            ...(isPublic ? styles.toggleKnobOn : {}),
+                          }}
+                        />
+                      </span>
+                    </button>
+                  );
+                })()}
+
                 <button
                   type="button"
                   style={styles.refreshBtn}

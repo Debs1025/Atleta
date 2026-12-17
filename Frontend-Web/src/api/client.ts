@@ -1668,6 +1668,7 @@ export const createOfficialMatch = async (payload: CreateMatchPayload): Promise<
 
   // Invalidate schedules so calendar picks up the new event without wiping match list
   invalidateCache('official_schedules');
+  invalidateCache('landing_public_');
   return data;
 };
 

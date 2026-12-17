@@ -723,6 +723,7 @@ export const certifyMatchValidation = async (
   // Invalidate list queries without wiping the dashboard or current match detail cache
   invalidateCache('official_schedules');
   invalidateCache('pending_validations');
+  invalidateCache('landing_public_');
 
   // Update status in all_official_matches_master cache and localStorage
   let masterList = getCachedData<import('./types').MatchSummaryItem[]>('all_official_matches_master');
@@ -821,6 +822,7 @@ export const deleteOfficialMatch = async (matchId: string): Promise<any> => {
     });
   }
   invalidateCache('official_dashboard');
+  invalidateCache('landing_public_');
 
   try {
     localStorage.removeItem(`atleta_match_detail_${cleanId}`);
@@ -926,10 +928,42 @@ export interface TournamentBracket {
   status: 'Draft' | 'Active' | 'Completed';
   stages: BracketStage[];
   champion_team?: string;
+  is_public?: boolean;
   created_by?: string;
   created_at: string;
   updated_at: string;
 }
+
+const BRACKET_PUBLIC_MAP_KEY = 'atleta_bracket_public_map';
+
+export const getBracketPublicMap = (): Record<string, boolean> => {
+  try {
+    const raw = localStorage.getItem(BRACKET_PUBLIC_MAP_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch { }
+  return {};
+};
+
+export const setBracketPublicPreference = (bracketId: string, isPublic: boolean): void => {
+  if (!bracketId) return;
+  try {
+    const map = getBracketPublicMap();
+    map[bracketId] = isPublic;
+    localStorage.setItem(BRACKET_PUBLIC_MAP_KEY, JSON.stringify(map));
+  } catch { }
+};
+
+export const resolveBracketIsPublic = (bracket: Partial<TournamentBracket> | null | undefined): boolean => {
+  if (!bracket?.bracket_id) return false;
+  const map = getBracketPublicMap();
+  if (typeof map[bracket.bracket_id] === 'boolean') {
+    return map[bracket.bracket_id];
+  }
+  return Boolean(bracket.is_public);
+};
 
 export const isTournamentDeleted = (bracketId: string): boolean => {
   if (!bracketId) return false;
@@ -1015,8 +1049,11 @@ export const getTournamentBrackets = async (sport?: string, forceRefresh = false
           (normSport === 'ALL' || (b.sport_type && String(b.sport_type).trim().toUpperCase() === normSport))
       );
 
-      // Preserve any concluded winner or scoresheet progress from local storage
+      // Preserve any concluded winner, visibility, or scoresheet progress from local storage
+      const publicMap = getBracketPublicMap();
       const list = rawList.map((b: any) => {
+        const localVis =
+          typeof publicMap[b.bracket_id] === 'boolean' ? publicMap[b.bracket_id] : b.is_public;
         try {
           for (const key of Object.keys(localStorage)) {
             if (key.startsWith('atleta_cached_bracket_')) {
@@ -1029,11 +1066,17 @@ export const getTournamentBrackets = async (sport?: string, forceRefresh = false
                     const localHasProgress =
                       Boolean(localFound.champion_team) ||
                       localFound.status === 'Completed' ||
+                      typeof localFound.is_public === 'boolean' ||
                       localFound.stages.some((st: any) =>
                         st.matches?.some((m: any) => m.status === 'COMPLETED' || Boolean(m.winner_team_name) || Boolean(m.linked_match_id))
                       );
                     if (localHasProgress) {
-                      return { ...b, ...localFound, updated_at: localFound.updated_at || b.updated_at };
+                      return {
+                        ...b,
+                        ...localFound,
+                        is_public: localVis ?? localFound.is_public,
+                        updated_at: localFound.updated_at || b.updated_at,
+                      };
                     }
                   }
                 }
@@ -1041,7 +1084,7 @@ export const getTournamentBrackets = async (sport?: string, forceRefresh = false
             }
           }
         } catch {}
-        return b;
+        return localVis !== undefined ? { ...b, is_public: localVis } : b;
       });
 
       setCachedData(cacheKey, list);
@@ -1069,6 +1112,7 @@ export const saveTournamentBracket = async (bracket: Partial<TournamentBracket>)
   });
   const data = await handleResponse<{ bracket: TournamentBracket }>(res);
   invalidateCache('tournament_brackets');
+  invalidateCache('landing_public_');
   try {
     localStorage.setItem(`atleta_cached_bracket_${bracket.sport_type || 'all'}`, JSON.stringify([data.bracket]));
   } catch { }
@@ -1107,11 +1151,20 @@ export const updateTournamentBracket = async (
         ? existingBracket.stages
         : (updates.stages || []);
 
+  if (typeof updates.is_public === 'boolean') {
+    setBracketPublicPreference(bracketId, updates.is_public);
+  }
+  const effectiveIsPublic =
+    typeof updates.is_public === 'boolean'
+      ? updates.is_public
+      : resolveBracketIsPublic(existingBracket || { bracket_id: bracketId });
+
   const payload: Partial<TournamentBracket> & { bracket_id: string } = {
     ...(existingBracket || {}),
     ...updates,
     bracket_id: updates.bracket_id || bracketId,
     stages: preservedStages,
+    is_public: effectiveIsPublic,
   };
 
   try {
@@ -1130,6 +1183,7 @@ export const updateTournamentBracket = async (
         updatedBracket = {
           ...raw,
           bracket_id: bracketId,
+          is_public: effectiveIsPublic,
           stages: (raw.stages && raw.stages.length > 0) ? raw.stages : preservedStages,
         };
       }
@@ -1137,6 +1191,7 @@ export const updateTournamentBracket = async (
   } catch { }
 
   invalidateCache('tournament_brackets');
+  invalidateCache('landing_public_');
 
   // Update in localStorage caches
   try {
@@ -1189,6 +1244,7 @@ export const deleteTournamentBracket = async (bracketId: string): Promise<boolea
   } catch { }
 
   invalidateCache('tournament_brackets');
+  invalidateCache('landing_public_');
 
   // Remove from localStorage and sessionStorage caches immediately across all variations
   try {
@@ -1389,6 +1445,7 @@ export const advanceBracketTeam = async (
   }
 
   invalidateCache('tournament_brackets');
+  invalidateCache('landing_public_');
   return currentBracket || backendBracket!;
 };
 

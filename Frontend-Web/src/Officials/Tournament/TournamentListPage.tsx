@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Trophy, Plus, RefreshCw, Award, ChevronRight, Edit2, Trash2, AlertCircle, X } from 'lucide-react';
+import { Trophy, Plus, RefreshCw, Award, ChevronRight, Edit2, Trash2, AlertCircle, X, Globe, Lock } from 'lucide-react';
 import { Navbar } from '../Components/Navbar';
 import { Sidebar } from '../Components/Sidebar';
 import {
@@ -9,8 +9,10 @@ import {
   getCachedData,
   getSports,
   getTournamentBrackets,
+  updateTournamentBracket,
   deleteTournamentBracket,
   isTournamentDeleted,
+  resolveBracketIsPublic,
   TournamentBracket,
 } from '../../api/client';
 import type { AuthUser } from '../../api/types';
@@ -33,12 +35,21 @@ const displayStatus = (status: string) => {
 // Tournament card
 interface TournamentCardProps {
   bracket: TournamentBracket;
+  isPublic: boolean;
+  onTogglePublic: (e: React.MouseEvent) => void;
   onClick: () => void;
   onEdit: (e: React.MouseEvent) => void;
   onDelete: (e: React.MouseEvent) => void;
 }
 
-const TournamentCard: React.FC<TournamentCardProps> = ({ bracket, onClick, onEdit, onDelete }) => {
+const TournamentCard: React.FC<TournamentCardProps> = ({
+  bracket,
+  isPublic,
+  onTogglePublic,
+  onClick,
+  onEdit,
+  onDelete,
+}) => {
   const [hovered, setHovered] = useState(false);
   const totalMatches = bracket.stages.reduce((acc, s) => acc + s.matches.length, 0);
 
@@ -90,6 +101,32 @@ const TournamentCard: React.FC<TournamentCardProps> = ({ bracket, onClick, onEdi
       )}
 
       <div style={styles.cardFooter}>
+        <button
+          type="button"
+          onClick={onTogglePublic}
+          title={isPublic ? 'Turn OFF public landing page sharing' : 'Turn ON public landing page sharing'}
+          style={{
+            ...styles.publicToggleBtn,
+            ...(isPublic ? styles.publicToggleBtnOn : {}),
+          }}
+        >
+          {isPublic ? <Globe size={12} /> : <Lock size={12} />}
+          <span>{isPublic ? 'PUBLIC: ON' : 'PUBLIC: OFF'}</span>
+          <span
+            style={{
+              ...styles.toggleTrack,
+              ...(isPublic ? styles.toggleTrackOn : {}),
+            }}
+          >
+            <span
+              style={{
+                ...styles.toggleKnob,
+                ...(isPublic ? styles.toggleKnobOn : {}),
+              }}
+            />
+          </span>
+        </button>
+
         <span style={styles.viewBtn}>
           VIEW BRACKET <ChevronRight size={14} />
         </span>
@@ -215,6 +252,21 @@ export const TournamentListPage: React.FC = () => {
     }
   };
 
+  const handleTogglePublic = async (e: React.MouseEvent, target: TournamentBracket) => {
+    e.stopPropagation();
+    const nextPublic = !resolveBracketIsPublic(target);
+    setAllBrackets((prev) =>
+      prev.map((item) =>
+        item.bracket_id === target.bracket_id ? { ...item, is_public: nextPublic } : item
+      )
+    );
+    try {
+      await updateTournamentBracket(target.bracket_id, { is_public: nextPublic });
+    } catch {
+      // keep optimistic toggle
+    }
+  };
+
   return (
     <div style={styles.shell}>
       <Navbar user={currentUser} />
@@ -284,6 +336,8 @@ export const TournamentListPage: React.FC = () => {
                 <TournamentCard
                   key={b.bracket_id}
                   bracket={b}
+                  isPublic={resolveBracketIsPublic(b)}
+                  onTogglePublic={(e) => handleTogglePublic(e, b)}
                   onClick={() => navigate(`/tournaments/${b.bracket_id}`)}
                   onEdit={(e) => {
                     e.stopPropagation();

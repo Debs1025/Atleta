@@ -118,6 +118,50 @@ export const styles: Record<string, React.CSSProperties> = {
     cursor: 'pointer',
     boxShadow: 'none',
   },
+  publicToggleBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '8px 14px',
+    borderRadius: 9,
+    border: '1.5px solid #CBD5E1',
+    backgroundColor: '#F8FAFC',
+    color: '#475569',
+    fontSize: 12.5,
+    fontWeight: 800,
+    cursor: 'pointer',
+    transition: 'all 0.15s ease',
+  },
+  publicToggleBtnOn: {
+    backgroundColor: '#ECFDF5',
+    border: '1.5px solid #6EE7B7',
+    color: '#047857',
+  },
+  toggleTrack: {
+    width: 28,
+    height: 16,
+    borderRadius: 9999,
+    backgroundColor: '#CBD5E1',
+    position: 'relative',
+    transition: 'background-color 0.15s ease',
+    flexShrink: 0,
+  },
+  toggleTrackOn: {
+    backgroundColor: '#10B981',
+  },
+  toggleKnob: {
+    width: 12,
+    height: 12,
+    borderRadius: '50%',
+    backgroundColor: '#FFFFFF',
+    position: 'absolute',
+    top: 2,
+    left: 2,
+    transition: 'transform 0.15s ease',
+  },
+  toggleKnobOn: {
+    transform: 'translateX(12px)',
+  },
 
   // ── Sport filter bar ──
   filterBar: {

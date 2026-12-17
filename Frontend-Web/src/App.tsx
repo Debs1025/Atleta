@@ -1,4 +1,4 @@
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { Route, Navigate, BrowserRouter as Router, Routes } from 'react-router-dom';
 import { LoginPage } from './Authentication/LoginPage';
 import { SignupPage } from './Authentication/SignupPage';
 import { ForgotPassword } from './Authentication/ForgotPassword';
@@ -18,13 +18,20 @@ import { OCRLoggingPage } from './Officials/OCR/OCRLoggingPage';
 import { TournamentListPage } from './Officials/Tournament/TournamentListPage';
 import { TournamentBracketPage } from './Officials/Tournament/TournamentBracketPage';
 import { AthletePage } from './Officials/AthleteProfiling/AthletePage';
+import { LandingHomePage } from './LandingPage/pages/home';
+import { LandingFeaturesPage } from './LandingPage/pages/features';
+import { LandingTournamentsPage } from './LandingPage/pages/tournaments';
+import { LandingMatchesPage } from './LandingPage/pages/matches';
 
 function App() {
   return (
     <Router>
       <Routes>
-        {/* Public & Authentication */}
-        <Route path="/" element={<HomeRedirect />} />
+        {/* Public Landing & Navigation */}
+        <Route path="/" element={<LandingHomePage />} />
+        <Route path="/features" element={<LandingFeaturesPage />} />
+        <Route path="/public-tournaments" element={<LandingTournamentsPage />} />
+        <Route path="/public-matches" element={<LandingMatchesPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<SignupPage />} />
         <Route path="/forgot-password" element={<ForgotPassword />} />
